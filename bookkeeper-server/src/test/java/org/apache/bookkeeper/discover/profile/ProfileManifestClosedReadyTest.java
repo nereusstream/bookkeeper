@@ -24,6 +24,7 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.UUID;
 import org.apache.bookkeeper.common.profile.startup.ManifestIdentity;
@@ -43,6 +44,20 @@ public class ProfileManifestClosedReadyTest {
     private static final String SHA = "2d".repeat(32);
     private static final UUID OPERATION = new UUID(0, 40);
     private static final UUID NONCE = new UUID(0, 41);
+
+    @Test
+    public void writerConsumptionHasAnIndependentFixedCanonicalEncoding() {
+        var attempt = UUID.fromString("e1b95593-7cce-4f81-9857-722a2e2cab30");
+        var record = new ProfileManifestWriterConsumption(7, SHA, attempt, "a5".repeat(32));
+        byte[] expected = HexFormat.of().parseHex("55574d43000000010000000000000007" + SHA
+                + "e1b955937cce4f819857722a2e2cab30" + "a5".repeat(32));
+        assertArrayEquals(expected, record.encode());
+        assertEquals(record, ProfileManifestWriterConsumption.decode(expected));
+        assertThrows(IllegalArgumentException.class,
+                () -> ProfileManifestWriterConsumption.decode(Arrays.copyOf(expected, expected.length - 1)));
+        expected[7] = 2;
+        assertThrows(IllegalArgumentException.class, () -> ProfileManifestWriterConsumption.decode(expected));
+    }
 
     @Test
     public void largestCanonicalReadyVectorHasTheExactNativeSize() throws Exception {
