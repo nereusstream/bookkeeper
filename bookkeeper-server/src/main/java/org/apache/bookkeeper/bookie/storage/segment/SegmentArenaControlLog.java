@@ -2213,6 +2213,30 @@ final class SegmentArenaControlLog implements AutoCloseable {
         }
     }
 
+    synchronized void writeManifestOpenCut(ByteBuffer vector, ManifestSegmentStorage.ManifestFirstOpenPermit permit)
+            throws IOException {
+        requireManifestFirstOpenPreparation(config, identity, permit);
+        if (manifestFirstOpenRecord == null || manifestFirstOpenRecord.sequence() != appliedThrough) {
+            throw new IOException("Manifest writer consumption requires the applied original first OPEN");
+        }
+        UUID open = manifestFirstOpenRecord.command().operationId();
+        UUID arena = identity.arenaId();
+        vector.putLong(arena.getMostSignificantBits()).putLong(arena.getLeastSignificantBits())
+                .putLong(open.getMostSignificantBits()).putLong(open.getLeastSignificantBits())
+                .putLong(appliedThrough).putLong(physicalGeneration.value()).putLong(checkpointGeneration);
+        if (rotationRoot == null) {
+            vector.put(new byte[32]);
+        } else {
+            try {
+                var digest = MessageDigest.getInstance("SHA-256");
+                digest.update(SegmentControlRotation.header(SegmentControlFormat.Owner.ARENA, rotationRoot));
+                vector.put(digest.digest());
+            } catch (NoSuchAlgorithmException unsupported) {
+                throw new IllegalStateException(unsupported);
+            }
+        }
+    }
+
     synchronized ManifestSettlementInspection advanceManifestFirstOpen(IsolatedSegmentFiles writer,
             ManifestSegmentStorage.ManifestFirstOpenPermit permit) throws IOException {
         writer.requireStartingSession(this);

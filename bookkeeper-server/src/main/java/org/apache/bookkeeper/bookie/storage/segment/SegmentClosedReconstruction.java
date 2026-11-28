@@ -61,6 +61,7 @@ import org.apache.bookkeeper.discover.profile.ProfileLedgerMetadataStore;
 import org.apache.bookkeeper.discover.profile.ProfileManifestClosedAdmission;
 import org.apache.bookkeeper.discover.profile.ProfileManifestClosedReady;
 import org.apache.bookkeeper.discover.profile.ProfileManifestPreparation;
+import org.apache.bookkeeper.discover.profile.ProfileManifestWriterConsumption;
 import org.apache.bookkeeper.discover.profile.ZKProfileEphemeralRegistrationStore;
 import org.apache.bookkeeper.discover.profile.ZKProfileRegistrationStore;
 import org.apache.bookkeeper.discover.profile.ZKProfileReservationStore;
@@ -254,6 +255,20 @@ public final class SegmentClosedReconstruction {
                 throw new IOException("Original manifest publisher differs from native admission");
             }
             manifestLaunch.requireCurrent(deadline);
+        }
+
+        ProfileManifestWriterConsumption.Receipt consumeManifestWriter(
+                ManifestSegmentStorage.WriterConsumption attempt, ProfileLedgerMetadataStore metadata,
+                ZKProfileReservationStore reservations) throws IOException, InterruptedException {
+            if (manifestLaunch == null || manifestLaunch.reservations != reservations) {
+                throw new IOException("Manifest writer consumption requires the original publisher and store");
+            }
+            long deadline = attempt.deadline();
+            var reader = reservations.closedReconstructionReader(metadata, manifestLaunch.manifest.bookieId(),
+                    manifestLaunch.manifest.incarnation(), deadline);
+            return reservations.consumeManifestWriter(new PreparedManifestWriterConsumption(
+                    attempt, metadata, reader, manifestRegistry, manifestLaunch.requirements, manifestLaunch.source,
+                    manifestLaunch.retained.nextProbe(reader.deadline())));
         }
 
         void requireManifestPreOpenPolicy(SegmentManifestStartupPolicy policy, IsolatedSegmentConfig runtime,
@@ -466,6 +481,72 @@ public final class SegmentClosedReconstruction {
                 attempt.firstNonce(), attempt.nonce(), candidates.images.stream().map(arena ->
                         new ProfileManifestClosedReady.Arena(arena.stageObject(), arena.files())).toList());
         return new PreparedManifestReady(candidates.admission, preparation, ready);
+    }
+
+    /** Scope and live mutation ownership from the exact prepared local reader and original target witness. */
+    public static final class PreparedManifestWriterConsumption {
+        private final ManifestSegmentStorage.WriterConsumption attempt;
+        private final ProfileLedgerMetadataStore metadata;
+        private final ZKProfileReservationStore.ClosedReconstructionReader reader;
+        private final ZKProfileRegistrationStore registry;
+        private final ZKProfileStartupRequirementsStore requirements;
+        private final ZKProfileStartupRequirementsStore.Observation source;
+        private final ZKProfileReservationStore.RetainedG1DeleteReplay retained;
+
+        private PreparedManifestWriterConsumption(ManifestSegmentStorage.WriterConsumption attempt,
+                ProfileLedgerMetadataStore metadata, ZKProfileReservationStore.ClosedReconstructionReader reader,
+                ZKProfileRegistrationStore registry, ZKProfileStartupRequirementsStore requirements,
+                ZKProfileStartupRequirementsStore.Observation source,
+                ZKProfileReservationStore.RetainedG1DeleteReplay retained) {
+            this.attempt = attempt;
+            this.metadata = metadata;
+            this.reader = reader;
+            this.registry = registry;
+            this.requirements = requirements;
+            this.source = source;
+            this.retained = retained;
+        }
+
+        public ProfileManifestClosedReady.Receipt ready() {
+            return attempt.ready();
+        }
+
+        public ProfileManifestWriterConsumption request() {
+            return attempt.request();
+        }
+
+        public ProfileLedgerMetadataStore metadata() {
+            return metadata;
+        }
+
+        public ZKProfileReservationStore.ClosedReconstructionReader reader() {
+            return reader;
+        }
+
+        public ZKProfileRegistrationStore registry() {
+            return registry;
+        }
+
+        public ZKProfileStartupRequirementsStore requirements() {
+            return requirements;
+        }
+
+        public ZKProfileStartupRequirementsStore.Observation source() {
+            return source;
+        }
+
+        public ZKProfileReservationStore.RetainedG1DeleteReplay retained() {
+            return retained;
+        }
+
+        public void requireOwnerLive() throws IOException, InterruptedException {
+            attempt.owner().requireManifestAdmissionLive(reader.deadline());
+        }
+
+        public void beginMutation(ZKProfileReservationStore.ManifestAdmissionMutation mutation)
+                throws IOException, InterruptedException {
+            attempt.owner().beginManifestAdmission(mutation, null, reader.deadline());
+        }
     }
 
     /** Private proof from this owner's actual copy, first close, synchronization and final verification. */

@@ -970,6 +970,18 @@ final class IsolatedSegmentFiles implements AutoCloseable {
         return new StartupInventoryLease(this, startupInventory);
     }
 
+    synchronized void requirePendingManifestDescriptors(SegmentArenaControlLog arena,
+            SegmentManifestAccessObservation access, NativeIOImpl nativeIo) throws IOException {
+        requireStartingSession(arena);
+        if (startupInventory == null || !appendOnlyRecovery || data.size() != config.dataFiles()) {
+            throw new IOException("Manifest owner lost its prepared DATA descriptors");
+        }
+        startupInventory.requireCurrentArena(arena);
+        for (int file = 0; file < data.size(); file++) {
+            access.requireObservedFile(dataPath(config, file), ownedFiles.fileIdentity(data.get(file), nativeIo));
+        }
+    }
+
     SegmentPointRead.Result readPendingManifest(StartupInventoryLease pin, SegmentArenaControlLog arena,
             long cut, SegmentPointRead.Location location, ByteBuffer scratch) throws IOException {
         DataReadLease lease = pin;

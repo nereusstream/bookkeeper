@@ -25,6 +25,7 @@ import java.io.IOException;
 import java.io.InterruptedIOException;
 import java.net.InetSocketAddress;
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.NoSuchFileException;
@@ -33,11 +34,14 @@ import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.PosixFilePermissions;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -76,6 +80,7 @@ import org.apache.bookkeeper.discover.profile.ProfileLedgerMetadataStore;
 import org.apache.bookkeeper.discover.profile.ProfileManifestClosedAdmission;
 import org.apache.bookkeeper.discover.profile.ProfileManifestClosedReady;
 import org.apache.bookkeeper.discover.profile.ProfileManifestPreparation;
+import org.apache.bookkeeper.discover.profile.ProfileManifestWriterConsumption;
 import org.apache.bookkeeper.discover.profile.ZKProfileEphemeralRegistrationStore;
 import org.apache.bookkeeper.discover.profile.ZKProfileRegistrationStore;
 import org.apache.bookkeeper.discover.profile.ZKProfileReservationStore;
@@ -193,10 +198,42 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
     }
 
     private record PreparedManifestReads(ProfileManifestClosedReady.Receipt ready,
-            SegmentBookieControlLog.RecoveryDependencies bookie,
-            List<SegmentClosedReconstruction.ManifestClosedMember> cohort, List<FileIdentity> paths,
+            ManifestSettlementInspection control, List<SegmentClosedReconstruction.ManifestClosedMember> cohort,
+            List<FileIdentity> paths, List<SegmentDerivedIndex.Coverage> coverage,
+            SegmentManifestAccessObservation access, Map<Path, String> authorityDigests, Set<Path> auditedElsewhere,
             ZKProfileReservationStore reservations, ProfileLedgerMetadataStore metadata,
-            SegmentClosedReconstruction.OldPublisher publisher) { }
+            SegmentClosedReconstruction.OldPublisher publisher, SegmentManifestStartupPolicy policy, Path probe) { }
+
+    static final class WriterConsumption {
+        private final ManifestSegmentStorage owner;
+        private final long deadline;
+        private final ProfileManifestClosedReady.Receipt ready;
+        private final ProfileManifestWriterConsumption request;
+
+        private WriterConsumption(ManifestSegmentStorage owner, long deadline,
+                ProfileManifestClosedReady.Receipt ready, String opens) {
+            this.owner = owner;
+            this.deadline = deadline;
+            this.ready = ready;
+            request = new ProfileManifestWriterConsumption(ready.birth(), ready.digest(), UUID.randomUUID(), opens);
+        }
+
+        ManifestSegmentStorage owner() {
+            return owner;
+        }
+
+        long deadline() {
+            return deadline;
+        }
+
+        ProfileManifestClosedReady.Receipt ready() {
+            return ready;
+        }
+
+        ProfileManifestWriterConsumption request() {
+            return request;
+        }
+    }
 
     private record ManifestSettlementInspection(SegmentBookieControlLog.RecoveryDependencies bookie,
             List<SegmentArenaControlLog.ManifestSettlementInspection> arenas) {
@@ -464,6 +501,10 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
     private PreparedManifestReads preparedManifestReads;
     private boolean preparedReadInCall;
     private boolean preparedReadInExecution;
+    private boolean writerConsumptionStarted;
+    private boolean writerConsumptionInCall;
+    private ProfileReceiveBudget.ControlWorkingSet writerConsumptionCredit;
+    private ProfileManifestWriterConsumption.Receipt writerActivation;
 
     ManifestSegmentStorage(SegmentArenaManifest manifest, ManifestIdentity expected, IsolatedSegmentConfig runtime,
             SecretKey key, ProfileDescriptorValidator validator, SegmentExecutionGroup.Settings settings,
@@ -1179,6 +1220,9 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
             if (ready == null || !operation.equals(ready.ready().operation())) {
                 throw new IOException("Manifest first OPEN observation requires its original native READY");
             }
+            if ((opening || preparing) && reservations.readManifestWriterConsumption(ready, deadline) != null) {
+                throw new IOException("The original manifest successor OPEN vector is already consumed");
+            }
             requireSwitchAuthority(ready, reservations, publisher, deadline);
             var stages = members.stream().map(member -> member.config.directory()
                     .resolve(".closed-manifest-image-" + operation)).toList();
@@ -1301,8 +1345,10 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
                 if (!cohort.members().equals(readFirstOpenCohort(ready, current.bookie(), reader).members())) {
                     throw new IOException("Manifest read owner lost its current CLOSED cohort");
                 }
-                prepared = new PreparedManifestReads(ready, current.bookie(), cohort.members(), paths,
-                        reservations, metadata, publisher);
+                checkedElsewhere.addAll(coverage);
+                prepared = new PreparedManifestReads(ready, current, cohort.members(), paths, rebuilt, fresh,
+                        Map.copyOf(checked), Set.copyOf(checkedElsewhere), reservations, metadata, publisher,
+                        policy, probe);
             }
             return new FirstOpenCheck(ready, List.copyOf(expected), cohort, access, prepared);
         }, preparing ? checked -> preparedManifestReads = checked.prepared() : null);
@@ -1362,7 +1408,7 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
         synchronized (gate) {
             prepared = preparedManifestReads;
             if (prepared == null || stopping || preparedReadInCall || preparedReadInExecution
-                    || execution.onOwnerThread()) {
+                    || writerConsumptionStarted || execution.onOwnerThread()) {
                 throw new IOException("Prepared manifest read owner is not available for another request");
             }
             preparedReadInCall = true;
@@ -1404,6 +1450,7 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
             }, () -> {
                 synchronized (gate) {
                     preparedReadInExecution = false;
+                    gate.notifyAll();
                 }
                 terminal.complete(null);
             });
@@ -1432,6 +1479,7 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
             }
             synchronized (gate) {
                 preparedReadInCall = false;
+                gate.notifyAll();
             }
         }
     }
@@ -1441,10 +1489,146 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
             throws IOException, InterruptedException {
         requireRecoveryPaths(prepared.paths(), deadline);
         requireSwitchAuthority(prepared.ready(), prepared.reservations(), prepared.publisher(), deadline);
-        if (!prepared.cohort().equals(readFirstOpenCohort(prepared.ready(), prepared.bookie(), reader).members())) {
+        var current = readFirstOpenCohort(prepared.ready(), prepared.control().bookie(), reader);
+        if (!prepared.cohort().equals(current.members())) {
             throw new IOException("Prepared manifest read lost the original CLOSED cohort");
         }
         requireRecoveryObservationLive(deadline);
+    }
+
+    /** Permanently consume this graph's prepared OPENs and install activation authority on this one live owner. */
+    void consumePreparedManifestWriter(int maximumRows, long maximumDataReadBytes, Duration timeout)
+            throws Exception {
+        long requestedDeadline = SegmentClosedReconstruction.manifestClosedDeadline(timeout);
+        if (maximumDataReadBytes < manifestSwitchDataReadBytes(manifest)) {
+            throw new IOException("Manifest writer consumption exceeds its full DATA read bound");
+        }
+        PreparedManifestReads prepared;
+        synchronized (gate) {
+            prepared = preparedManifestReads;
+            if (prepared == null || stopping || writerConsumptionStarted || writerActivation != null
+                    || execution.onOwnerThread()) {
+                throw new IOException("Manifest writer consumption requires its unconsumed prepared read owner");
+            }
+            try {
+                writerConsumptionCredit = budget.reserveControlWorkingSet(manifestWriterConsumptionControlBytes());
+            } catch (ProfileReceiveBudget.CapacityExceededException exhausted) {
+                throw new IOException("Manifest writer consumption exceeds its native multi workspace", exhausted);
+            }
+            writerConsumptionStarted = true;
+            writerConsumptionInCall = true;
+        }
+        try {
+            var reservations = prepared.reservations();
+            long deadline = reservations.manifestReadyReadDeadline(requestedDeadline);
+            awaitPreparedReaders(deadline);
+            var reader = reservations.closedReconstructionReader(prepared.metadata(), manifest.bookieId(),
+                    manifest.incarnation(), deadline);
+            requirePreparedManifestRead(prepared, reader, deadline);
+            var writes = manifestFirstOpenWrites(prepared.control());
+            var access = observeSettledAccess(prepared.policy(), writes, prepared.probe(), deadline);
+            access.requirePolicyScope(prepared.policy());
+            prepared.access().requireOnlyDerivedChanges(access, manifest, control, Set.of());
+            String opens = verifyWriterConsumptionGraph(prepared, access, writes, maximumRows, deadline);
+            var attempt = new WriterConsumption(this, deadline, prepared.ready(), opens);
+            var receipt = prepared.publisher().consumeManifestWriter(attempt, prepared.metadata(), reservations);
+            try {
+                requirePreparedManifestRead(prepared, reader, deadline);
+                var postAccess = observeSettledAccess(prepared.policy(), writes, prepared.probe(), deadline);
+                postAccess.requirePolicyScope(prepared.policy());
+                access.requireOnlyDerivedChanges(postAccess, manifest, control, Set.of());
+                if (!opens.equals(verifyWriterConsumptionGraph(prepared, postAccess, writes, maximumRows, deadline))) {
+                    throw new IOException("Exact successor OPEN vector changed");
+                }
+                requirePreparedManifestRead(prepared, reader, deadline);
+                synchronized (gate) {
+                    requireRecoveryObservationLive(deadline);
+                    if (writerActivation != null || !attempt.request().equals(receipt.record())) {
+                        throw new IOException("Original manifest writer consumption did not confirm its owner");
+                    }
+                    writerActivation = receipt;
+                }
+            } catch (Exception failure) {
+                if (failure instanceof InterruptedException) {
+                    Thread.currentThread().interrupt();
+                }
+                throw new IOException("Manifest writer consumption persisted without owner activation authority",
+                        failure);
+            }
+        } finally {
+            synchronized (gate) {
+                writerConsumptionInCall = false;
+                gate.notifyAll();
+            }
+        }
+    }
+
+    static long manifestWriterConsumptionControlBytes() throws IOException {
+        return SegmentControlCapacity.sum(ZKProfileReservationStore.manifestAdmissionControlBytes(),
+                SegmentManifestAccessObservation.observationControlBytes());
+    }
+
+    private void awaitPreparedReaders(long deadline) throws IOException, InterruptedException {
+        synchronized (gate) {
+            while (preparedReadInCall || preparedReadInExecution) {
+                requireRecoveryObservationLive(deadline);
+                TimeUnit.NANOSECONDS.timedWait(gate, Math.max(1, deadline - System.nanoTime()));
+            }
+        }
+        for (int worker = 0; worker < settings.workers(); worker++) {
+            while (execution.owner(worker).hasPendingCommands()) {
+                requireRecoveryObservationLive(deadline);
+                LockSupport.parkNanos(Math.min(Math.max(1, deadline - System.nanoTime()),
+                        TimeUnit.MILLISECONDS.toNanos(1)));
+            }
+        }
+        requireRecoveryObservationLive(deadline);
+    }
+
+    private String verifyWriterConsumptionGraph(PreparedManifestReads prepared, SegmentManifestAccessObservation access,
+            Set<Path> writes, int maximumRows, long deadline) throws Exception {
+        var ready = prepared.ready();
+        var operation = ready.ready().operation();
+        var stages = members.stream().map(member -> member.config.directory()
+                .resolve(".closed-manifest-image-" + operation)).toList();
+        var nativeIo = new NativeIOImpl();
+        var buffer = ByteBuffer.allocate(SegmentClosedReconstruction.COPY_BYTES);
+        SegmentDataRecovery.AuditCheckpoint live = () -> requireSwitchAuditLive(deadline);
+        requireRecoveryPaths(prepared.paths(), deadline);
+        access.requireCurrent(manifest, control, writes);
+        var placement = observeSwitchPlacements(ready, stages, new HashSet<>(prepared.paths()), nativeIo, buffer, live);
+        requireInstalledSwitch(placement);
+        var exact = inspectManifestSettlement(ready, prepared.paths(), stages, placement, maximumRows, deadline, true);
+        if (!exact.equals(prepared.control()) || execution.hasFailedOwner() || !execution.accepting()
+                || bookie.recoveryReadCut(control, bookieIdentity) != exact.bookie().observedSequence()) {
+            throw new IOException("Manifest writer consumption lost the exact prepared control vector");
+        }
+        bookie.requireObservedJournal(access);
+        if (!prepared.authorityDigests().equals(access.stableFileDigests(manifest, control, prepared.auditedElsewhere(),
+                Math.max(12288, limits.controlLogBytes()), bookieFiles, nativeIo, buffer, live))) {
+            throw new IOException("Manifest writer consumption lost its original non-derived file bytes");
+        }
+        byte[] domain = "UW-MANIFEST-SUCCESSOR-OPENS-V1".getBytes(StandardCharsets.US_ASCII);
+        // An Arena UUID, its exact OPEN UUID, applied/physical/checkpoint cuts, and the rotation root digest.
+        var vector = ByteBuffer.allocate(domain.length + 1 + 88 * members.size())
+                .put(domain).put((byte) members.size());
+        for (int i = 0; i < members.size(); i++) {
+            live.check();
+            var member = members.get(i);
+            if (!prepared.coverage().get(i).equals(member.index.coverage().orElse(null))) {
+                throw new IOException("Manifest writer consumption lost its prepared index coverage");
+            }
+            member.files.requirePendingManifestDescriptors(member.arena, access, nativeIo);
+            member.arena.writeManifestOpenCut(vector,
+                    new ManifestFirstOpenPermit(ready, i, exact.arenas().get(i), access, live));
+        }
+        access.requireCurrent(manifest, control, writes);
+        requireRecoveryPaths(prepared.paths(), deadline);
+        try {
+            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(vector.array()));
+        } catch (NoSuchAlgorithmException unsupported) {
+            throw new IllegalStateException(unsupported);
+        }
     }
 
     private void prepareManifestFirstOpenWriters(ProfileManifestClosedReady.Receipt ready, List<Path> stages,
@@ -1542,6 +1726,12 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
         SegmentManifestAccessObservation.Probe pending;
         synchronized (lifecycle) {
             requireRecoveryObservationLive(deadline);
+            if (accessProbe != null) {
+                if (!accessProbe.closeWhenDrained()) {
+                    throw new IOException("Previous manifest access probe is still draining");
+                }
+                accessProbe = null;
+            }
             long remaining = deadline - System.nanoTime();
             if (remaining < TimeUnit.SECONDS.toNanos(1)) {
                 throw new IOException("Manifest first OPEN observation has no remaining access probe budget");
@@ -3145,6 +3335,7 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
         synchronized (gate) {
             accepting = false;
             stopping = true;
+            gate.notifyAll();
             publication = coldPublication;
             admission = manifestAdmissionMutation;
             var active = execution;
@@ -3160,17 +3351,25 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
         }
         synchronized (lifecycle) {
             synchronized (gate) {
-                if (preparedReadInCall) {
+                if (preparedReadInCall || writerConsumptionInCall) {
                     return false;
                 }
                 preparedManifestReads = null;
+                writerActivation = null;
             }
-            if (observingAccess || observingRecoveryDependencies
-                    || accessProbe != null && !accessProbe.closeWhenDrained()
-                    || admission != null && !admission.stopAndDrained()) {
+            if (observingAccess || observingRecoveryDependencies) {
                 return false;
             }
-            accessProbe = null;
+            if (accessProbe != null) {
+                if (!accessProbe.closeWhenDrained()) {
+                    return false;
+                }
+                // Its terminal exchange is gone even if the independent native callback is still draining.
+                accessProbe = null;
+            }
+            if (admission != null && !admission.stopAndDrained()) {
+                return false;
+            }
             if (!cleanupAttempted) {
                 if (!drainExecution(nanos)) {
                     return false;
@@ -3198,6 +3397,7 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
                     }
                     closeResource(dataCredit);
                     closeResource(controlCredit);
+                    closeResource(writerConsumptionCredit);
                 }
             }
             if (cleanupFailure != null) {

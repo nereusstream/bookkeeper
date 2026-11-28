@@ -1066,6 +1066,15 @@ macOS APFS 上的真实三 Arena 四 DATA 夹具包含两个参与者和一个�
 
 2026-11-28，macOS 14.8.9 arm64、启用文件所有权的 APFS/JNI 和真实 ZooKeeper。三 Arena 四 DATA 夹具先确认部分 OPEN 无法准备只读 owner，再用完整且含轮转历史的图，从两个 Arena 通过实际 RocksDB Get 和所持 DATA fd 验证原 payload。第三次读在实际 Get 返回后、DATA 读取前挂起。调用超时与短期 close 都保留原 guard 和额度，拒绝新读，独立 JVM 在原 OS guard 处失败。实际排空后 fresh owner 读回原数据。同一个 owner 随后拒绝原生 EMPTY 成员已发生 DELETE 的当前图。核对派生索引以外的业务文件内容和身份，保留 READY、原精确 OPEN 和注册离线。最终同一 reactor 通过 7 项 socket 和 41 项批格式测试，Spotless 与 Checkstyle 通过。原回执在 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-read-owner-parent-e4c7d21d`。
 
+### 原 owner 的一次性写入激活消费
+
+以 `7b7c6242b7` 为基线。只有已经准备好的原只读 `ManifestSegmentStorage` 能调用 `consumePreparedManifestWriter`。先停收新读，在绝对期限内等待已接纳请求、原生读与执行票据终结，并在同一批 guard、DATA/控制 fd、索引和执行资源上重验当前文件、全 I、精确 OPEN 向量、Bookie control cut 及原 CLOSED cohort。
+
+同一受控 `ManifestAdmissionClient` 的一次 multi 检查各 SELF/EMPTY 原生成员、UWMA、SEALED UWMP、UWMR、原 schema 2 requirements 的节点与出生锚，以及 through=0 的原 G1 assignment/stream/head。它在 UWMR 的固定子路径创建 [UWMC](format-v1.md)，同时创建出生锚。原进程退出、目标无注册、OS guard 和本地读取证据由同一个 owner 在事务前后观察。ZooKeeper 条件检查使用版本与受保护的正向出生锚。
+
+实际回调、精确内容和出生读回以及新的访问快照与本地后验都完成后，活 owner 才在自身闸门内确认一次激活资格。已排空的访问探针在替换或关闭时各自退休。native 回调未终结时 close 继续保留 guard 和额度。未知、过期或关闭后迟到的回调不会交付。fresh owner 和重复调用也不能从同一 slot 再取得资格，即使本地 OPEN 和 DATA 仍保持原样。close 排空后释放本地资源并保留 native 消费。真实 writer 授予与业务注册属于后续阶段。
+
+
 
 ### 单 DATA 文件的 CLOSED 重建准入
 

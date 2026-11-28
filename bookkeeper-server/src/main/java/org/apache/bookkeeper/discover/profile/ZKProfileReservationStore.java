@@ -1640,6 +1640,132 @@ public final class ZKProfileReservationStore {
                 ProfileClosedReconstruction.digest(node.bytes()));
     }
 
+    /** Protected immutable history. An exact record is never a transferable activation grant. */
+    public ProfileManifestWriterConsumption.Receipt readManifestWriterConsumption(
+            ProfileManifestClosedReady.Receipt ready, long callerDeadline) throws IOException, InterruptedException {
+        long deadline = manifestReadyReadDeadline(callerDeadline);
+        try {
+            requireWriterConsumptionReady(ready, deadline);
+            return readWriterConsumption(ready, deadline);
+        } catch (TimeoutException | IllegalArgumentException | IllegalStateException failure) {
+            throw new IOException("Unable to verify the protected manifest writer consumption slot", failure);
+        }
+    }
+
+    private void requireWriterConsumptionReady(ProfileManifestClosedReady.Receipt ready, long deadline)
+            throws IOException, InterruptedException, TimeoutException {
+        var admitted = readManifestClosedAdmission(ready.admitted().admission().scope(), deadline);
+        if (admitted == null || !ready.equals(readManifestClosedReady(admitted, deadline))) {
+            throw new IOException("Manifest writer consumption lost its original native READY");
+        }
+    }
+
+    private ProfileManifestWriterConsumption.Receipt readWriterConsumption(ProfileManifestClosedReady.Receipt ready,
+            long deadline) throws IOException, InterruptedException, TimeoutException {
+        String slot = manifestWriterConsumptionPath(ready);
+        var node = reads.get(slot, deadline);
+        if (node.code() == Code.NONODE.intValue()) {
+            return null;
+        }
+        requireFound(node);
+        requirePersistent(node, true);
+        var record = ProfileManifestWriterConsumption.decode(node.bytes());
+        long birth = node.stat().getCzxid();
+        if (!record.matches(ready) || birth <= ready.birth() || node.stat().getMzxid() != birth) {
+            throw new IOException("Manifest writer consumption differs from the original READY scope");
+        }
+        requireMarker(marker(slot, record.attempt()), birth, deadline);
+        return new ProfileManifestWriterConsumption.Receipt(record, birth);
+    }
+
+    private String manifestWriterConsumptionPath(ProfileManifestClosedReady.Receipt ready) {
+        return manifestAdmissionPath(ready.admitted().admission().scope()) + "/ready/writer-consumption";
+    }
+
+    /** The only native consume point. The caller owns the actual graph and the callback's lifetime. */
+    public ProfileManifestWriterConsumption.Receipt consumeManifestWriter(
+            SegmentClosedReconstruction.PreparedManifestWriterConsumption prepared)
+            throws IOException, InterruptedException {
+        var ready = prepared.ready();
+        var admitted = ready.admitted().admission();
+        var request = prepared.request();
+        long deadline = prepared.reader().deadline();
+        requireRecoveryClient(prepared.metadata());
+        requireManifestAdmissionClient(prepared.registry());
+        prepared.requirements().requireManifestPublisherClient(zk, prepared.source(), admitted.scope().bookie(), this);
+        var target = new ProfileDeleteRecord.Target(admitted.scope().bookie(), admitted.scope().incarnation().value());
+        prepared.retained().requirePublisherScope(zk, this, target);
+        boolean submitted = false;
+        try {
+            requireWriterConsumptionReady(ready, deadline);
+            if (!request.matches(ready) || readWriterConsumption(ready, deadline) != null) {
+                throw new IOException("The original manifest successor OPEN vector is already consumed");
+            }
+            var checks = new ArrayList<Op>();
+            for (var ledger : admitted.ledgers()) {
+                var observed = manifestAdmissionMember(prepared.reader(), ledger);
+                checks.addAll(reconstructionMemberChecks(prepared.metadata(), observed.snapshot(),
+                        observed.proof(), deadline));
+            }
+            checks.addAll(prepared.requirements().manifestWriterConsumptionChecks(prepared.source(), this, deadline));
+            checks.addAll(prepared.retained().publicationChecks(null, deadline));
+            String parent = manifestAdmissionPath(admitted.scope());
+            String holder = parent + "/preparation";
+            String readyPath = parent + "/ready";
+            checks.add(Op.check(parent, 0));
+            checks.add(Op.check(marker(parent, admitted.operation()), 0));
+            checks.add(Op.check(holder, ready.ready().holderVersion() + 1));
+            checks.add(Op.check(marker(holder, ready.ready().firstNonce()), 0));
+            checks.add(Op.check(readyPath, 0));
+            checks.add(Op.check(marker(readyPath, admitted.operation()), 0));
+            requireManifestProtectedBirthAcl();
+            String slot = manifestWriterConsumptionPath(ready);
+            checks.add(Op.create(slot, request.encode(), protectedChildAcls, CreateMode.PERSISTENT));
+            checks.add(Op.create(marker(slot, request.attempt()), new byte[0], immutableAcls, CreateMode.PERSISTENT));
+            validateManifestAdmissionMulti(checks);
+            prepared.requireOwnerLive();
+            var mutation = new ManifestAdmissionMutation();
+            prepared.beginMutation(mutation);
+            submitted = true;
+            Code result = submitManifestMutation(checks, mutation, deadline);
+            if (!manifestReadbackAllowed(result)) {
+                throw new IOException("Manifest writer consumption multi rejected: " + result);
+            }
+            ProfileManifestWriterConsumption.Receipt confirmed;
+            try {
+                requireWriterConsumptionReady(ready, deadline);
+                confirmed = readWriterConsumption(ready, deadline);
+            } catch (IOException failure) {
+                throw new IOException("Manifest writer consumption result is unknown", failure);
+            }
+            if (confirmed == null) {
+                throw new IOException("Manifest writer consumption result is unknown: " + result);
+            }
+            if (!confirmed.record().equals(request)) {
+                throw new IOException("The original manifest successor OPEN vector was consumed by another attempt");
+            }
+            try {
+                prepared.requireOwnerLive();
+            } catch (IOException | InterruptedException failure) {
+                if (failure instanceof InterruptedException) {
+                    Thread.currentThread().interrupt();
+                }
+                throw new IOException("Manifest writer consumption persisted without owner activation authority",
+                        failure);
+            }
+            return confirmed;
+        } catch (InterruptedException interrupted) {
+            if (!submitted) {
+                throw interrupted;
+            }
+            Thread.currentThread().interrupt();
+            throw new IOException("Manifest writer consumption result is unknown", interrupted);
+        } catch (TimeoutException | IllegalArgumentException | IllegalStateException failure) {
+            throw new IOException(submitted ? "Manifest writer consumption result is unknown"
+                    : "Manifest writer consumption was not submitted", failure);
+        }
+    }
+
     public void requireCurrentManifestReady(SegmentClosedReconstruction.PreparedManifestAdmission prepared,
             ProfileManifestClosedReady.Receipt expected) throws IOException, InterruptedException {
         try {

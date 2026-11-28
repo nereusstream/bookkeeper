@@ -476,6 +476,14 @@ public final class ZKProfileStartupRequirementsStore {
         return sourcePublicationChecks(expected, current, readiness);
     }
 
+    List<Op> manifestWriterConsumptionChecks(Observation original, ZKProfileReservationStore reservations,
+            long deadline) throws IOException {
+        if (checkManifestSource(original, reservations, deadline) != Status.FOUND) {
+            throw new IOException("Original fixed manifest startup requirements changed before consumption");
+        }
+        return sourceBirthChecks(original);
+    }
+
     private List<Op> sourcePublicationChecks(Observation expected, Observation current,
             ProfileReadinessRecord readiness) {
         if (current == null || expected.owner() != this || !current.sourceIdentity().equals(expected.sourceIdentity())
@@ -498,9 +506,14 @@ public final class ZKProfileStartupRequirementsStore {
                 || c.minimumWriterVersion() != readiness.minimumWriterVersion()) {
             throw new IllegalArgumentException("Readiness does not consume the required startup scope");
         }
+        return sourceBirthChecks(expected);
+    }
+
+    private List<Op> sourceBirthChecks(Observation expected) {
         var checks = new java.util.ArrayList<Op>();
         checks.add(Op.check(marker(expected.envelope), 0));
-        checks.add(Op.check(path(c.bookieId()), 0));
+        checks.add(Op.check(path(expected.commissionedCompatibility().bookieId()),
+                expected.sourceIdentity().version()));
         return checks;
     }
 

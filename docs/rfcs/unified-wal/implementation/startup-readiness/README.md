@@ -489,6 +489,8 @@ UWNS2 对满足[原 action 4/5 条件的全图](../local-storage/README.md#固�
 
 完整的待接管 OPEN 也支持[同一 owner 的本地点读](../local-storage/README.md#固定-manifest-待接管-open-的本地点读)。该路径以实际 DATA 和派生索引恢复后在原 shard owner 内验证记录，保持所有 guard 直到实际排空。普通服务的启动与发布链仍在独立的正式接管边界之后。
 
+已有真实本地点读的原持锁 owner 可[一次性消费待接管 OPEN](../local-storage/README.md#原-owner-的一次性写入激活消费)。ZooKeeper multi 将原 native 前置与消费排序。激活资格仅存在于确认成功的原实例，普通启动与业务注册沿后续正式 writer 授予合同。
+
 
 2026-11-11，父版本 `9561daeed1`。原受控 manifest 服务在子 JVM 中实际注册后异常退出，旧 session 的临时注册自然消失。重放确认首个 Arena 从未分配 DATA，第二个 Arena 曾有已回收的 grant 且当前 OPEN 符合原 grant-free 谓词。父版在获取 fresh UWNS2 时拒绝该图。最终版的实际访问观测保持文件摘要。独立子进程在原全图锁下调用原 Arena 结算原语，持久应用首个成员的 action 4 后退出，留下真实混合前缀。后继完整 owner 续接该前缀，只为剩余成员写入 action 5，按原端点发布新的会话，随后由公开 SDK 以 3/3/3 写入、关闭，并仅从 manifest 目标读回。重开后的原 DATA 摘要保持。另一次实际服务退出保留后部成员的活跃 grant，整图拒绝，前部成员的控制 cut 和各根文件摘要保持。
 
