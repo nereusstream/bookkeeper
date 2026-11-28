@@ -1056,6 +1056,14 @@ macOS APFS 上的真实三 Arena 四 DATA 夹具包含两个参与者和一个�
 
 2026-11-28，macOS 14.8.9 arm64、启用文件所有权的 APFS/JNI 和真实 ZooKeeper。三 Arena 四 DATA 夹具在首笔 OPEN 的实际 force 返回点及第三个 Arena 的 action 4 force 返回点分别注入中断。原前缀保留，普通启动与控制写入拒绝，fresh owner 精确续接。另核对同形错误 UUID 的拒绝、备用轮转镜像单独冷读、原 grant 禁止续写、原生历史和全图文件身份及非活动日志内容。最终同一 reactor 通过 3 项 socket 与 46 项 Arena 控制测试，Spotless 和 Checkstyle 通过。证据位于 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-first-open-write-parent-5a4d5bc4`。本夹具直接覆盖 action 4 到首次 OPEN，action 5 到首次 OPEN 尚未在该入口做端到端验证。
 
+### 固定 manifest 待接管 OPEN 的本地点读
+
+以 `e4c7d21d75` 为基线。`prepareSettledManifestReads` 只接受全组已完成精确 successor OPEN 的图。在共同 Bookie guard 与每个 Arena 的 DATA 和控制 guard 持有期间，重新验证原 native READY、原进程与注册离线、requirements/G1、全 I、全部控制和当前 CLOSED 成员。由原全量 DATA scanner 在有效 cut 上读取和同步，使用实际 RocksDB 重建 native index 及发布 coverage，并回读绑定、generation、Arena 和 Bookie cuts。旧 coverage 不用于本次扫描。用新 UWNS2 和原非派生文件摘要检验变化。允许范围为实际 RocksDB 派生文件和本次发布的 coverage 页。
+
+同一 storage 保留执行组、原 DATA/控制描述符、索引和全部 guard。包内 `readPreparedManifest` 在独立请求期限内向原 shard owner 提交原 CLOSED 非空成员的单条 entry。实际 RocksDB Get 必须与保留扫描定位一致。按原 Bookie 读票、selector、grant、文件头和 record 校验，从已保留的 DATA 描述符取回有界 payload。结果前再次验证原 READY 和当前完整 CLOSED cohort。同一时刻只受理一个请求。超时结束响应等待，实际 I/O 排空前继续拒绝新读。
+
+该 owner 保持只读，业务控制、分配、DATA 续写、注册和 DELETE catch-up 均维持拒绝。关闭先停收，请求与原生 I/O、执行线程、索引和文件全部结束后释放 guard 和额度。未交付 writer 的原精确 OPEN 仍可由 fresh owner 重新验证并读取。正式 writer 接管属于后续阶段。
+
 
 ### 单 DATA 文件的 CLOSED 重建准入
 

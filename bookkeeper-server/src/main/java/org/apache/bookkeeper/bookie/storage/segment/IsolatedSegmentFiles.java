@@ -970,6 +970,26 @@ final class IsolatedSegmentFiles implements AutoCloseable {
         return new StartupInventoryLease(this, startupInventory);
     }
 
+    SegmentPointRead.Result readPendingManifest(StartupInventoryLease pin, SegmentArenaControlLog arena,
+            long cut, SegmentPointRead.Location location, ByteBuffer scratch) throws IOException {
+        DataReadLease lease = pin;
+        lease.requireOpen();
+        if (lease.owner != this) {
+            throw new IOException("Pending manifest read belongs to a different DATA pin");
+        }
+        int file = location.address().fileIndex();
+        FileChannel retained;
+        synchronized (this) {
+            if (closed || sessionReady || sessionAuthority != arena || startupInventory == null
+                    || !writerLock.lock().isValid() || file < 0 || file >= data.size()) {
+                throw new IOException("Pending manifest read lost its original DATA descriptor");
+            }
+            retained = data.get(file);
+        }
+        pin.inventory().requireCurrentArena(arena);
+        return SegmentPointRead.readPendingManifest(config, identity, arena, cut, location, scratch, retained);
+    }
+
     synchronized DataReadLease pinDataRead() throws IOException {
         reserveDataRead();
         return new DataReadLease(this);

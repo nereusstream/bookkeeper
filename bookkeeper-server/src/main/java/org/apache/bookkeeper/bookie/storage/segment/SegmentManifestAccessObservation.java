@@ -23,6 +23,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.channels.OverlappingFileLockException;
 import java.nio.charset.StandardCharsets;
@@ -42,6 +43,7 @@ import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
@@ -529,6 +531,71 @@ final class SegmentManifestAccessObservation {
         if (seen.size() != files.size()) {
             throw new IOException("Observed manifest file inventory is incomplete");
         }
+    }
+
+    void requireOnlyDerivedChanges(SegmentManifestAccessObservation fresh, SegmentArenaManifest manifest,
+            IsolatedSegmentConfig runtime, Set<Path> coverage) throws IOException {
+        if (!roots.equals(fresh.roots)) {
+            throw new IOException("Manifest index rebuild changed an observed root");
+        }
+        var paths = new HashSet<>(files.keySet());
+        paths.addAll(fresh.files.keySet());
+        for (Path path : paths) {
+            if (!coverage.contains(path) && !nativeIndexFile(manifest, runtime, path)
+                    && !Objects.equals(files.get(path), fresh.files.get(path))) {
+                throw new IOException("Manifest index rebuild changed an original file identity: " + path);
+            }
+        }
+    }
+
+    Map<Path, String> stableFileDigests(SegmentArenaManifest manifest, IsolatedSegmentConfig runtime,
+            Set<Path> checkedElsewhere, long maximumFileBytes, SegmentOwnedFiles owner,
+            NativeIOImpl nativeIo, ByteBuffer buffer, SegmentDataRecovery.AuditCheckpoint live) throws IOException {
+        var result = new HashMap<Path, String>();
+        for (var entry : files.entrySet()) {
+            Path path = entry.getKey();
+            if (checkedElsewhere.contains(path) || nativeIndexFile(manifest, runtime, path)) {
+                continue;
+            }
+            live.check();
+            long size = entry.getValue().size();
+            if (size < 0 || size > maximumFileBytes) {
+                throw new IOException("Original manifest file exceeds the index preparation verification bound");
+            }
+            MessageDigest digest;
+            try {
+                digest = MessageDigest.getInstance("SHA-256");
+            } catch (NoSuchAlgorithmException unsupported) {
+                throw new IllegalStateException(unsupported);
+            }
+            try (var file = SegmentOwnedFiles.openRegularReadOnly(owner, path)) {
+                requireObservedFile(path, owner.fileIdentity(file, nativeIo));
+                if (file.size() != size) {
+                    throw new IOException("Original manifest file changed during index preparation");
+                }
+                for (long offset = 0; offset < size;) {
+                    live.check();
+                    buffer.clear().limit((int) Math.min(buffer.capacity(), size - offset));
+                    SegmentFileIo.readFully(file, buffer, offset);
+                    offset += buffer.remaining();
+                    digest.update(buffer);
+                }
+                if (!entry.getValue().equals(Identity.current(path, false))) {
+                    throw new IOException("Original manifest file changed during index preparation");
+                }
+            }
+            result.put(path, HexFormat.of().formatHex(digest.digest()));
+        }
+        return result;
+    }
+
+    private static boolean nativeIndexFile(SegmentArenaManifest manifest, IsolatedSegmentConfig runtime, Path path) {
+        for (int i = 0; i < manifest.arenas().size(); i++) {
+            if (SegmentDerivedIndex.rebuildFile(manifest.arenaConfig(runtime, i), path)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     byte[] receipt() {

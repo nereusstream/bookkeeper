@@ -29,6 +29,7 @@ import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 import org.apache.bookkeeper.common.profile.startup.Generation;
 import org.apache.bookkeeper.common.profile.wire.ProfileLacReplyCodec;
 import org.apache.bookkeeper.common.profile.wire.ProfileLedgerContext;
@@ -210,6 +211,9 @@ final class SegmentPointRead {
         }
     }
 
+    record PreparedIndex(SegmentDerivedIndex index, long arenaCut, long bookieCut,
+            SegmentDataRecovery.AuditCheckpoint beforeData) { }
+
     /** Existing owner/I/O/pool service for live hot locations or the retained, validated restart inventory. */
     static final class Reader {
         private final SegmentOwnerLoop owner;
@@ -218,21 +222,33 @@ final class SegmentPointRead {
         private final SegmentArenaControlLog arena;
         private final SegmentBookieControlLog bookie;
         private final SegmentHotDirectory hot;
+        private final PreparedIndex prepared;
 
         static Reader live(SegmentOwnerLoop owner, SegmentIoExecutor io, IsolatedSegmentFiles files,
                            SegmentArenaControlLog arena, SegmentBookieControlLog bookie, SegmentHotDirectory hot)
                 throws IOException {
-            return new Reader(owner, io, files, arena, bookie, Objects.requireNonNull(hot, "hot"));
+            return new Reader(owner, io, files, arena, bookie, Objects.requireNonNull(hot, "hot"), null);
         }
 
         static Reader restarted(SegmentOwnerLoop owner, SegmentIoExecutor io, IsolatedSegmentFiles files,
                                 SegmentArenaControlLog arena, SegmentBookieControlLog bookie) throws IOException {
-            return new Reader(owner, io, files, arena, bookie, null);
+            return new Reader(owner, io, files, arena, bookie, null, null);
+        }
+
+        static Reader preparedManifest(SegmentOwnerLoop owner, SegmentIoExecutor io, IsolatedSegmentFiles files,
+                SegmentArenaControlLog arena, SegmentBookieControlLog bookie, PreparedIndex prepared)
+                throws IOException {
+            if (files.supportsLocalResults() || prepared == null
+                    || !arena.pendingManifestReadAvailable(0, prepared.arenaCut())
+                    || bookie.recoveryReadCut(files.config(), files.identity()) != prepared.bookieCut()) {
+                throw new IOException("Prepared index reader requires its exact pending manifest owner");
+            }
+            return new Reader(owner, io, files, arena, bookie, null, prepared);
         }
 
         private Reader(SegmentOwnerLoop owner, SegmentIoExecutor io, IsolatedSegmentFiles files,
-                       SegmentArenaControlLog arena, SegmentBookieControlLog bookie, SegmentHotDirectory hot)
-                throws IOException {
+                       SegmentArenaControlLog arena, SegmentBookieControlLog bookie, SegmentHotDirectory hot,
+                       PreparedIndex prepared) throws IOException {
             owner.requireOwner();
             if (owner.pool() == null || !bookie.matchesScope(files)
                     || !arena.matchesScope(files.config(), files.identity())) {
@@ -258,6 +274,7 @@ final class SegmentPointRead {
             this.arena = arena;
             this.bookie = bookie;
             this.hot = hot;
+            this.prepared = prepared;
         }
 
         boolean submit(ProfileLedgerContext context, long entryId, ReadRequest request) {
@@ -316,6 +333,29 @@ final class SegmentPointRead {
                     admission = bookie.admitRead(context).orElse(null);
                     if (admission == null) {
                         refuse(ticket, ReadStatus.NOT_READY, null);
+                        return;
+                    }
+                    if (prepared != null) {
+                        if (latest || !preparedAvailable(0)) {
+                            refuse(ticket, ReadStatus.NOT_READY, null);
+                            return;
+                        }
+                        var startup = files.pinStartupInventory();
+                        pin = startup;
+                        io.submitContinuing(ticket, () -> {
+                            var expected = startup.inventory().uniqueLocation(arena, context, entryId);
+                            var located = prepared.index().get(context, entryId).orElse(null);
+                            if (located == null || !located.equals(expected)) {
+                                throw new IOException("Recovered index differs from the protected DATA inventory");
+                            }
+                            selected = located;
+                        }, failure -> {
+                            if (failure == null) {
+                                readSelected(ticket);
+                            } else {
+                                refuse(ticket, ReadStatus.UNKNOWN, failure);
+                            }
+                        });
                         return;
                     }
                     if (hot == null) {
@@ -383,7 +423,13 @@ final class SegmentPointRead {
                 io.submit(ticket, () -> {
                     started.set(true);
                     try {
-                        result = readWithScratch(files.config(), files.identity(), arena, selected, buffer.bytes());
+                        if (prepared == null) {
+                            result = readWithScratch(files.config(), files.identity(), arena, selected, buffer.bytes());
+                        } else {
+                            prepared.beforeData().check();
+                            result = files.readPendingManifest((IsolatedSegmentFiles.StartupInventoryLease) pin,
+                                    arena, prepared.arenaCut(), selected, buffer.bytes());
+                        }
                         arena.validateSelectedRecord(selected, result.record());
                     } finally {
                         physicalDone();
@@ -401,13 +447,19 @@ final class SegmentPointRead {
                         : bookie.canProveReadAbsence(admission, entryId);
             }
 
+            private boolean preparedAvailable(int file) {
+                return prepared == null ? arena.dataFileAvailable(file)
+                        : bookie.appliedThrough() == prepared.bookieCut()
+                            && arena.pendingManifestReadAvailable(file, prepared.arenaCut());
+            }
+
             private ReadStatus prepareBuffer() throws IOException {
                 if (selected == null) {
                     return freshMiss && canProveAbsence()
                             && (hot == null || hot.provesAbsent(context, entryId))
                             ? ReadStatus.MISSING : ReadStatus.NOT_READY;
                 }
-                if (!arena.dataFileAvailable(selected.address().fileIndex())) {
+                if (!preparedAvailable(selected.address().fileIndex())) {
                     return ReadStatus.NOT_READY;
                 }
                 buffer = owner.pool().acquire(scratchBytes(selected));
@@ -431,7 +483,7 @@ final class SegmentPointRead {
                         status = ReadStatus.NOT_READY;
                     }
                     if (status == ReadStatus.FOUND && failure == null) {
-                        if (!arena.dataFileAvailable(selected.address().fileIndex())) {
+                        if (!preparedAvailable(selected.address().fileIndex())) {
                             status = ReadStatus.NOT_READY;
                         } else if (!bookie.canCompleteRead(admission, entryId)) {
                             status = ReadStatus.STALE_ADMISSION;
@@ -551,8 +603,28 @@ final class SegmentPointRead {
     private static Result read(IsolatedSegmentConfig config, SegmentFileHeader identity,
                                SegmentArenaControlLog authority, Location location, ByteBuffer scratch)
             throws IOException {
+        var address = location.address();
+        BooleanSupplier available = () -> authority.dataFileAvailable(address.fileIndex());
+        requireReadGrant(config, identity, authority, location, available);
+        try (FileChannel data = SegmentOwnedFiles.open(authority.ownedFiles(),
+                IsolatedSegmentFiles.dataPath(config, address.fileIndex()),
+                StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)) {
+            return readRecord(config, identity, location, scratch, data, available);
+        }
+    }
+
+    static Result readPendingManifest(IsolatedSegmentConfig config, SegmentFileHeader identity,
+            SegmentArenaControlLog authority, long cut, Location location, ByteBuffer scratch, FileChannel data)
+            throws IOException {
+        BooleanSupplier available = () -> authority.pendingManifestReadAvailable(location.address().fileIndex(), cut);
+        requireReadGrant(config, identity, authority, location, available);
+        return readRecord(config, identity, location, scratch, data, available);
+    }
+
+    private static void requireReadGrant(IsolatedSegmentConfig config, SegmentFileHeader identity,
+            SegmentArenaControlLog authority, Location location, BooleanSupplier available) throws IOException {
         SegmentBatchFormat.Address address = location.address();
-        if (!authority.matchesScope(config, identity) || !authority.dataFileAvailable(address.fileIndex())
+        if (!authority.matchesScope(config, identity) || !available.getAsBoolean()
                 || address.fileIndex() >= config.dataFiles()
                 || address.shard() >= config.logicalShards()
                 || address.fileIndex() != address.shard() % config.dataFiles()
@@ -566,48 +638,49 @@ final class SegmentPointRead {
                         address.generation().value())) {
             throw new IOException("Point read has no current Arena grant or valid DATA range");
         }
-        try (FileChannel data = SegmentOwnedFiles.open(authority.ownedFiles(),
-                IsolatedSegmentFiles.dataPath(config, address.fileIndex()),
-                StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)) {
-            if (data.size() != config.bytesPerFile()) {
-                throw new IOException("DATA file size mismatch");
-            }
-            ByteBuffer fileHeader = readAligned(data, 0, 4096, scratch);
-            identity.validate(fileHeader, config, address.fileIndex());
-            ByteBuffer batchHeader = readAligned(data, address.offset(), address.offset() + 4096, scratch);
-            int batchLength = SegmentBatchParser.batchLength(batchHeader, address, config.bytesPerFile());
-            if (batchLength != location.batchLength()) {
-                throw new IOException("Locator batch length mismatch");
-            }
-            long recordStart = location.recordOffset();
-            long regionEnd = address.offset() + 128L + batchHeader.getInt(80);
-            if (recordStart < address.offset() + 128 || location.recordLength() < 196
-                    || location.recordLength() > SegmentBatchFormat.RECORD_HEADER + 1024 * 1024 + 36
-                    || recordStart > regionEnd - location.recordLength()) {
-                throw new IOException("Locator record lies outside the batch record region");
-            }
-            long headerStart = alignDown(recordStart);
-            long headerEnd = alignUp(recordStart + SegmentBatchFormat.RECORD_HEADER);
-            ByteBuffer recordHeader = readAligned(data, headerStart, headerEnd, scratch);
-            int headerOffset = Math.toIntExact(recordStart - headerStart);
-            int recordLength = SegmentBatchParser.recordLength(recordHeader.slice(headerOffset,
-                    SegmentBatchFormat.RECORD_HEADER));
-            if (recordLength != location.recordLength()) {
-                throw new IOException("Locator record length mismatch");
-            }
-            long recordEnd = alignUp(recordStart + recordLength);
-            int headerBytes = recordHeader.remaining();
-            ByteBuffer content = readAligned(data, headerStart, recordEnd, scratch);
-            SegmentBatchParser.Record record = SegmentBatchParser.parseRecord(
-                    content.slice(headerOffset, recordLength), address, recordStart);
-            if (!record.context().equals(location.context()) || record.entryId() != location.entryId()) {
-                throw new IOException("Locator ledger identity or entry ID mismatch");
-            }
-            if (!authority.dataFileAvailable(address.fileIndex())) {
-                throw new IOException("DATA file became unavailable before read completion");
-            }
-            return new Result(record, 4096L + 4096 + headerBytes + content.remaining());
+    }
+
+    private static Result readRecord(IsolatedSegmentConfig config, SegmentFileHeader identity, Location location,
+            ByteBuffer scratch, FileChannel data, BooleanSupplier available) throws IOException {
+        var address = location.address();
+        if (data.size() != config.bytesPerFile()) {
+            throw new IOException("DATA file size mismatch");
         }
+        ByteBuffer fileHeader = readAligned(data, 0, 4096, scratch);
+        identity.validate(fileHeader, config, address.fileIndex());
+        ByteBuffer batchHeader = readAligned(data, address.offset(), address.offset() + 4096, scratch);
+        int batchLength = SegmentBatchParser.batchLength(batchHeader, address, config.bytesPerFile());
+        if (batchLength != location.batchLength()) {
+            throw new IOException("Locator batch length mismatch");
+        }
+        long recordStart = location.recordOffset();
+        long regionEnd = address.offset() + 128L + batchHeader.getInt(80);
+        if (recordStart < address.offset() + 128 || location.recordLength() < 196
+                || location.recordLength() > SegmentBatchFormat.RECORD_HEADER + 1024 * 1024 + 36
+                || recordStart > regionEnd - location.recordLength()) {
+            throw new IOException("Locator record lies outside the batch record region");
+        }
+        long headerStart = alignDown(recordStart);
+        long headerEnd = alignUp(recordStart + SegmentBatchFormat.RECORD_HEADER);
+        ByteBuffer recordHeader = readAligned(data, headerStart, headerEnd, scratch);
+        int headerOffset = Math.toIntExact(recordStart - headerStart);
+        int recordLength = SegmentBatchParser.recordLength(recordHeader.slice(headerOffset,
+                SegmentBatchFormat.RECORD_HEADER));
+        if (recordLength != location.recordLength()) {
+            throw new IOException("Locator record length mismatch");
+        }
+        long recordEnd = alignUp(recordStart + recordLength);
+        int headerBytes = recordHeader.remaining();
+        ByteBuffer content = readAligned(data, headerStart, recordEnd, scratch);
+        SegmentBatchParser.Record record = SegmentBatchParser.parseRecord(
+                content.slice(headerOffset, recordLength), address, recordStart);
+        if (!record.context().equals(location.context()) || record.entryId() != location.entryId()) {
+            throw new IOException("Locator ledger identity or entry ID mismatch");
+        }
+        if (!available.getAsBoolean()) {
+            throw new IOException("DATA file became unavailable before read completion");
+        }
+        return new Result(record, 4096L + 4096 + headerBytes + content.remaining());
     }
 
     /** Isolated Bookie route gate around a physical candidate; caller still validates its current selector. */

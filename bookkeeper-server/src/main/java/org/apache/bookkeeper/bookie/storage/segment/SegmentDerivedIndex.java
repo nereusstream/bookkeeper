@@ -139,6 +139,19 @@ final class SegmentDerivedIndex implements AutoCloseable {
         return config.directory().resolve("derived-index");
     }
 
+    /** Existing RocksDB native files are confined to this original root. Coverage is checked separately. */
+    static boolean rebuildFile(IsolatedSegmentConfig config, Path path) {
+        if (!directory(config).equals(path.getParent())) {
+            return false;
+        }
+        String name = path.getFileName().toString();
+        return switch (name) {
+            case "CURRENT", "IDENTITY", "LOCK", "LOG" -> true;
+            default -> name.matches("LOG\\.old\\.[0-9]+|(?:MANIFEST|OPTIONS)-[0-9]+(?:\\.dbtmp)?"
+                    + "|[0-9]+\\.(?:log|sst|ldb|blob|dbtmp)");
+        };
+    }
+
     static Path publication(IsolatedSegmentConfig config, int slot) {
         if (slot < 0 || slot > 1) {
             throw new IllegalArgumentException("Invalid index coverage slot");

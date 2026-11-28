@@ -2543,6 +2543,13 @@ final class SegmentArenaControlLog implements AutoCloseable {
         return firstFailure;
     }
 
+    synchronized boolean pendingManifestReadAvailable(int file, long cut) {
+        return !inspectionOnly && !closed && !failed && !writing && pending == null && rotating == null
+                && sessionOpen && sessionOwner == null && manifestFirstOpenRecord != null
+                && durableThrough == cut && appliedThrough == cut && file >= 0 && file < dataBlocked.length
+                && !dataBlocked[file] && !quarantineReserved[file];
+    }
+
     synchronized boolean dataFileAvailable(int file) {
         return !closed && !failed && file >= 0 && file < dataBlocked.length && !dataBlocked[file]
                 && (!sessionOpen || sessionOwner != null);
