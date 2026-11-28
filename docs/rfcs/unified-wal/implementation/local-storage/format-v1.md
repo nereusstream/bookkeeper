@@ -212,6 +212,12 @@ action 6 只接受原发布 owner 验证全组 active 并清理完成后构造�
 
 历史区固定头为 208 字节，大端，依次为 `UWBHIST1`（8 字节）、schema u32 `1`、flags u32（位 0 有选中原 base、位 1 base 已压缩、位 2 有原 rotation root），以及原物理代、checkpoint 代、cut、log offset、UWMA birth（各 u64）。随后是 32 字节 manifest identity、32 字节 UWMA 摘要、原 Bookie 目录 dev/ino（各 u64）、base 和 suffix 两个 u32 计数、64 字节原 base `Reference`。缺少 base 时该引用为全零。若有原 rotation root，下接原 4096 字节 Bookie 根页，再接实际选中原 base 的记录与到原 cut 为止的连续 Journal 记录。每行沿用 `sequence:u64, status:u32, length:u32, canonical record[length]`，journal 记录保持真实顺序及结果，包括虚拟重放的原根提交。历史重放同时核对原根提交、原物理边界、原 reference 和各条结果。由真实重放重算原 `historyDigest` 并比对受保护 UWMA。当前 Bookie 记录单独重放，随后应用当前 journal suffix。
 
+### Arena checkpoint schema 4
+
+仅适用于保留已消费 OPEN 原物理上下文的 manifest Arena。沿用 128 字节镜像 envelope 和 64 字节 `Reference`。镜像 `version` 为 `4`，偏移 80 的 u32 为规范、压缩后的 Arena 记录数，偏移 84 的 u32 为紧接记录的原物理上下文字节数，88 至 123 为零。记录流与原物理上下文共同计入原镜像大小上限，`Reference` 的 SHA-256 覆盖两者。
+
+原物理上下文从 ASCII `UWAO0001`（8 字节）和原物理代 u64 开始，整数均为大端。原代为 1 时共 16 字节。原代至少为 2 时共 176 字节，后接原轮转根的第一份 64 字节 `Reference`、16 字节提交 UUID、第二份 64 字节 `Reference` 和 16 字节提交 UUID。可从这些字段派生原规范 4096 字节 Arena rotation header，镜像记录流仍只有一份。schema 3 继续专属 Bookie，Arena v1/v2 与 `Reference`、发布页和轮转根的编码保持兼容。
+
 文件隔离后续 ALLOC 条件失败，原 grant 和 stream 起点仍保留。实际故障可先设置易失准入 gate，只有日志中的 DEVICE_STATE 改变重放状态。持久隔离和无法解析的 OPEN 在控制重放后阻止物理重开。缺少隔离记录或后续 DATA sync 成功均无法解除该限制。实际 driver 和生命周期验证见[本地状态](README.md)。
 
 实际绑定的DATA合批路径在I/O前为该记录共享预留每文件160字节逻辑控制日志容量（128-byte header、16-byte body、16-byte footer）及原owner通知完成槽。普通控制追加不能占用这份容量，未知结果不释放实际I/O资源；成功DATA不写故障记录，只在I/O/owner终结后归还预留。控制忙时每文件保留一条通知并按原序执行，停收仍使用原ticket排空；预留不足先背压，Arena关闭/物理重开拒绝未终结通知。这不预分配实际文件系统空间，也不证明记录落盘前退出、实际控制I/O或owner失败已可跨重启解析。

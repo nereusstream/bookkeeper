@@ -48,6 +48,57 @@ final class SegmentControlRotation {
         }
     }
 
+    /** The Arena physical root used to authenticate the consumed OPEN, before continuation rotation. */
+    record ArenaOpenOrigin(Root root) {
+        private static final long MAGIC = 0x5557414f30303031L; // UWAO0001
+        static final int UNROTATED_BYTES = 16;
+        static final int ROTATED_BYTES = 176;
+
+        long generation() {
+            return root == null ? 1 : root.generation();
+        }
+
+        ByteBuffer encode() {
+            ByteBuffer bytes = ByteBuffer.allocate(root == null ? UNROTATED_BYTES : ROTATED_BYTES)
+                    .putLong(MAGIC).putLong(generation());
+            if (root != null) {
+                bytes.put(root.first().encode()).putLong(root.firstId().getMostSignificantBits())
+                        .putLong(root.firstId().getLeastSignificantBits());
+                bytes.put(root.second().encode()).putLong(root.secondId().getMostSignificantBits())
+                        .putLong(root.secondId().getLeastSignificantBits());
+            }
+            return bytes.flip();
+        }
+
+        static ArenaOpenOrigin decode(ByteBuffer encoded, long through, long maxLogBytes) throws IOException {
+            int size = encoded.remaining();
+            if ((size != UNROTATED_BYTES && size != ROTATED_BYTES) || encoded.getLong(0) != MAGIC) {
+                throw new IOException("Invalid Arena OPEN origin envelope");
+            }
+            long generation = encoded.getLong(8);
+            if (size == UNROTATED_BYTES && generation == 1) {
+                return new ArenaOpenOrigin(null);
+            }
+            if (size != ROTATED_BYTES || generation <= 1) {
+                throw new IOException("Invalid Arena OPEN origin generation");
+            }
+            try {
+                var root = new Root(generation, SegmentControlCheckpoint.decodeReference(encoded.slice(16, 64)),
+                        new UUID(encoded.getLong(80), encoded.getLong(88)),
+                        SegmentControlCheckpoint.decodeReference(encoded.slice(96, 64)),
+                        new UUID(encoded.getLong(160), encoded.getLong(168)));
+                if (root.through() >= through || root.second().logOffset() > maxLogBytes - 208
+                        || root.first().payloadBytes() - maxLogBytes > maxLogBytes
+                        || root.second().payloadBytes() - maxLogBytes > maxLogBytes) {
+                    throw new IOException("Arena OPEN origin is outside the checkpoint bounds");
+                }
+                return new ArenaOpenOrigin(root);
+            } catch (IllegalArgumentException invalid) {
+                throw new IOException("Invalid Arena OPEN origin root", invalid);
+            }
+        }
+    }
+
     static Path path(IsolatedSegmentConfig config, SegmentControlFormat.Owner owner, long generation) {
         String prefix = owner == SegmentControlFormat.Owner.ARENA ? "arena" : "bookie";
         return config.directory().resolve(prefix + "-control-generation-" + (generation % 2 == 0 ? "a" : "b"));

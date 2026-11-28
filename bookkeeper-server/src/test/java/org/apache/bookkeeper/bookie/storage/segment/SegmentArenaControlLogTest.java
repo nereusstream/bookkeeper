@@ -613,6 +613,56 @@ public class SegmentArenaControlLogTest {
     }
 
     @Test
+    public void arenaOpenOriginIsBoundToTheImageAndDeliveredBeforeRecordReplay() throws Exception {
+        var config = config();
+        Files.createDirectory(config.directory());
+        var scalar = identity();
+        var manifest = new SegmentArenaManifest(scalar.incarnation(), scalar.bookieId(),
+                List.of(new SegmentArenaManifest.Arena(scalar.arenaId(), config.directory(), config.dataFiles(),
+                        config.bytesPerFile())), config.directory().resolveSibling("control"),
+                java.util.Collections.nCopies(config.logicalShards(), 0));
+        var identity = SegmentFileHeader.forArena(manifest, 0);
+        var owner = SegmentControlFormat.Owner.ARENA;
+        var first = new SegmentControlCheckpoint.Reference(1, 0, 0, 4096, 200, "10".repeat(32));
+        var second = new SegmentControlCheckpoint.Reference(2, 1, 1, 4304, 400, "20".repeat(32));
+        var root = new SegmentControlRotation.Root(2, first, new UUID(0, 1), second, new UUID(0, 2));
+        var frame = SegmentControlFormat.encode(SegmentControlFormat.Type.ALLOC, new Generation(1), 4,
+                new UUID(0, 4), new Generation(1), 0, ByteBuffer.allocate(64));
+        var operation = new SegmentControlCheckpoint.Operation(4, 1, frame);
+        long limit = 32768;
+        for (var origin : List.of(new SegmentControlRotation.ArenaOpenOrigin(null),
+                new SegmentControlRotation.ArenaOpenOrigin(root))) {
+            var image = new SegmentControlCheckpoint.Snapshot(4, 8192, List.of(operation), true, null, origin);
+            var reference = SegmentControlCheckpoint.reference(3, 0, image, limit);
+            assertThrows(IOException.class, () -> SegmentControlCheckpoint.write(config, identity,
+                    SegmentControlFormat.Owner.BOOKIE, reference, image, new SegmentFileIo()));
+            SegmentControlCheckpoint.write(config, identity, owner, reference, image, new SegmentFileIo());
+            SegmentControlCheckpoint.verify(config, identity, owner, reference, image, limit);
+            assertEquals(origin, SegmentControlCheckpoint.read(config, identity, owner, reference, limit)
+                    .arenaOrigin());
+            assertThrows(IOException.class, () -> SegmentControlCheckpoint.replayRecords(
+                    config, identity, owner, reference, limit, (record, compacted) -> { }));
+            var observed = new AtomicReference<SegmentControlRotation.ArenaOpenOrigin>();
+            SegmentControlCheckpoint.replayArenaRecords(config, identity, reference, limit, observed::set,
+                    (record, compacted) -> {
+                        assertEquals(origin, observed.get());
+                        assertEquals(frame, record.record());
+                        assertTrue(compacted);
+                    }, null);
+        }
+        var image = SegmentControlCheckpoint.path(config, owner, 0);
+        var bytes = Files.readAllBytes(image);
+        var reference = SegmentControlCheckpoint.reference(3, 0, new SegmentControlCheckpoint.Snapshot(
+                4, 8192, List.of(operation), true, null, new SegmentControlRotation.ArenaOpenOrigin(root)), limit);
+        // Alter only an origin UUID. The footer still decodes but is no longer the published image.
+        bytes[bytes.length - 1] ^= 4;
+        Files.write(image, bytes);
+        assertTrue(assertThrows(IOException.class,
+                () -> SegmentControlCheckpoint.read(config, identity, owner, reference, limit))
+                .getMessage().contains("payload digest"));
+    }
+
+    @Test
     public void checkpointReplayConsumesRecordsWithoutMaterializingTheWholeImage() throws Exception {
         var standard = java.lang.management.ManagementFactory.getThreadMXBean();
         org.junit.Assume.assumeTrue(standard instanceof com.sun.management.ThreadMXBean);

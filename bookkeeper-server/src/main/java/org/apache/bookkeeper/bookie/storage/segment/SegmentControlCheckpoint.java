@@ -72,10 +72,16 @@ final class SegmentControlCheckpoint {
     }
 
     record Snapshot(long through, long logOffset, List<? extends ImageRecord> operations,
-                    boolean compactedCheckpointHistory, SegmentBookieCutHistory bookieHistory) {
+                    boolean compactedCheckpointHistory, SegmentBookieCutHistory bookieHistory,
+                    SegmentControlRotation.ArenaOpenOrigin arenaOrigin) {
+        Snapshot(long through, long logOffset, List<? extends ImageRecord> operations,
+                boolean compactedCheckpointHistory, SegmentBookieCutHistory bookieHistory) {
+            this(through, logOffset, operations, compactedCheckpointHistory, bookieHistory, null);
+        }
+
         Snapshot(long through, long logOffset, List<? extends ImageRecord> operations,
                 boolean compactedCheckpointHistory) {
-            this(through, logOffset, operations, compactedCheckpointHistory, null);
+            this(through, logOffset, operations, compactedCheckpointHistory, null, null);
         }
 
         Snapshot(long through, long logOffset, List<? extends ImageRecord> operations) {
@@ -83,7 +89,14 @@ final class SegmentControlCheckpoint {
         }
 
         Snapshot {
+            if (bookieHistory != null && arenaOrigin != null) {
+                throw new IllegalArgumentException("Control checkpoint cannot contain two owner extensions");
+            }
             operations = List.copyOf(operations);
+        }
+
+        private ByteBuffer extension() {
+            return bookieHistory != null ? bookieHistory.bytes() : arenaOrigin != null ? arenaOrigin.encode() : null;
         }
     }
 
@@ -100,13 +113,13 @@ final class SegmentControlCheckpoint {
             digest.update(prefix(prefix, operation, record.remaining()));
             digest.update(record);
         }
-        if (snapshot.bookieHistory() != null) {
-            var history = snapshot.bookieHistory().bytes();
-            length += history.remaining();
+        ByteBuffer extension = snapshot.extension();
+        if (extension != null) {
+            length += extension.remaining();
             if (length > Integer.MAX_VALUE || length - maxLogBytes > maxLogBytes) {
-                throw new IOException("Bookie checkpoint and its original cut exceed the control-state budget");
+                throw new IOException("Control checkpoint and its original history exceed the control-state budget");
             }
-            digest.update(history);
+            digest.update(extension);
         }
         return new Reference(generation, slot, snapshot.through(), snapshot.logOffset(), (int) length,
                 HexFormat.of().formatHex(digest.digest()));
@@ -125,16 +138,24 @@ final class SegmentControlCheckpoint {
                 || history.through > snapshot.through())) {
             throw new IOException("Original Bookie history is outside the current compacted Bookie image");
         }
+        var origin = snapshot.arenaOrigin();
+        if (origin != null && (owner != SegmentControlFormat.Owner.ARENA || !snapshot.compactedCheckpointHistory()
+                || identity.manifest() == null || snapshot.operations().isEmpty()
+                || origin.root() != null && origin.root().through() >= snapshot.through())) {
+            throw new IOException("Arena OPEN origin is outside the current compacted manifest Arena image");
+        }
+        ByteBuffer extension = snapshot.extension();
         try (FileChannel file = SegmentOwnedFiles.open(files, path(config, owner, reference.slot()),
                 StandardOpenOption.CREATE,
                 StandardOpenOption.READ, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING,
                 LinkOption.NOFOLLOW_LINKS)) {
             io.writeFully(file, identity.encode(config, fileId(owner, reference.slot())), 0);
             ByteBuffer header = envelope(128, imageMagic(owner), reference);
-            header.putInt(8, history != null ? 3 : snapshot.compactedCheckpointHistory() ? 2 : 1);
+            int version = origin != null ? 4 : history != null ? 3 : snapshot.compactedCheckpointHistory() ? 2 : 1;
+            header.putInt(8, version);
             header.putInt(80, snapshot.operations().size());
-            if (history != null) {
-                header.putInt(84, history.bytes().remaining());
+            if (extension != null) {
+                header.putInt(84, extension.remaining());
             }
             checksum(header);
             io.writeFully(file, header, 4096);
@@ -146,8 +167,8 @@ final class SegmentControlCheckpoint {
                 io.writeFully(file, record, offset + 16);
                 offset += 16L + record.remaining();
             }
-            if (history != null) {
-                io.writeFully(file, history.bytes(), offset);
+            if (extension != null) {
+                io.writeFully(file, extension, offset);
             }
             io.force(file, true);
         }
@@ -163,12 +184,17 @@ final class SegmentControlCheckpoint {
                        Reference reference, Snapshot expected, long maxLogBytes, SegmentOwnedFiles files)
             throws IOException {
         read(config, identity, owner, reference, maxLogBytes,
-                Objects.requireNonNull(expected, "expected"), null, files);
+                Objects.requireNonNull(expected, "expected"), null, null, files);
     }
 
     @FunctionalInterface
     interface RecordReplay {
         void accept(Operation operation, boolean compactedHistory) throws IOException;
+    }
+
+    @FunctionalInterface
+    interface ArenaOriginReplay {
+        void accept(SegmentControlRotation.ArenaOpenOrigin origin) throws IOException;
     }
 
     /** Loan each record only until its callback returns; recovery state is tentative until full validation. */
@@ -181,7 +207,15 @@ final class SegmentControlCheckpoint {
     static void replayRecords(IsolatedSegmentConfig config, SegmentFileHeader identity,
                               SegmentControlFormat.Owner owner, Reference reference, long maxLogBytes,
                               RecordReplay replay, SegmentOwnedFiles files) throws IOException {
-        read(config, identity, owner, reference, maxLogBytes, null, Objects.requireNonNull(replay, "replay"), files);
+        read(config, identity, owner, reference, maxLogBytes,
+                null, Objects.requireNonNull(replay, "replay"), null, files);
+    }
+
+    static void replayArenaRecords(IsolatedSegmentConfig config, SegmentFileHeader identity,
+            Reference reference, long maxLogBytes, ArenaOriginReplay origin, RecordReplay replay,
+            SegmentOwnedFiles files) throws IOException {
+        read(config, identity, SegmentControlFormat.Owner.ARENA, reference, maxLogBytes, null,
+                Objects.requireNonNull(replay, "replay"), Objects.requireNonNull(origin, "origin"), files);
     }
 
     static Snapshot read(IsolatedSegmentConfig config, SegmentFileHeader identity, SegmentControlFormat.Owner owner,
@@ -191,13 +225,14 @@ final class SegmentControlCheckpoint {
 
     static Snapshot read(IsolatedSegmentConfig config, SegmentFileHeader identity, SegmentControlFormat.Owner owner,
                          Reference reference, long maxLogBytes, SegmentOwnedFiles files) throws IOException {
-        return read(config, identity, owner, reference, maxLogBytes, null, null, files);
+        return read(config, identity, owner, reference, maxLogBytes, null, null, null, files);
     }
 
     /** Retained reads own records; verification and replay consume scratch before reuse. */
     private static Snapshot read(IsolatedSegmentConfig config, SegmentFileHeader identity,
                                  SegmentControlFormat.Owner owner, Reference reference, long maxLogBytes,
-                                 Snapshot expected, RecordReplay replay, SegmentOwnedFiles files) throws IOException {
+                                 Snapshot expected, RecordReplay replay, ArenaOriginReplay originReplay,
+                                 SegmentOwnedFiles files) throws IOException {
         if (reference.payloadBytes() - maxLogBytes > maxLogBytes) {
             throw new IOException("Control checkpoint exceeds its control-state budget");
         }
@@ -211,29 +246,50 @@ final class SegmentControlCheckpoint {
             identity.validate(identityBytes, config, fileId(owner, reference.slot()));
             ByteBuffer header = ByteBuffer.allocate(128);
             SegmentFileIo.readFully(file, header, 4096);
-            int maxVersion = owner == SegmentControlFormat.Owner.BOOKIE ? 3 : 2;
+            int maxVersion = owner == SegmentControlFormat.Owner.BOOKIE ? 3 : 4;
             if (!reference.equals(parseEnvelope(header, imageMagic(owner), maxVersion))) {
                 throw new IOException("Control checkpoint content identity differs from its commit");
             }
             int version = header.getInt(8);
-            int historyBytes = version == 3 ? header.getInt(84) : 0;
-            if (version == 3 && (historyBytes <= 0 || historyBytes >= reference.payloadBytes() || replay != null)) {
+            int extensionBytes = version >= 3 ? header.getInt(84) : 0;
+            if (version == 3 && (owner != SegmentControlFormat.Owner.BOOKIE || replay != null
+                    || extensionBytes <= 0 || extensionBytes >= reference.payloadBytes())) {
                 throw new IOException("Invalid original Bookie history segment or reader");
             }
-            long endOfRecords = file.size() - historyBytes;
+            if (version == 4 && (identity.manifest() == null || replay != null && originReplay == null
+                    || extensionBytes != SegmentControlRotation.ArenaOpenOrigin.UNROTATED_BYTES
+                        && extensionBytes != SegmentControlRotation.ArenaOpenOrigin.ROTATED_BYTES
+                    || extensionBytes >= reference.payloadBytes())) {
+                throw new IOException("Invalid Arena OPEN origin segment or reader");
+            }
+            long endOfRecords = file.size() - extensionBytes;
             int count = header.getInt(80);
-            if (count < 0 || count > (reference.payloadBytes() - historyBytes) / 160
+            if (count < 0 || count > (reference.payloadBytes() - extensionBytes) / 160
                     || (reference.through() == -1) != (count == 0)) {
                 throw new IOException("Invalid Control checkpoint operation count");
             }
-            zero(header, version == 3 ? 88 : 84, 124);
+            zero(header, version >= 3 ? 88 : 84, 124);
             boolean compactedHistory = version >= 2;
+            ByteBuffer expectedExtension = expected == null ? null : expected.extension();
             if (expected != null && (expected.through() != reference.through()
                     || expected.logOffset() != reference.logOffset() || expected.operations().size() != count
                     || expected.compactedCheckpointHistory() != compactedHistory
-                    || (expected.bookieHistory() == null ? 0 : expected.bookieHistory().bytes().remaining())
-                        != historyBytes)) {
+                    || (expectedExtension == null ? 0 : expectedExtension.remaining()) != extensionBytes)) {
                 throw new IOException("Control checkpoint differs from its frozen applied state");
+            }
+            ByteBuffer arenaExtension = null;
+            SegmentControlRotation.ArenaOpenOrigin origin = null;
+            if (version == 4) {
+                arenaExtension = ByteBuffer.allocate(extensionBytes);
+                SegmentFileIo.readFully(file, arenaExtension, endOfRecords);
+                origin = SegmentControlRotation.ArenaOpenOrigin.decode(arenaExtension, reference.through(),
+                        maxLogBytes);
+                if (expected != null && !arenaExtension.equals(expectedExtension)) {
+                    throw new IOException("Arena OPEN origin differs from its frozen physical context");
+                }
+                if (originReplay != null) {
+                    originReplay.accept(origin);
+                }
             }
             MessageDigest digest = sha256();
             boolean retain = expected == null && replay == null;
@@ -280,15 +336,18 @@ final class SegmentControlCheckpoint {
                 throw new IOException("Control checkpoint record segment did not end at its boundary");
             }
             SegmentBookieCutHistory history = null;
-            if (historyBytes > 0) {
-                ByteBuffer encoded = ByteBuffer.allocate(historyBytes);
+            if (version == 3) {
+                ByteBuffer encoded = ByteBuffer.allocate(extensionBytes);
                 SegmentFileIo.readFully(file, encoded, endOfRecords);
                 digest.update(encoded.duplicate());
                 history = SegmentBookieCutHistory.decode(encoded, maxLogBytes);
                 if (history.through > reference.through()
-                        || expected != null && !expected.bookieHistory().bytes().equals(encoded)) {
+                        || expected != null && !encoded.equals(expectedExtension)) {
                     throw new IOException("Bookie checkpoint history differs from its frozen original cut");
                 }
+            }
+            if (arenaExtension != null) {
+                digest.update(arenaExtension);
             }
             if (!reference.digest().equals(HexFormat.of().formatHex(digest.digest()))) {
                 throw new IOException("Control checkpoint payload digest mismatch");
@@ -297,7 +356,8 @@ final class SegmentControlCheckpoint {
                 return null; // The replay callback owns decoded fields, never the borrowed record backing.
             }
             return expected != null ? expected
-                    : new Snapshot(reference.through(), reference.logOffset(), operations, compactedHistory, history);
+                    : new Snapshot(reference.through(), reference.logOffset(), operations, compactedHistory,
+                            history, origin);
         }
     }
 
