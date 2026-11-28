@@ -47,6 +47,7 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.locks.LockSupport;
 import java.util.function.BooleanSupplier;
 import javax.crypto.SecretKey;
@@ -730,6 +731,23 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
     SwitchPrefixObservation observeClosedManifestSwitchPrefix(ProfileManifestClosedAdmission.Scope scope,
             UUID operation, int maximumRows, long maximumDataReadBytes, Duration timeout,
             ZKProfileReservationStore reservations) throws Exception {
+        return inspectOrSwitchClosedManifest(scope, operation, maximumRows, maximumDataReadBytes, timeout,
+                reservations, null, new NativeIOImpl());
+    }
+
+    /** Controlled physical DATA switch only. Retained originals, stages and controls remain in place. */
+    SwitchPrefixObservation switchClosedManifestData(ProfileManifestClosedAdmission.Scope scope,
+            UUID operation, int maximumRows, long maximumDataReadBytes, Duration timeout,
+            ZKProfileReservationStore reservations, SegmentClosedReconstruction.OldPublisher publisher,
+            NativeIOImpl nativeIo) throws Exception {
+        return inspectOrSwitchClosedManifest(scope, operation, maximumRows, maximumDataReadBytes, timeout,
+                reservations, Objects.requireNonNull(publisher), Objects.requireNonNull(nativeIo));
+    }
+
+    private SwitchPrefixObservation inspectOrSwitchClosedManifest(ProfileManifestClosedAdmission.Scope scope,
+            UUID operation, int maximumRows, long maximumDataReadBytes, Duration timeout,
+            ZKProfileReservationStore reservations, SegmentClosedReconstruction.OldPublisher publisher,
+            NativeIOImpl nativeIo) throws Exception {
         requireSwitchScope(scope);
         Objects.requireNonNull(operation, "operation");
         var rows = new SegmentStorageInspector.RecoveryRows(maximumRows);
@@ -746,7 +764,6 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
                     }
                     var stages = members.stream().map(member -> member.config.directory()
                             .resolve(".closed-manifest-image-" + operation)).toList();
-                    var nativeIo = new NativeIOImpl();
                     var buffer = ByteBuffer.allocate(SegmentClosedReconstruction.COPY_BYTES);
                     var protectedObjects = new HashSet<>(paths);
                     SegmentDataRecovery.AuditCheckpoint checkpoint = () -> requireSwitchAuditLive(deadline);
@@ -755,21 +772,87 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
                     requireRecoveryPaths(paths, deadline);
                     var original = readRecoveryDependencies(rows, deadline, stages, placement);
                     requireOriginalSwitchCut(ready.admitted().admission(), paths, original);
+                    if (publisher != null) {
+                        SegmentDataRecovery.AuditCheckpoint authority = () ->
+                                requireSwitchAuthority(ready, reservations, publisher, deadline);
+                        authority.check();
+                        installSwitchData(stages, placement, nativeIo, authority);
+                    }
+                    var installed = observeSwitchPlacements(ready, stages, protectedObjects, nativeIo,
+                            buffer, checkpoint);
+                    if (publisher == null ? !placement.equals(installed) : installed.stream().flatMap(List::stream)
+                            .anyMatch(phase -> phase != SegmentManifestSwitchPrefix.Phase.INSTALLED)) {
+                        throw new IOException("Manifest READY switch has an unexpected final DATA placement");
+                    }
                     var after = readRecoveryDependencies(new SegmentStorageInspector.RecoveryRows(maximumRows),
-                            deadline, stages, placement);
+                            deadline, stages, installed);
                     if (!original.equals(after)) {
                         throw new IOException("Manifest switch original controls changed during observation");
                     }
-                    if (!ready.equals(reservations.readManifestClosedReady(scope, deadline))) {
+                    requireRecoveryPaths(paths, deadline);
+                    if (publisher != null) {
+                        requireSwitchAuthority(ready, reservations, publisher, deadline);
+                    } else if (!ready.equals(reservations.readManifestClosedReady(scope, deadline))) {
                         throw new IOException("Manifest switch lost its original native READY during observation");
                     }
-                    if (!placement.equals(observeSwitchPlacements(ready, stages, protectedObjects, nativeIo,
-                            buffer, checkpoint))) {
-                        throw new IOException("Manifest READY switch placement changed during observation");
-                    }
-                    requireRecoveryPaths(paths, deadline);
-                    return new SwitchPrefixObservation(ready, placement);
+                    return new SwitchPrefixObservation(ready, installed);
                 });
+    }
+
+    private void requireSwitchAuthority(ProfileManifestClosedReady.Receipt ready,
+            ZKProfileReservationStore reservations, SegmentClosedReconstruction.OldPublisher publisher,
+            long deadline) throws IOException {
+        var admission = ready.admitted().admission();
+        requireSwitchAuditLive(deadline);
+        try {
+            publisher.requireManifestSwitch(manifest, reservations, admission, deadline);
+            if (!ready.equals(reservations.readManifestClosedReady(admission.scope(), deadline))) {
+                throw new IOException("Manifest switch lost its original native READY");
+            }
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new IOException("Manifest switch authority read interrupted", interrupted);
+        } catch (TimeoutException timeout) {
+            throw new IOException("Manifest switch authority read timed out", timeout);
+        }
+        requireSwitchAuditLive(deadline);
+    }
+
+    private void installSwitchData(List<Path> stages, List<List<SegmentManifestSwitchPrefix.Phase>> placements,
+            NativeIOImpl nativeIo, SegmentDataRecovery.AuditCheckpoint authority) throws IOException {
+        for (int arena = 0; arena < members.size(); arena++) {
+            if (placements.get(arena).get(0) != SegmentManifestSwitchPrefix.Phase.ORIGINAL) {
+                var member = members.get(arena);
+                authority.check();
+                SegmentClosedReconstruction.syncPublicationDirectories(member.owned, member.config.directory(),
+                        stages.get(arena));
+            }
+        }
+        for (int arena = 0; arena < members.size(); arena++) {
+            var member = members.get(arena);
+            Path root = member.config.directory();
+            Path stage = stages.get(arena);
+            for (int file = 0; file < placements.get(arena).size(); file++) {
+                var phase = placements.get(arena).get(file);
+                Path active = root.resolve("data-" + file);
+                if (phase == SegmentManifestSwitchPrefix.Phase.ORIGINAL) {
+                    moveSwitchData(member, nativeIo, active, SegmentManifestSwitchPrefix.retained(stage, file),
+                            stage, authority);
+                }
+                if (phase != SegmentManifestSwitchPrefix.Phase.INSTALLED) {
+                    moveSwitchData(member, nativeIo, stage.resolve("image-" + file), active, stage, authority);
+                }
+            }
+        }
+    }
+
+    private static void moveSwitchData(Member member, NativeIOImpl nativeIo, Path from, Path to, Path stage,
+            SegmentDataRecovery.AuditCheckpoint authority) throws IOException {
+        authority.check();
+        // The native observations are not atomic with rename. A failure here can leave this move applied.
+        SegmentClosedReconstruction.rename(nativeIo, from, to);
+        SegmentClosedReconstruction.syncPublicationDirectories(member.owned, member.config.directory(), stage);
+        authority.check();
     }
 
     static long manifestSwitchDataReadBytes(SegmentArenaManifest manifest) throws IOException {

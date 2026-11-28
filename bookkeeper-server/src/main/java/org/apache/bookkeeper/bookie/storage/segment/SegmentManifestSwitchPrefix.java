@@ -118,7 +118,7 @@ final class SegmentManifestSwitchPrefix {
         return paths;
     }
 
-    private static Path retained(Path stage, int index) {
+    static Path retained(Path stage, int index) {
         return stage.resolve("retained-old-" + index);
     }
 

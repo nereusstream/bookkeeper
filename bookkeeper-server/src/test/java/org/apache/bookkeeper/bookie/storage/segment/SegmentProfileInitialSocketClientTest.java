@@ -19695,10 +19695,23 @@ public class SegmentProfileInitialSocketClientTest {
         observeManifestNativeClosedCohort(ManifestClosedAudit.SWITCH_PREFIX);
     }
 
+    @Test
+    public void manifestReadySwitchUsesOriginalLocksAndResumesAfterAnUnconfirmedRename() throws Exception {
+        observeManifestNativeClosedCohort(ManifestClosedAudit.SWITCH_DATA);
+    }
+
+    @Test
+    public void manifestReadySwitchStopsAfterOneRenameWhenOriginalNativeAuthorityChanges() throws Exception {
+        observeManifestNativeClosedCohort(ManifestClosedAudit.SWITCH_RACE);
+    }
+
     private enum ManifestClosedAudit {
         OPEN, NATIVE, DATA, SOURCES, ADMISSION, ADMISSION_DELETE, ADMISSION_SOURCE, PREPARATION, PREPARATION_FORCE,
-        READY, READY_SOURCE, SWITCH_PREFIX
+        READY, READY_SOURCE, SWITCH_PREFIX, SWITCH_DATA, SWITCH_RACE
     }
+
+    private record ManifestSwitchNative(ManifestRequirements required, ZKProfileReservationStore reservations,
+            ProfileLedgerMetadataStore metadata, ZKProfileRegistrationStore registry) { }
 
     private void observeManifestNativeClosedCohort(ManifestClosedAudit audit) throws Exception {
         assumeTrue("Unix permission-bit experiment requires a non-root target credential",
@@ -19706,8 +19719,9 @@ public class SegmentProfileInitialSocketClientTest {
         boolean closeEmpty = audit != ManifestClosedAudit.OPEN;
         boolean preparation = audit == ManifestClosedAudit.PREPARATION
                 || audit == ManifestClosedAudit.PREPARATION_FORCE;
+        boolean switching = audit == ManifestClosedAudit.SWITCH_DATA || audit == ManifestClosedAudit.SWITCH_RACE;
         boolean ready = audit == ManifestClosedAudit.READY || audit == ManifestClosedAudit.READY_SOURCE
-                || audit == ManifestClosedAudit.SWITCH_PREFIX;
+                || audit == ManifestClosedAudit.SWITCH_PREFIX || switching;
         boolean imageFixture = preparation || ready;
         boolean admission = audit == ManifestClosedAudit.ADMISSION || audit == ManifestClosedAudit.ADMISSION_DELETE
                 || audit == ManifestClosedAudit.ADMISSION_SOURCE || imageFixture;
@@ -19740,6 +19754,8 @@ public class SegmentProfileInitialSocketClientTest {
                 var registry = admission ? new ZKProfileRegistrationStore(mutationClient, SOCKET_SERVICE_READINESS,
                         ZooDefs.Ids.OPEN_ACL_UNSAFE, Duration.ofSeconds(5)) : second.persistent;
                 var manager = (AbstractZkLedgerManager) fixture.manager;
+                var switchNative = switching ? manifestSwitchNative(mutationClient, manager, registry, root, bookie)
+                        : null;
                 var metadata = new ProfileLedgerMetadataStore(fixture.zk, manager, ZooDefs.Ids.OPEN_ACL_UNSAFE,
                         Duration.ofSeconds(5));
                 var pool = publicProfilePeerPool(fixture, registry);
@@ -19758,14 +19774,20 @@ public class SegmentProfileInitialSocketClientTest {
                     address = initialized.start();
                 }
                 SegmentClosedReconstruction.OldPublisher publisher;
-                try (var child = new ManifestCrashProcess(fixture, layout, root, source, access, address, 2)) {
+                SegmentClosedReconstruction.OldPublisher plainPublisher;
+                try (var child = new ManifestCrashProcess(fixture, layout, root, source, access, address, 2,
+                        switchNative)) {
                     String marker = child.awaitReady();
                     var peer = registry.readPeer(bookie).peer();
                     assertNotNull(peer);
                     assertEquals(child.process.pid() + " " + peer.publisherSession(), marker);
                     assertRegisteredManifest(registry, bookie, address, 2, peer.publisherSession());
-                    publisher = sourceAudit ? SegmentClosedReconstruction.OldPublisher.captureManifest(manifest,
+                    plainPublisher = sourceAudit ? SegmentClosedReconstruction.OldPublisher.captureManifest(manifest,
                             child.process, registry, peer) : null;
+                    var childMarker = marker.split(" ");
+                    publisher = switching ? child.switchLaunch.capture(peer, Long.parseLong(childMarker[0]),
+                            Long.parseLong(childMarker[1]), System.nanoTime() + TimeUnit.SECONDS.toNanos(10))
+                            : plainPublisher;
                     if (publisher != null) {
                         var live = assertThrows(IOException.class, () -> publisher.requireManifestExit(
                                 SegmentFileHeader.forBookie(manifest), registry,
@@ -19821,8 +19843,18 @@ public class SegmentProfileInitialSocketClientTest {
                                 .withAdditionalControl(ready
                                         ? ManifestSegmentStorage.manifestReadyControlBytes(manifest) : 0));
                         if (ready) {
-                            assertManifestReady(fixture, layout, manager, third, imageBudget, rows, timeout,
-                                    transports, publisher, mutationClient, audit, before);
+                            var receipt = assertManifestReady(fixture, layout, manager, third, imageBudget, rows,
+                                    timeout, transports, publisher, mutationClient, audit, before);
+                            if (switching) {
+                                third.service.close();
+                                assertManifestDataSwitch(fixture, layout, rows, receipt, switchNative, publisher,
+                                        plainPublisher, audit == ManifestClosedAudit.SWITCH_RACE, () -> {
+                                            try (var competitor = new ManifestCrashProcess(fixture, layout, root,
+                                                    source, access, address, 3)) {
+                                                competitor.assertWriterLockRejection();
+                                            }
+                                        });
+                            }
                         } else {
                             assertManifestImagePreparation(fixture, layout, manager, imageBudget, rows, timeout,
                                     transports, publisher, mutationClient, audit, before);
@@ -19857,7 +19889,7 @@ public class SegmentProfileInitialSocketClientTest {
                         assertManifestObservationReleased(budget);
                     }
                 }
-                if (audit != ManifestClosedAudit.SWITCH_PREFIX) {
+                if (audit != ManifestClosedAudit.SWITCH_PREFIX && !switching) {
                     try (var refused = layout.owner(manifestWireBudget(layout.capacity()))) {
                         assertThrows(IOException.class, refused::restart);
                     }
@@ -19882,7 +19914,8 @@ public class SegmentProfileInitialSocketClientTest {
         }
     }
 
-    private static void assertManifestReady(Fixture fixture, ManifestWireLayout layout, AbstractZkLedgerManager manager,
+    private static ProfileManifestClosedReady.Receipt assertManifestReady(Fixture fixture, ManifestWireLayout layout,
+            AbstractZkLedgerManager manager,
             ServiceEpisode third, ProfileReceiveBudget budget, int rows, Duration timeout,
             SegmentClosedReconstruction.Sources sources, SegmentClosedReconstruction.OldPublisher publisher,
             ManifestAdmissionZk zk, ManifestClosedAudit audit, Map<Path, String> before) throws Exception {
@@ -20008,6 +20041,152 @@ public class SegmentProfileInitialSocketClientTest {
             third.service.close();
             assertManifestSwitchPrefixes(fixture, layout, rows, timeout, stages, receipt);
         }
+        return receipt;
+    }
+
+    private static ManifestSwitchNative manifestSwitchNative(ZooKeeper zk, AbstractZkLedgerManager manager,
+            ZKProfileRegistrationStore registry, String root, String bookie) throws Exception {
+        var timeout = Duration.ofSeconds(35);
+        var reservations = new ZKProfileReservationStore(zk, "/socket-initial", ZooDefs.Ids.OPEN_ACL_UNSAFE, timeout);
+        var requirements = new ZKProfileStartupRequirementsStore(zk, root, ZooDefs.Ids.OPEN_ACL_UNSAFE, timeout);
+        requirements.bindDeleteAssignments(reservations);
+        var required = new ManifestRequirements(requirements, requirements.readManifest(bookie).observation()
+                .orElseThrow());
+        var metadata = new ProfileLedgerMetadataStore(zk, manager, ZooDefs.Ids.OPEN_ACL_UNSAFE, timeout);
+        return new ManifestSwitchNative(required, reservations, metadata, registry);
+    }
+
+    private void assertManifestDataSwitch(Fixture fixture, ManifestWireLayout layout, int rows,
+            ProfileManifestClosedReady.Receipt ready, ManifestSwitchNative nativeState,
+            SegmentClosedReconstruction.OldPublisher publisher, SegmentClosedReconstruction.OldPublisher plainPublisher,
+            boolean replaceG1, org.junit.function.ThrowingRunnable compete) throws Exception {
+        var manifest = layout.manifest();
+        var timeout = Duration.ofSeconds(35);
+        long bytes = ManifestSegmentStorage.manifestSwitchDataReadBytes(manifest);
+        var budget = manifestWireBudget(layout.capacity().withRecoveryDependencies(manifest.arenas().size(), rows)
+                .withAdditionalData(ManifestSegmentStorage.manifestImageDataBytes())
+                .withAdditionalControl(ManifestSegmentStorage.manifestSwitchControlBytes(manifest)));
+        var scope = ready.admitted().admission().scope();
+        var operation = ready.ready().operation();
+        var stages = manifest.arenas().stream()
+                .map(arena -> arena.directory().resolve(".closed-manifest-image-" + operation)).toList();
+        var original = SegmentManifestSwitchPrefix.Phase.ORIGINAL;
+        var retained = SegmentManifestSwitchPrefix.Phase.RETAINED;
+        var installed = SegmentManifestSwitchPrefix.Phase.INSTALLED;
+        var before = manifestPlacementSnapshot(layout, stages);
+        var nativeIo = new org.apache.bookkeeper.common.util.nativeio.NativeIOImpl();
+        try (var owner = layout.owner(budget)) {
+            var denied = assertThrows(IOException.class, () -> owner.switchClosedManifestData(scope, operation,
+                    rows, bytes, timeout, nativeState.reservations(), plainPublisher, nativeIo));
+            assertTrue(denied.toString(), denied.getMessage().contains("original live-captured launch facts"));
+            assertManifestObservationReleased(budget);
+        }
+        assertEquals(before, manifestPlacementSnapshot(layout, stages));
+        var calls = new AtomicInteger();
+        var interrupted = new org.apache.bookkeeper.common.util.nativeio.NativeIOImpl() {
+            @Override
+            public int renameNoReplace(String from, String to)
+                    throws org.apache.bookkeeper.common.util.nativeio.NativeIOException {
+                assertEquals(1, calls.incrementAndGet());
+                assertEquals(manifest.arenas().get(0).directory().resolve("data-0").toString(), from);
+                assertEquals(stages.get(0).resolve("retained-old-0").toString(), to);
+                if (!replaceG1) {
+                    assertManifestAdmissionHeld(layout, budget);
+                    try {
+                        compete.run();
+                        assertNull(nativeState.registry().readPeer(scope.bookie()).peer());
+                    } catch (Throwable failure) {
+                        throw new AssertionError("Second manifest service did not refuse the held writer lock",
+                                failure);
+                    }
+                }
+                int result = super.renameNoReplace(from, to);
+                if (replaceG1) {
+                    try {
+                        replaceManifestG1(fixture, manifest);
+                    } catch (Exception failure) {
+                        throw new AssertionError("Could not replace the disposable original G1", failure);
+                    }
+                    return result;
+                }
+                throw new org.apache.bookkeeper.common.util.nativeio.NativeIOException(
+                        "Injected loss after actual no-replace and before directory sync");
+            }
+        };
+        try (var owner = layout.owner(budget)) {
+            var failed = assertThrows(IOException.class, () -> owner.switchClosedManifestData(scope, operation,
+                    rows, bytes, timeout, nativeState.reservations(), publisher, interrupted));
+            String reason = replaceG1 ? "original unadvanced G1" : "before directory sync";
+            assertTrue(failed.toString(), failed.getMessage().contains(reason));
+            assertManifestObservationReleased(budget);
+        }
+        assertEquals(1, calls.get());
+        var prefix = List.of(List.of(retained), List.of(original, original), List.of(original));
+        assertManifestSwitchPrefix(fixture, layout, budget, rows, bytes, timeout, ready, prefix, null);
+        if (replaceG1) {
+            var partial = manifestPlacementSnapshot(layout, stages);
+            try (var owner = layout.owner(budget)) {
+                var denied = assertThrows(IOException.class, () -> owner.switchClosedManifestData(scope, operation,
+                        rows, bytes, timeout, nativeState.reservations(), publisher, nativeIo));
+                assertTrue(denied.toString(), denied.getMessage().contains("original unadvanced G1"));
+                assertManifestObservationReleased(budget);
+            }
+            var source = nativeState.required().source().sourceIdentity();
+            recreateManifestRequirements(fixture.zk, source, fixture.zk.getData(source.nodePath(), false, null));
+            try (var owner = layout.owner(budget)) {
+                var denied = assertThrows(IOException.class, () -> owner.switchClosedManifestData(scope, operation,
+                        rows, bytes, timeout, nativeState.reservations(), publisher, nativeIo));
+                assertTrue(denied.toString(), denied.getMessage().contains("commissioned manifest switch source"));
+                assertManifestObservationReleased(budget);
+            }
+            assertEquals(partial, manifestPlacementSnapshot(layout, stages));
+        } else {
+            var allInstalled = List.of(List.of(installed), List.of(installed, installed), List.of(installed));
+            // A fresh owner completes the prefix; a further owner confirms all I with the same original launch.
+            for (int retry = 0; retry < 2; retry++) {
+                try (var owner = layout.owner(budget)) {
+                    var result = owner.switchClosedManifestData(scope, operation, rows, bytes, timeout,
+                            nativeState.reservations(), publisher, nativeIo);
+                    assertEquals(ready, result.ready());
+                    assertEquals(allInstalled, result.arenas());
+                    assertManifestObservationReleased(budget);
+                }
+            }
+            assertManifestSwitchPrefix(fixture, layout, budget, rows, bytes, timeout, ready, allInstalled, null);
+        }
+        var after = manifestPlacementSnapshot(layout, stages);
+        before.digests().forEach((path, digest) -> {
+            if (!path.getFileName().toString().startsWith("data-")
+                    && stages.stream().noneMatch(path::startsWith)) {
+                assertEquals(digest, after.digests().get(path));
+                assertEquals(before.objects().get(path), after.objects().get(path));
+            }
+        });
+        assertEquals(ready, fixture.reservations.readManifestClosedReady(scope));
+        try (var refused = layout.owner(manifestWireBudget(layout.capacity()))) {
+            assertThrows(IOException.class, refused::restart);
+        }
+        assertEquals(after, manifestPlacementSnapshot(layout, stages));
+    }
+
+    private void replaceManifestG1(Fixture fixture, SegmentArenaManifest manifest) throws Exception {
+        var target = new ProfileDeleteRecord.Target(manifest.bookieId().toString(), manifest.incarnation().value());
+        var original = fixture.reservations.readDeleteHead(target).head();
+        String head = actualDeleteStreamPath(fixture, target);
+        String birth = head + "/birth-" + java.util.HexFormat.of().formatHex(original.streamId());
+        String assignment = head + "-assignment";
+        var paths = List.of(head, birth, assignment);
+        var replacements = new ArrayList<org.apache.zookeeper.Op>();
+        for (String path : List.of(birth, head, assignment)) {
+            replacements.add(org.apache.zookeeper.Op.delete(path, 0));
+        }
+        for (String path : paths) {
+            var acl = fixture.zk.getACL(path, new Stat());
+            var bytes = fixture.zk.getData(path, false, null);
+            replacements.add(org.apache.zookeeper.Op.create(path, bytes, acl, CreateMode.PERSISTENT));
+        }
+        fixture.zk.multi(replacements);
+        assertEquals(original, fixture.reservations.readDeleteHead(target).head());
     }
 
     private static void assertManifestSwitchPrefixes(Fixture fixture, ManifestWireLayout layout, int rows,
@@ -21310,12 +21489,19 @@ public class SegmentProfileInitialSocketClientTest {
 
     private final class ManifestCrashProcess implements AutoCloseable {
         private final Process process;
+        private final SegmentClosedReconstruction.ManifestLaunch switchLaunch;
         private final Path ready;
         private final Path log;
 
         ManifestCrashProcess(Fixture fixture, ManifestWireLayout layout, String requiredRoot,
                 ZKProfileStartupRequirementsStore.SourceIdentity source, RetainedManifestAccess access,
                 InetSocketAddress address, long generation) throws Exception {
+            this(fixture, layout, requiredRoot, source, access, address, generation, null);
+        }
+
+        ManifestCrashProcess(Fixture fixture, ManifestWireLayout layout, String requiredRoot,
+                ZKProfileStartupRequirementsStore.SourceIdentity source, RetainedManifestAccess access,
+                InetSocketAddress address, long generation, ManifestSwitchNative switchNative) throws Exception {
             var directory = temporary.newFolder().toPath();
             ready = directory.resolve("ready");
             log = directory.resolve("child.log");
@@ -21340,7 +21526,19 @@ public class SegmentProfileInitialSocketClientTest {
             }
             command.addAll(List.of("-cp", System.getProperty("java.class.path"), ManifestCrashProbe.class.getName(),
                     configuration.toString(), input.toString(), ready.toString()));
-            process = new ProcessBuilder(command).redirectErrorStream(true).redirectOutput(log.toFile()).start();
+            var builder = new ProcessBuilder(command).redirectErrorStream(true).redirectOutput(log.toFile());
+            if (switchNative == null) {
+                switchLaunch = null;
+                process = builder.start();
+            } else {
+                var commissioned = switchNative.required();
+                assertEquals(source, commissioned.source().sourceIdentity());
+                switchLaunch = SegmentClosedReconstruction.ManifestLaunch.start(layout.manifest(),
+                        switchNative.registry(), commissioned.store(), commissioned.source(),
+                        switchNative.reservations(), switchNative.metadata(), builder,
+                        System.nanoTime() + TimeUnit.SECONDS.toNanos(10));
+                process = switchLaunch.child();
+            }
         }
 
         String awaitReady() throws Exception {
@@ -21359,6 +21557,18 @@ public class SegmentProfileInitialSocketClientTest {
             assertEquals(output, code, process.exitValue());
             assertTrue(output, output.lines().anyMatch(terminal::equals));
             System.out.println("UW_MANIFEST_CHILD\n" + output);
+        }
+
+        void assertWriterLockRejection() throws Exception {
+            boolean exited = process.waitFor(15, TimeUnit.SECONDS);
+            String output = Files.readString(log);
+            assertTrue(output, exited);
+            assertNotEquals(output, 0, process.exitValue());
+            assertTrue(output, output.contains("Isolated file scope already has a writer")
+                    && output.contains("SegmentDataFileLock.initialize"));
+            assertFalse(output, output.contains("UW_MANIFEST_SERVICE_READY"));
+            assertFalse(Files.exists(ready));
+            System.out.println("UW_MANIFEST_SWITCH_COMPETITOR\n" + output);
         }
 
         @Override
@@ -21406,7 +21616,7 @@ public class SegmentProfileInitialSocketClientTest {
                     8, Duration.ofSeconds(7), Duration.ofMillis(50), 2, 4, 64);
             var principal = socketProfilePrincipal();
             var address = new InetSocketAddress("127.0.0.1", input.required("port").asInt());
-            var service = SegmentManifestResourceService.fromConfiguration(config,
+            try (var service = SegmentManifestResourceService.fromConfiguration(config,
                     new SecretKeySpec(bytes(32, 7), "AES"), VALIDATOR, policy, access, options,
                     manifestWireBudget(layout.capacity()),
                     new SegmentProfileListener.Settings(131072, 64, "socket-test", generation),
@@ -21414,20 +21624,21 @@ public class SegmentProfileInitialSocketClientTest {
                     (caller, scope, authority) -> caller.equals(principal) && scope.equals(authority.scope())
                             ? Decision.ALLOW : Decision.DENY,
                     new SegmentProfileReadConfig((caller, query) -> caller.equals(principal)),
-                    new Generation(1), List.of(1));
-            assertEquals(address, service.start());
-            var resources = manifestField(service, "resources", SegmentProfileOwnedResources.class);
-            String marker = ProcessHandle.current().pid() + " " + manifestField(resources, "zk", ZooKeeper.class)
-                    .getSessionId();
-            System.out.println("UW_MANIFEST_SERVICE_READY " + marker);
-            Path ready = Path.of(args[2]);
-            var pending = ready.resolveSibling("ready.pending");
-            Files.writeString(pending, marker);
-            Files.move(pending, ready, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
-            assertEquals('H', System.in.read());
-            System.out.println("UW_MANIFEST_SERVICE_HALT " + marker);
-            System.out.flush();
-            Runtime.getRuntime().halt(23);
+                    new Generation(1), List.of(1))) {
+                assertEquals(address, service.start());
+                var resources = manifestField(service, "resources", SegmentProfileOwnedResources.class);
+                String marker = ProcessHandle.current().pid() + " " + manifestField(resources, "zk", ZooKeeper.class)
+                        .getSessionId();
+                System.out.println("UW_MANIFEST_SERVICE_READY " + marker);
+                Path ready = Path.of(args[2]);
+                var pending = ready.resolveSibling("ready.pending");
+                Files.writeString(pending, marker);
+                Files.move(pending, ready, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+                assertEquals('H', System.in.read());
+                System.out.println("UW_MANIFEST_SERVICE_HALT " + marker);
+                System.out.flush();
+                Runtime.getRuntime().halt(23);
+            }
         }
 
         private static void haltAfterOriginalResolution(ManifestWireLayout layout) throws Exception {

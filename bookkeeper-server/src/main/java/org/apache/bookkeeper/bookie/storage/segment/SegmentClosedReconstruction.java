@@ -47,6 +47,8 @@ import java.util.concurrent.TimeoutException;
 import javax.crypto.SecretKey;
 import org.apache.bookkeeper.client.ClientContext;
 import org.apache.bookkeeper.common.profile.ProfileDescriptorValidator;
+import org.apache.bookkeeper.common.profile.control.ProfileControlStore;
+import org.apache.bookkeeper.common.profile.startup.ManifestStartupReadinessInput;
 import org.apache.bookkeeper.common.profile.startup.ProfileReadinessRecord;
 import org.apache.bookkeeper.common.profile.startup.ProfileRegistrationStore.ReadStatus;
 import org.apache.bookkeeper.common.profile.startup.ProfileServiceInfoProjection;
@@ -54,6 +56,7 @@ import org.apache.bookkeeper.common.profile.wire.ProfileLedgerContext;
 import org.apache.bookkeeper.common.util.nativeio.NativeIO;
 import org.apache.bookkeeper.discover.profile.ProfileClosedReconstruction;
 import org.apache.bookkeeper.discover.profile.ProfileClosedReconstructionSources;
+import org.apache.bookkeeper.discover.profile.ProfileDeleteRecord;
 import org.apache.bookkeeper.discover.profile.ProfileLedgerMetadataStore;
 import org.apache.bookkeeper.discover.profile.ProfileManifestClosedAdmission;
 import org.apache.bookkeeper.discover.profile.ProfileManifestClosedReady;
@@ -61,6 +64,7 @@ import org.apache.bookkeeper.discover.profile.ProfileManifestPreparation;
 import org.apache.bookkeeper.discover.profile.ZKProfileEphemeralRegistrationStore;
 import org.apache.bookkeeper.discover.profile.ZKProfileRegistrationStore;
 import org.apache.bookkeeper.discover.profile.ZKProfileReservationStore;
+import org.apache.bookkeeper.discover.profile.ZKProfileStartupRequirementsStore;
 
 /** Controlled offline recovery of the complete original CLOSED DATA file set. */
 public final class SegmentClosedReconstruction {
@@ -176,15 +180,16 @@ public final class SegmentClosedReconstruction {
         private final long session;
         private final Process manifestChild;
         private final ZKProfileRegistrationStore manifestRegistry;
+        private final ManifestLaunch manifestLaunch;
 
         OldPublisher(SegmentFileHeader identity, ProcessHandle process, ZKProfileRegistrationStore.RegisteredPeer peer)
                 throws IOException {
-            this(identity, process, peer, null, null);
+            this(identity, process, peer, null, null, null);
         }
 
         private OldPublisher(SegmentFileHeader identity, ProcessHandle process,
                 ZKProfileRegistrationStore.RegisteredPeer peer, Process manifestChild,
-                ZKProfileRegistrationStore manifestRegistry) throws IOException {
+                ZKProfileRegistrationStore manifestRegistry, ManifestLaunch manifestLaunch) throws IOException {
             if (!process.isAlive() || !identity.bookieId().toString().equals(peer.projection().bookieId())
                     || !identity.incarnation().equals(peer.projection().storageIncarnation())
                     || peer.publisherSession() == 0) {
@@ -197,13 +202,20 @@ public final class SegmentClosedReconstruction {
             session = peer.publisherSession();
             this.manifestChild = manifestChild;
             this.manifestRegistry = manifestRegistry;
+            this.manifestLaunch = manifestLaunch;
         }
 
         static OldPublisher captureManifest(SegmentArenaManifest manifest, Process originalChild,
                 ZKProfileRegistrationStore registry, ZKProfileRegistrationStore.RegisteredPeer peer)
                 throws IOException {
+            return captureManifest(manifest, originalChild, registry, peer, null);
+        }
+
+        private static OldPublisher captureManifest(SegmentArenaManifest manifest, Process originalChild,
+                ZKProfileRegistrationStore registry, ZKProfileRegistrationStore.RegisteredPeer peer,
+                ManifestLaunch launch) throws IOException {
             var original = new OldPublisher(SegmentFileHeader.forBookie(manifest), originalChild.toHandle(),
-                    peer, originalChild, registry);
+                    peer, originalChild, registry, launch);
             if (!manifest.identity().equals(peer.readiness().deviceManifestIdentity())
                     || registry.revalidatePeer(peer).status() != ReadStatus.FOUND
                     || !originalChild.isAlive() || !original.process.isAlive()) {
@@ -222,6 +234,96 @@ public final class SegmentClosedReconstruction {
             }
             ProfileClosedReconstructionSources.requireOffline(registry, expected.bookieId(), deadline);
             return new PublisherExit(process.pid(), startMillis, session);
+        }
+
+        void requireManifestSwitch(SegmentArenaManifest manifest, ZKProfileReservationStore reservations,
+                ProfileManifestClosedAdmission admission, long deadline) throws IOException, TimeoutException {
+            if (manifestLaunch == null || manifestLaunch.reservations != reservations
+                    || !manifestLaunch.manifest.equals(manifest)) {
+                throw new IOException("Manifest switch requires the original live-captured launch facts");
+            }
+            var exited = requireManifestExit(SegmentFileHeader.forBookie(manifest), manifestRegistry, deadline);
+            if (exited.pid() != admission.publisherPid() || exited.startMillis() != admission.publisherStartMillis()
+                    || exited.session() != admission.publisherSession()) {
+                throw new IOException("Original manifest publisher differs from native admission");
+            }
+            manifestLaunch.requireCurrent(deadline);
+        }
+    }
+
+    /** In-process facts from the controlled caller that configures and launches the actual child. */
+    static final class ManifestLaunch {
+        private final SegmentArenaManifest manifest;
+        private final ZKProfileRegistrationStore registry;
+        private final ZKProfileStartupRequirementsStore requirements;
+        private final ZKProfileStartupRequirementsStore.Observation source;
+        private final ZKProfileReservationStore reservations;
+        private final ZKProfileReservationStore.RetainedG1DeleteReplay retained;
+        private final Process child;
+
+        private ManifestLaunch(SegmentArenaManifest manifest, ZKProfileRegistrationStore registry,
+                ZKProfileStartupRequirementsStore requirements, ZKProfileStartupRequirementsStore.Observation source,
+                ZKProfileReservationStore reservations, ProfileLedgerMetadataStore metadata,
+                ProcessBuilder builder, long deadline) throws IOException {
+            this.manifest = manifest;
+            this.registry = registry;
+            this.requirements = requirements;
+            this.source = source;
+            this.reservations = reservations;
+            reservations.requireManifestAdmissionClient(registry);
+            ManifestSegmentStorage.requireRecoverySourceScope(manifest, source);
+            if (ManifestStartupReadinessInput.fixedFormatFailure(source.commissionedCompatibility(),
+                    source.requiredDevices()) != null) {
+                throw new IOException("Manifest switch launch requires the supported commissioned format");
+            }
+            var target = new ProfileDeleteRecord.Target(manifest.bookieId().toString(), manifest.incarnation().value());
+            retained = reservations.retainedG1DeleteReplay(metadata, target, deadline);
+            requireSource(deadline);
+            requireEmptyG1(retained, deadline);
+            child = builder.start();
+        }
+
+        /** The controlled caller supplies the builder configured with this exact source and native namespace. */
+        static ManifestLaunch start(SegmentArenaManifest manifest, ZKProfileRegistrationStore registry,
+                ZKProfileStartupRequirementsStore requirements, ZKProfileStartupRequirementsStore.Observation source,
+                ZKProfileReservationStore reservations, ProfileLedgerMetadataStore metadata,
+                ProcessBuilder builder, long deadline) throws IOException {
+            return new ManifestLaunch(manifest, registry, requirements, source, reservations, metadata, builder,
+                    deadline);
+        }
+
+        Process child() {
+            return child;
+        }
+
+        OldPublisher capture(ZKProfileRegistrationStore.RegisteredPeer peer, long childPid, long childSession,
+                long deadline) throws IOException {
+            if (child.pid() != childPid || peer.publisherSession() != childSession || !child.isAlive()) {
+                throw new IOException("Manifest switch launch marker differs from the original live child");
+            }
+            requireCurrent(deadline);
+            return OldPublisher.captureManifest(manifest, child, registry, peer, this);
+        }
+
+        private void requireCurrent(long deadline) throws IOException {
+            requireSource(deadline);
+            requireEmptyG1(retained.nextProbe(deadline), deadline);
+        }
+
+        private void requireSource(long deadline) throws IOException {
+            if (requirements.checkManifestSource(source, reservations, deadline)
+                    != ZKProfileStartupRequirementsStore.Status.FOUND) {
+                throw new IOException("Original commissioned manifest switch source is no longer current");
+            }
+        }
+
+        private static void requireEmptyG1(ZKProfileReservationStore.RetainedG1DeleteReplay replay, long deadline)
+                throws IOException {
+            var head = replay.readHead();
+            if (head.status() != ProfileControlStore.ReadStatus.FOUND || head.head().assignmentGeneration() != 1
+                    || head.head().committedThrough() != 0 || deadline - System.nanoTime() <= 0) {
+                throw new IOException("Manifest switch requires the original unadvanced G1 delete head");
+            }
         }
     }
 
@@ -1037,7 +1139,7 @@ public final class SegmentClosedReconstruction {
         return phases;
     }
 
-    private static void syncPublicationDirectories(SegmentOwnedFiles files, Path root, Path stage) throws IOException {
+    static void syncPublicationDirectories(SegmentOwnedFiles files, Path root, Path stage) throws IOException {
         SegmentOwnedFiles.syncDirectory(files, root);
         SegmentOwnedFiles.syncDirectory(files, stage);
     }
@@ -1164,7 +1266,7 @@ public final class SegmentClosedReconstruction {
         checkpoint.check();
     }
 
-    private static void rename(NativeIO nativeIo, Path source, Path target) throws IOException {
+    static void rename(NativeIO nativeIo, Path source, Path target) throws IOException {
         if (nativeIo.renameNoReplace(source.toString(), target.toString()) != 0) {
             throw new IOException("Native reconstruction rename did not report success");
         }

@@ -998,7 +998,7 @@ Arena 的完整 replay 确定 grant、allocation generation、物理 stream 起�
 
 一笔原生事务核对完整 CLOSED 账本、实际 survivor 注册、原 ADMITTED 及 UWMP 出生标记，再以原版本将 UWMP 从 96 字节 schema 1 CAS 到同长度的 schema 2 SEALED，同时创建不可变 READY 和同事务出生标记。读回核对 holder 的原出生、版本推进、两个 nonce 与 READY 的同事务出生。封印是同一 owner 的第二笔 mutation，登记时核对原 claim 的实际回调已经终结。任一实际回调仍在途时保留原图锁和两类额度。
 
-独立历史读取验证原生封印。当调用结果未知时，同 operation 可重新持原图锁，核对原控制、当前账本与来源、原 stage 和全部候选的精确对象及字节，再返回原 READY。该重验无需重新 claim、复制或 force。暂存前缀缺少已确认 READY 时仍拒绝。已封印候选损坏或被替换也会拒绝当前重验。READY 只封印受控候选事实。原 DATA 切换、action 7、首次重开、当前 requirements/G1 和生产持续隔离仍待独立验收。
+独立历史读取验证原生封印。当调用结果未知时，同 operation 可重新持原图锁，核对原控制、当前账本与来源、原 stage 和全部候选的精确对象及字节，再返回原 READY。该重验无需重新 claim、复制或 force。暂存前缀缺少已确认 READY 时仍拒绝。已封印候选损坏或被替换也会拒绝当前重验。READY 只封印受控候选事实，物理移动还须通过下文的原进程和原生条件核验。
 
 真实三 Arena 用例封印四个候选文件。READY 已提交但实际回调跨过截止时间时，独立读回确认 SEALED 和 READY 的同事务出生，七把原锁及两类额度继续保留。旧版本接管请求返回 `BADVERSION`，普通 claim 也拒绝 SEALED。同 operation 的精确重验不产生新 mutation，同字节新 inode 不能通过。实际 survivor 在 READY 发往 ZooKeeper 前撤回时，事务返回 `NONODE`，UWMP 保持原准备态。最终 20 项定向测试、Spotless 和 Checkstyle 均通过。证据位于 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-ready-parent-bc39305c`。
 
@@ -1008,9 +1008,19 @@ Arena 的完整 replay 确定 grant、allocation generation、物理 stream 起�
 
 完整前缀通过后，只读回放为每个文件选择其原对象所在路径。共同 Bookie 和逐 Arena 的原 cut、epoch、控制代和历史摘要，以及完整本地账本与路由均须匹配 UWMA。结果交付前复核 native READY、控制向量、所有文件位置和字节、根及实际锁。DATA 读取上限覆盖两轮原对象与候选的完整哈希和六次每文件身份页读取。日志回放、记录行及工作缓冲使用原图额度。
 
-结果只证明本次持锁时看到的历史 READY 和实际布局。目录持久屏障、跨进程续接授权、DATA 改名、控制结算和后继 OPEN 仍需独立验收。
+结果只证明本次持锁时看到的历史 READY 和实际布局。物理切换入口必须在同一次持锁中独立重验。
 
 真实三 Arena 四文件夹具在测试侧用 no-replace 改名和双目录同步构造全 O、跨 Arena 的 I/R/O 和完整保留旧对象的全 I。新的 owner 能识别真实 active 缺失，跨 Arena 乱序与末文件同字节新 inode 均被拒绝。检查前后的原生 READY、路径对象和文件字节一致；普通 startup 仍拒绝有 grant 的旧 OPEN。主例和相关回归共 6 项通过，Spotless 和 Checkstyle 通过。证据位于 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-switch-prefix-parent-9a6972ba`。
+
+### 固定 manifest 的受控物理 DATA 切换
+
+以 `5c7a115564` 为基线。受控父 JVM 在启动实际发布者前取得原受委任 schema 2 requirements，以及同一原生客户端和目标的 G1 head。子进程启动使用原 requirements 来源，父 JVM 在原进程和注册都有效时核对 PID、进程出生和原生 session，并重验原 requirements 与 G1。每次切换持有全部原图锁，核对原进程已退出、当前注册不可见、UWMA 中的发布者三元组、原生 READY、原 requirements 出生和摘要，以及原 G1 stream、assignment、head 出生与模式。G1 的提交位点须仍为 0。历史 READY 可供布局观察，父 JVM 退出后缺少原进程和启动事实，切换入口拒绝写入。原图锁在单次切换中排除使用同一组锁的 BookKeeper 写者。
+
+通过完整前缀和原控制核验后，按 Arena 和文件索引执行 JNI no-replace 改名。对 O，先将旧 active 移到 `retained-old-N`。对 R，将 `image-N` 移到 active。每次移动后同步 DATA 根和暂存目录。原生读取与系统调用之间仍有竞态，前后复核一旦失败，当前调用报告未确认。改名或同步失败时保留实际布局。相同父 JVM 可用同一原进程见证让新的 storage owner 重取原图锁，检查完整前缀，为已经移动的成员补同步，再继续执行。
+
+只有全 I、全部原对象和候选字节、原控制、原生条件和实际锁复核通过，才返回物理完成。DATA 读取沿用每文件两轮完整哈希与六次身份页读取的上限。所有 `retained-old-N` 与暂存目录保留。控制结算、清理、首次后继 OPEN 和生产持续隔离待独立验收。
+
+macOS APFS 上的真实三 Arena 四 DATA 夹具启动第二个服务 JVM，证实其在原 Bookie 文件锁处被拒。首次真实改名后、目录同步前注入失败，新 owner 识别 R 并以同一见证完成全 I，再次重试通过。另一用例在首次改名后用同字节重建原生 G1，确认本次调用停止于 R。该 G1 替换和随后同字节重建的 schema 2 来源均阻止续接。两个用例均核对原控制与 READY，并确认普通启动仍拒绝。8 项定向测试、Spotless 和 Checkstyle 通过。证据位于 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-switch-parent-5c7a1155`。
 
 ### 单 DATA 文件的 CLOSED 重建准入
 

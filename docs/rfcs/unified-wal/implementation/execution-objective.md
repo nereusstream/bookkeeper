@@ -90,9 +90,11 @@
 
 步骤 7→14 增加 [固定 manifest 的准备栅栏与候选镜像](local-storage/README.md#固定-manifest-的准备栅栏与候选镜像)。确认原生准备 attempt 并等其实际回调终结后，在原图锁内准备全部 fresh 文件。仅准备入口遇到原 operation 的已有暂存前缀时整组拒绝，旧对象保持。
 
-步骤 7→14 增加 [固定 manifest 的候选 READY 封印](local-storage/README.md#固定-manifest-的候选-ready-封印)。原子终结准备 attempt 并封印同一次持锁复制的候选对象。若原生封印已提交，同 operation 可以在原锁内只读重验当前完整向量。正式 DATA 切换、首次后继 OPEN 和生产持续隔离仍待独立验证。
+步骤 7→14 增加 [固定 manifest 的候选 READY 封印](local-storage/README.md#固定-manifest-的候选-ready-封印)。原子终结准备 attempt 并封印同一次持锁复制的候选对象。若原生封印已提交，同 operation 可以在原锁内只读重验当前完整向量。
 
-步骤 7→14 增加 [固定 manifest 的 READY 切换前缀观察](local-storage/README.md#固定-manifest-的-ready-切换前缀观察)。active 名部分缺失时，重新取得原图锁并按全局顺序核对完整原对象和候选向量。原控制切点可用已验证的 retained 路径只读回放，正式切换权限仍待单独验收。
+步骤 7→14 增加 [固定 manifest 的 READY 切换前缀观察](local-storage/README.md#固定-manifest-的-ready-切换前缀观察)。active 名部分缺失时，重新取得原图锁并按全局顺序核对完整原对象和候选向量。原控制切点可用已验证的 retained 路径只读回放。
+
+步骤 7→14 接通 [固定 manifest 的受控物理 DATA 切换](local-storage/README.md#固定-manifest-的受控物理-data-切换)。原进程见证、原 schema 2 requirements 与未前进的原 G1 在整组原锁内通过重验后，按顺序改名并同步两个目录。相同父 JVM 可持原见证重验未确认的布局并续接，全部旧 inode 保留。控制结算、清理、后继 OPEN 和生产持续隔离待独立验收。
 
 步骤 14/16 补充公开 writer JVM 异常退出后的 OPEN 恢复验证。子进程经公开 SDK 确认 3/3/3 两条 DATA 后直接 `halt(23)`。三个原 Bookie 继续运行。新 ZK session、SDK、协调器与实际注册池从原 OPEN 状态恢复到 `CLOSED(1, 35)`，独立只读池通过公开 SDK 读回原字节并完成资源排空。最终五项定向回归通过。此证据限定于客户端进程退出，详见 [profile-wire](profile-wire/README.md#公开-writer-jvm-退出后的-open-账本恢复)。
 
