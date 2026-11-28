@@ -1032,6 +1032,12 @@ macOS APFS 上的真实三 Arena 四 DATA 夹具启动第二个服务 JVM，证�
 
 macOS APFS 上的真实三 Arena 四 DATA 夹具包含两个参与者和一个无需结算的成员。第一个参与者的记录实际 force 后、第二笔写入前注入失败。普通启动拒绝且文件快照一致。CRC 有效但前驱摘要错误的记录也被拒；恢复原记录后，新 owner 仅追加第二笔。全组再重试零追加。8 项定向测试、Spotless 和 Checkstyle 通过，既有标量 action 6/7 路径纳入回归。证据位于 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-settlement-parent-411074a2`。
 
+### 固定 manifest 的待重开历史轮转
+
+以 `63c15aa121` 为基线。全 I 及整个结算向量通过原图持锁重验后，离线入口可对指定参与 Arena 执行现有双镜像轮转。轮转预检保留足够的控制记录和镜像空间。每份镜像同时保留 action 8 和参与其原前驱摘要的成功 checkpoint 操作，内存裁剪按同一集合执行。重放依据实际镜像记录重算前驱摘要，再确认原模式、原切点及 action 8 的绑定。原 checkpoint generation 由重放导出，当前物理 generation 由既有轮转根校验。普通启动继续拒绝待重开图。
+
+真实三 Arena 四 DATA 夹具先提交两个前驱 checkpoint，再结算和轮转。原日志截断后，分别移开每个镜像，剩余镜像都能独立重放原结算。移除前驱保留规则的故障变体使后一份镜像独立恢复失败。另一真实用例回收空 grant，经公开 SDK 分别写满两个 1 MiB 复用 extent，再经当前 CLOSED 和完整 DATA 审计生成 READY。每个轮转镜像独立恢复原健康尾界或重建尾界及旧 grant 的禁止续写边界。6 项定向测试、Spotless 和 Checkstyle 通过。证据位于 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-rotation-parent-63c15aa1`。
+
 ### 单 DATA 文件的 CLOSED 重建准入
 
 基线 `e96bd97d6d`。原受控 publisher 的 PID、进程出生与注册 session 在其运行期间取得，等待进程实际退出。原三把锁下完整重放控制历史。仅支持一个已安装、fenced 且 normal-inactive 的 ledger，一个 DATA 文件和当前单 fragment `3/3/3` CLOSED。旧 target 仍是原成员，保留在原删除目标历史。原 Bookie 的唯一已应用 recovery grant 须与当前 native SELF intent、commit birth、完整 close scope 和本地 terminal 应用精确对应。旧准入要求 grant 列表为空的断言在真实非空 close 上失败，重放实际返回一条已关闭的 `[0,1]` SELF grant。其他已应用 grant、额外本地 context、MOVE、FREE、复用和删除状态拒绝。

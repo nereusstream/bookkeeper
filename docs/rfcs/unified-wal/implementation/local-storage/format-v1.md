@@ -149,6 +149,21 @@ action 6 只接受原发布 owner 验证全组 active 并清理完成后构造�
 
 至少一个存续复用 grant 缺少完整健康封口、全部存续复用 extent 均通过完整当前 DATA 审计时，使用 ADMITTED v8。沿用 v7 的完整文件和 typed 成员布局，仅版本字段变化。全部已有完整健康封口的 scope 仍使用 v7。v8 配对 `DEVICE_STATE` v2 action 7，沿用 action 6 的 208 字节 body、外层 UUID、epoch 及原始 native 绑定，将 body 的 action 字段置为 7。控制重放从原 cut 处的当前 grant ID、generation 与固定几何确定读取尾界，来源为重建。普通健康 CLOSE 继续产生独立的原 tail 记录。[独立读取尾界的 CLOSED 重建](README.md#独立读取尾界的-closed-重建)
 
+固定 manifest 的原 Arena 结算使用 `DEVICE_STATE` v2 action 8，body 160 字节，完整控制记录 304 字节。外层 UUID 为原 UWMA operation，operation generation 与 expected generation 均为原 DATA epoch。字段采用大端编码。
+
+| 偏移 | 字段 |
+|---|---|
+| 0 / 4 | version u32=2 / action u32=8 |
+| 8 | 原 Arena UUID 16 字节 |
+| 24 / 32 | 原 Arena predecessor sequence u64 / 原 Bookie cut u64 |
+| 40 / 48 | 原 UWMA birth zxid u64 / 原 UWMR birth zxid u64 |
+| 56 / 60 | 原历史模式 u32 / reserved u32=0 |
+| 64 / 96 / 128 | 原 Arena 前驱历史 / UWMA / UWMR 的 SHA-256，各 32 字节 |
+
+历史模式 0～4 依次是 ORIGINAL、COMMITTED_MOVE、RETIRED、FULLY_SEALED_REUSE 和 RECONSTRUCTED_FULL_REUSE。重放从实际规范 operation、sequence 和结果重算原前驱摘要，并验证原 OPEN、epoch、历史模式及数据隔离状态。完整健康 tail 保留原来源与端点，重建模式为缺少完整健康封口的复用 grant 采用此前经 DATA 审计的完整 extent 端点。action 8 结束原 epoch，记录旧 grant 禁止续写的上界，进入待首次重开状态。
+
+该状态只接受受控轮转生成的 checkpoint 后缀。两个镜像保留原 action 8 前驱摘要覆盖的成功 checkpoint 操作。原序号、原 checkpoint generation、待重开状态和尾界由保护的镜像重放验证，当前物理 generation 来自实际轮转根。snapshot reference 的摘要覆盖规范操作、sequence、结果和长度，`through` 与 `logOffset` 由 reference 单独绑定。父版 `411074a2ae` 的 decoder 源码会拒绝 action 8，`63c15aa121` 能读原日志后缀并拒绝包含 action 8 的 checkpoint。action 6/7 的外层和 body 保持原编码。详见[固定 manifest 的原 Arena epoch 结算](README.md#固定-manifest-的原-arena-epoch-结算)。
+
 文件隔离后续 ALLOC 条件失败，原 grant 和 stream 起点仍保留。实际故障可先设置易失准入 gate，只有日志中的 DEVICE_STATE 改变重放状态。持久隔离和无法解析的 OPEN 在控制重放后阻止物理重开。缺少隔离记录或后续 DATA sync 成功均无法解除该限制。实际 driver 和生命周期验证见[本地状态](README.md)。
 
 实际绑定的DATA合批路径在I/O前为该记录共享预留每文件160字节逻辑控制日志容量（128-byte header、16-byte body、16-byte footer）及原owner通知完成槽。普通控制追加不能占用这份容量，未知结果不释放实际I/O资源；成功DATA不写故障记录，只在I/O/owner终结后归还预留。控制忙时每文件保留一条通知并按原序执行，停收仍使用原ticket排空；预留不足先背压，Arena关闭/物理重开拒绝未终结通知。这不预分配实际文件系统空间，也不证明记录落盘前退出、实际控制I/O或owner失败已可跨重启解析。

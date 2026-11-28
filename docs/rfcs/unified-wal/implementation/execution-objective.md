@@ -98,6 +98,8 @@
 
 步骤 7→14 增加 [固定 manifest 的原 Arena epoch 结算](local-storage/README.md#固定-manifest-的原-arena-epoch-结算)。重新核验全 I 和原切点，只按序结算原先有 grant 的未关闭 Arena。新 owner 从实际日志重放精确的结算前缀再续接。部分及完整待重开图均拒绝普通启动。清理、后继 OPEN 和生产持续隔离待独立验收。
 
+步骤 8→14 接通 [固定 manifest 的待重开历史轮转](local-storage/README.md#固定-manifest-的待重开历史轮转)。双镜像独立保留及核验 action 8 的原前驱，复用尾界和旧 grant 禁止续写边界随控制重放恢复。
+
 步骤 14/16 补充公开 writer JVM 异常退出后的 OPEN 恢复验证。子进程经公开 SDK 确认 3/3/3 两条 DATA 后直接 `halt(23)`。三个原 Bookie 继续运行。新 ZK session、SDK、协调器与实际注册池从原 OPEN 状态恢复到 `CLOSED(1, 35)`，独立只读池通过公开 SDK 读回原字节并完成资源排空。最终五项定向回归通过。此证据限定于客户端进程退出，详见 [profile-wire](profile-wire/README.md#公开-writer-jvm-退出后的-open-账本恢复)。
 
 正常 D2 的原 helper 依赖组新增可能复用检查。沿用实际读取的 ELF SONAME、逻辑名称与 dev/ino，在原候选可达范围内按每个 NEEDED ordinal 检查可能命中的全部原 context。真实文件反例先失败后通过，最终 107 项定向 JUnit 和 Java 样式通过。实际 glibc 加载与首次 diagnostics 执行仍待验收。详见 [startup-readiness](startup-readiness/README.md#正常-d2-launcher-的-helper-可能复用检查)。

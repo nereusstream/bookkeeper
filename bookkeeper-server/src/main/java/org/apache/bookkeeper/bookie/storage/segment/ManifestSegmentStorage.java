@@ -153,13 +153,16 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
         private final int ordinal;
         private final SegmentArenaControlLog.ManifestSettlementState state;
         private final SegmentDataRecovery.AuditCheckpoint checkpoint;
+        private final boolean rotate;
 
         private ManifestSettlementPermit(ProfileManifestClosedReady.Receipt ready, int ordinal,
-                SegmentArenaControlLog.ManifestSettlementState state, SegmentDataRecovery.AuditCheckpoint checkpoint) {
+                SegmentArenaControlLog.ManifestSettlementState state, SegmentDataRecovery.AuditCheckpoint checkpoint,
+                boolean rotate) {
             this.ready = ready;
             this.ordinal = ordinal;
             this.state = state;
             this.checkpoint = checkpoint;
+            this.rotate = rotate;
         }
 
         ProfileManifestClosedReady.Receipt ready() {
@@ -176,6 +179,10 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
 
         SegmentDataRecovery.AuditCheckpoint checkpoint() {
             return checkpoint;
+        }
+
+        boolean rotate() {
+            return rotate;
         }
     }
 
@@ -855,6 +862,22 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
     ManifestSettlementObservation settleClosedManifest(ProfileManifestClosedAdmission.Scope scope, UUID operation,
             int maximumRows, long maximumDataReadBytes, Duration timeout, ZKProfileReservationStore reservations,
             SegmentClosedReconstruction.OldPublisher publisher, SegmentFileIo io) throws Exception {
+        return settleClosedManifest(scope, operation, maximumRows, maximumDataReadBytes, timeout, reservations,
+                publisher, io, null);
+    }
+
+    ManifestSettlementObservation rotateSettledManifestArena(ProfileManifestClosedAdmission.Scope scope,
+            UUID operation, UUID arena, int maximumRows, long maximumDataReadBytes, Duration timeout,
+            ZKProfileReservationStore reservations, SegmentClosedReconstruction.OldPublisher publisher,
+            SegmentFileIo io) throws Exception {
+        return settleClosedManifest(scope, operation, maximumRows, maximumDataReadBytes, timeout, reservations,
+                publisher, io, Objects.requireNonNull(arena));
+    }
+
+    private ManifestSettlementObservation settleClosedManifest(ProfileManifestClosedAdmission.Scope scope,
+            UUID operation, int maximumRows, long maximumDataReadBytes, Duration timeout,
+            ZKProfileReservationStore reservations, SegmentClosedReconstruction.OldPublisher publisher,
+            SegmentFileIo io, UUID rotationTarget) throws Exception {
         requireSwitchScope(scope);
         Objects.requireNonNull(operation);
         Objects.requireNonNull(publisher);
@@ -882,6 +905,9 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
                     requireInstalledSwitch(placement);
                     requireRecoveryPaths(paths, deadline);
                     var states = inspectManifestSettlement(ready, paths, stages, placement, maximumRows, deadline);
+                    if (rotationTarget != null) {
+                        requireManifestRotationTarget(states, rotationTarget);
+                    }
                     authority.check();
                     for (int i = 0; i < members.size(); i++) {
                         live.check();
@@ -900,7 +926,8 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
                                 stages.get(i), placement.get(i));
                         SegmentArenaControlLog.settleManifestReconstruction(member.config, member.identity,
                                 limits.controlLogBytes(), io, member.dataGuard, member.controlGuard, member.owned,
-                                originals, new ManifestSettlementPermit(ready, i, state, authority));
+                                originals, new ManifestSettlementPermit(ready, i, state, authority,
+                                        member.identity.arenaId().equals(rotationTarget)));
                         authority.check();
                     }
                     requireInstalledSwitch(observeSwitchPlacements(ready, stages, protectedObjects,
@@ -922,6 +949,22 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
                     authority.check();
                     return new ManifestSettlementObservation(ready, List.copyOf(settled));
                 });
+    }
+
+    private void requireManifestRotationTarget(List<SegmentArenaControlLog.ManifestSettlementState> states,
+            UUID target) throws IOException {
+        boolean settledTarget = false;
+        for (int i = 0; i < states.size(); i++) {
+            var state = states.get(i);
+            if (state == SegmentArenaControlLog.ManifestSettlementState.PENDING) {
+                throw new IOException("Manifest rotation requires the complete settled Arena vector");
+            }
+            settledTarget |= members.get(i).identity.arenaId().equals(target)
+                    && state == SegmentArenaControlLog.ManifestSettlementState.SETTLED;
+        }
+        if (!settledTarget) {
+            throw new IOException("Manifest rotation target is outside the original settled Arena vector");
+        }
     }
 
     private List<SegmentArenaControlLog.ManifestSettlementState> inspectManifestSettlement(
