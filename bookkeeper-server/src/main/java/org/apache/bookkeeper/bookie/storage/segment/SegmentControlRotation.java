@@ -67,6 +67,13 @@ final class SegmentControlRotation {
         }
         ByteBuffer page = ByteBuffer.allocate(4096);
         SegmentFileIo.readFully(file, page, 4096);
+        return decodeHeader(page, owner);
+    }
+
+    static Root decodeHeader(ByteBuffer page, SegmentControlFormat.Owner owner) throws IOException {
+        if (page.remaining() != 4096) {
+            throw new IOException("Invalid control generation header length");
+        }
         verifyChecksum(page);
         Root root = parseExtension(page, owner);
         if (page.getLong(0) != headerMagic(owner) || page.getInt(8) != 1 || page.getInt(12) != 64

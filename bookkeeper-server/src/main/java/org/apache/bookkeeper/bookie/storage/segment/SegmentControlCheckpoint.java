@@ -72,7 +72,12 @@ final class SegmentControlCheckpoint {
     }
 
     record Snapshot(long through, long logOffset, List<? extends ImageRecord> operations,
-                    boolean compactedCheckpointHistory) {
+                    boolean compactedCheckpointHistory, SegmentBookieCutHistory bookieHistory) {
+        Snapshot(long through, long logOffset, List<? extends ImageRecord> operations,
+                boolean compactedCheckpointHistory) {
+            this(through, logOffset, operations, compactedCheckpointHistory, null);
+        }
+
         Snapshot(long through, long logOffset, List<? extends ImageRecord> operations) {
             this(through, logOffset, operations, false);
         }
@@ -95,6 +100,14 @@ final class SegmentControlCheckpoint {
             digest.update(prefix(prefix, operation, record.remaining()));
             digest.update(record);
         }
+        if (snapshot.bookieHistory() != null) {
+            var history = snapshot.bookieHistory().bytes();
+            length += history.remaining();
+            if (length > Integer.MAX_VALUE || length - maxLogBytes > maxLogBytes) {
+                throw new IOException("Bookie checkpoint and its original cut exceed the control-state budget");
+            }
+            digest.update(history);
+        }
         return new Reference(generation, slot, snapshot.through(), snapshot.logOffset(), (int) length,
                 HexFormat.of().formatHex(digest.digest()));
     }
@@ -107,14 +120,22 @@ final class SegmentControlCheckpoint {
     static void write(IsolatedSegmentConfig config, SegmentFileHeader identity, SegmentControlFormat.Owner owner,
                       Reference reference, Snapshot snapshot, SegmentFileIo io, SegmentOwnedFiles files)
             throws IOException {
+        var history = snapshot.bookieHistory();
+        if (history != null && (owner != SegmentControlFormat.Owner.BOOKIE || !snapshot.compactedCheckpointHistory()
+                || history.through > snapshot.through())) {
+            throw new IOException("Original Bookie history is outside the current compacted Bookie image");
+        }
         try (FileChannel file = SegmentOwnedFiles.open(files, path(config, owner, reference.slot()),
                 StandardOpenOption.CREATE,
                 StandardOpenOption.READ, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING,
                 LinkOption.NOFOLLOW_LINKS)) {
             io.writeFully(file, identity.encode(config, fileId(owner, reference.slot())), 0);
             ByteBuffer header = envelope(128, imageMagic(owner), reference);
-            header.putInt(8, snapshot.compactedCheckpointHistory() ? 2 : 1);
+            header.putInt(8, history != null ? 3 : snapshot.compactedCheckpointHistory() ? 2 : 1);
             header.putInt(80, snapshot.operations().size());
+            if (history != null) {
+                header.putInt(84, history.bytes().remaining());
+            }
             checksum(header);
             io.writeFully(file, header, 4096);
             long offset = 4224;
@@ -124,6 +145,9 @@ final class SegmentControlCheckpoint {
                 io.writeFully(file, prefix(prefix, operation, record.remaining()), offset);
                 io.writeFully(file, record, offset + 16);
                 offset += 16L + record.remaining();
+            }
+            if (history != null) {
+                io.writeFully(file, history.bytes(), offset);
             }
             io.force(file, true);
         }
@@ -187,19 +211,28 @@ final class SegmentControlCheckpoint {
             identity.validate(identityBytes, config, fileId(owner, reference.slot()));
             ByteBuffer header = ByteBuffer.allocate(128);
             SegmentFileIo.readFully(file, header, 4096);
-            if (!reference.equals(parseEnvelope(header, imageMagic(owner), true))) {
+            int maxVersion = owner == SegmentControlFormat.Owner.BOOKIE ? 3 : 2;
+            if (!reference.equals(parseEnvelope(header, imageMagic(owner), maxVersion))) {
                 throw new IOException("Control checkpoint content identity differs from its commit");
             }
+            int version = header.getInt(8);
+            int historyBytes = version == 3 ? header.getInt(84) : 0;
+            if (version == 3 && (historyBytes <= 0 || historyBytes >= reference.payloadBytes() || replay != null)) {
+                throw new IOException("Invalid original Bookie history segment or reader");
+            }
+            long endOfRecords = file.size() - historyBytes;
             int count = header.getInt(80);
-            if (count < 0 || count > reference.payloadBytes() / 160
+            if (count < 0 || count > (reference.payloadBytes() - historyBytes) / 160
                     || (reference.through() == -1) != (count == 0)) {
                 throw new IOException("Invalid Control checkpoint operation count");
             }
-            zero(header, 84, 124);
-            boolean compactedHistory = header.getInt(8) == 2;
+            zero(header, version == 3 ? 88 : 84, 124);
+            boolean compactedHistory = version >= 2;
             if (expected != null && (expected.through() != reference.through()
                     || expected.logOffset() != reference.logOffset() || expected.operations().size() != count
-                    || expected.compactedCheckpointHistory() != compactedHistory)) {
+                    || expected.compactedCheckpointHistory() != compactedHistory
+                    || (expected.bookieHistory() == null ? 0 : expected.bookieHistory().bytes().remaining())
+                        != historyBytes)) {
                 throw new IOException("Control checkpoint differs from its frozen applied state");
             }
             MessageDigest digest = sha256();
@@ -211,7 +244,7 @@ final class SegmentControlCheckpoint {
             long offset = 4224;
             long sequence = -1;
             for (int index = 0; index < count; index++) {
-                if (file.size() - offset < 16) {
+                if (endOfRecords - offset < 16) {
                     throw new IOException("Truncated Control checkpoint operation");
                 }
                 prefix.clear();
@@ -221,8 +254,8 @@ final class SegmentControlCheckpoint {
                 int status = prefix.getInt();
                 int length = prefix.getInt();
                 if (nextSequence <= sequence || nextSequence > reference.through()
-                        || (header.getInt(8) == 1 && index == 0 && nextSequence != 0) || status < 1 || status > 4
-                        || length < 144 || length > MAX_RECORD_BYTES || length > file.size() - offset - 16) {
+                        || (version == 1 && index == 0 && nextSequence != 0) || status < 1 || status > 4
+                        || length < 144 || length > MAX_RECORD_BYTES || length > endOfRecords - offset - 16) {
                     throw new IOException("Invalid Control checkpoint operation");
                 }
                 ByteBuffer record = retain ? ByteBuffer.allocate(length) : scratch.clear().limit(length);
@@ -243,14 +276,28 @@ final class SegmentControlCheckpoint {
                 offset += 16L + length;
                 sequence = nextSequence;
             }
-            if (offset != file.size() || !reference.digest().equals(HexFormat.of().formatHex(digest.digest()))) {
+            if (offset != endOfRecords) {
+                throw new IOException("Control checkpoint record segment did not end at its boundary");
+            }
+            SegmentBookieCutHistory history = null;
+            if (historyBytes > 0) {
+                ByteBuffer encoded = ByteBuffer.allocate(historyBytes);
+                SegmentFileIo.readFully(file, encoded, endOfRecords);
+                digest.update(encoded.duplicate());
+                history = SegmentBookieCutHistory.decode(encoded, maxLogBytes);
+                if (history.through > reference.through()
+                        || expected != null && !expected.bookieHistory().bytes().equals(encoded)) {
+                    throw new IOException("Bookie checkpoint history differs from its frozen original cut");
+                }
+            }
+            if (!reference.digest().equals(HexFormat.of().formatHex(digest.digest()))) {
                 throw new IOException("Control checkpoint payload digest mismatch");
             }
             if (replay != null) {
                 return null; // The replay callback owns decoded fields, never the borrowed record backing.
             }
             return expected != null ? expected
-                    : new Snapshot(reference.through(), reference.logOffset(), operations, compactedHistory);
+                    : new Snapshot(reference.through(), reference.logOffset(), operations, compactedHistory, history);
         }
     }
 
@@ -338,14 +385,14 @@ final class SegmentControlCheckpoint {
     }
 
     private static Reference parseEnvelope(ByteBuffer bytes, long magic) throws IOException {
-        return parseEnvelope(bytes, magic, false);
+        return parseEnvelope(bytes, magic, 1);
     }
 
-    private static Reference parseEnvelope(ByteBuffer bytes, long magic, boolean allowCompactedHistory)
+    private static Reference parseEnvelope(ByteBuffer bytes, long magic, int maxVersion)
             throws IOException {
         CRC32C crc = new CRC32C();
         crc.update(bytes.slice(0, bytes.limit() - 4));
-        if (bytes.getLong(0) != magic || bytes.getInt(8) != 1 && !(allowCompactedHistory && bytes.getInt(8) == 2)
+        if (bytes.getLong(0) != magic || bytes.getInt(8) < 1 || bytes.getInt(8) > maxVersion
                 || bytes.getInt(12) != 64
                 || bytes.getInt(bytes.limit() - 4) != (int) crc.getValue()) {
             throw new IOException("Control checkpoint envelope or CRC mismatch");
