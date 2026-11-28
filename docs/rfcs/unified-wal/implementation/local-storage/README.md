@@ -1120,6 +1120,16 @@ Bookie 在原历史切点与当前末尾分别重放。Arena 在读到原健康 
 
 原无 grant 的 Arena 在原 cut 前实际有两条 checkpoint 操作。移除第一条并重算镜像摘要、引用与发布根后，仅留该槽启动，仍因原 UWMA 前驱不匹配而拒绝，控制和注册保持。每次维护均检查选中控制文件之外的库存与原生回执。最终同一 reactor 的 4 项 socket、3 项 Bookie、47 项 Arena 及 Spotless、Checkstyle 通过。扩展 Bookie 回归的一项普通重启断言在父源码重编译后独立复现。验证限于同 JVM 冷启和注入中断。回执位于 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-arena-origin-parent-c7b94b16`。
 
+### 轮转图的跨 JVM 冷启动
+
+三 Arena 四 DATA 夹具使用独立服务进程从磁盘配置重建受控 owned recovery。首个进程注册后，经公开 SDK 以 3/3/3 写入并关闭一个新 ledger，然后健康关盘并实际退出。父进程确认注册撤销和目标 DATA 改变，再显式离线轮转共同 Bookie 与一个 Arena，验证 schema 3/4 镜像及两个旧活动日志已回收。
+
+第二个服务进程从同一磁盘及实际 ZooKeeper 启动，PID 和注册 session 均不同。两个子进程从真实 native READY 核对继承的旧 grant 禁续写边界后，才向测试协调器报告就绪。关闭两台 survivor 后，用独立 SDK 及 peer pool 从新进程读回两笔原 ledger 和一笔新 ledger，随后确认注册撤销和原 UWMC 回执完全相同。证据范围为 macOS 14.8.9 arm64、启用文件所有权的 APFS/JNI、真实 ZooKeeper、回环 mTLS、健康进程退出及显式离线轮转。
+
+相邻双镜像回归覆盖运行中拒绝破坏性维护。首轮文件对比只有 RocksDB 活动诊断 `LOG` 的摘要变化。夹具要求这些实际日志保留原 inode、权限和完整字节前缀，对其余路径逐字节核验，同时继续检查四个维护入口全部拒绝且写入计数为零。
+
+最终同一 reactor 的跨 JVM 和既有双镜像两项 socket 用例全部通过，零失败、错误、跳过和重试。Spotless 与 Checkstyle 通过。进程、注册、原始测试及源码回执位于 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-cross-jvm-parent-1e0f9f02`。
+
 ### 单 DATA 文件的 CLOSED 重建准入
 
 基线 `e96bd97d6d`。原受控 publisher 的 PID、进程出生与注册 session 在其运行期间取得，等待进程实际退出。原三把锁下完整重放控制历史。仅支持一个已安装、fenced 且 normal-inactive 的 ledger，一个 DATA 文件和当前单 fragment `3/3/3` CLOSED。旧 target 仍是原成员，保留在原删除目标历史。原 Bookie 的唯一已应用 recovery grant 须与当前 native SELF intent、commit birth、完整 close scope 和本地 terminal 应用精确对应。旧准入要求 grant 列表为空的断言在真实非空 close 上失败，重放实际返回一条已关闭的 `[0,1]` SELF grant。其他已应用 grant、额外本地 context、MOVE、FREE、复用和删除状态拒绝。

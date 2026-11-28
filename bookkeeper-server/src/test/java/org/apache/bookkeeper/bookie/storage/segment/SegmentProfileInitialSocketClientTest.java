@@ -114,6 +114,7 @@ import org.apache.bookkeeper.common.profile.ProfileDescriptor;
 import org.apache.bookkeeper.common.profile.ProfileDescriptorCodec;
 import org.apache.bookkeeper.common.profile.ProfileDescriptorValidator;
 import org.apache.bookkeeper.common.profile.control.ProfileAuthorityPurpose;
+import org.apache.bookkeeper.common.profile.control.ProfileControlAuthorizer;
 import org.apache.bookkeeper.common.profile.control.ProfileControlAuthorizer.Decision;
 import org.apache.bookkeeper.common.profile.control.ProfileControlOperation;
 import org.apache.bookkeeper.common.profile.control.ProfileControlRequest;
@@ -122,6 +123,7 @@ import org.apache.bookkeeper.common.profile.control.ProfileControlResult.Outcome
 import org.apache.bookkeeper.common.profile.control.ProfileControlScope;
 import org.apache.bookkeeper.common.profile.control.ProfileControlStore;
 import org.apache.bookkeeper.common.profile.control.ProfilePrincipal;
+import org.apache.bookkeeper.common.profile.control.ProfileStaticOperationAuthorizer;
 import org.apache.bookkeeper.common.profile.control.ProtectedProfileCredential;
 import org.apache.bookkeeper.common.profile.startup.BookieCompatibilityFact;
 import org.apache.bookkeeper.common.profile.startup.EphemeralProfileRegistrationStore;
@@ -19790,20 +19792,25 @@ public class SegmentProfileInitialSocketClientTest {
         observeManifestNativeClosedCohort(ManifestClosedAudit.OWNED_ARENA_ROTATION);
     }
 
+    @Test
+    public void ownedManifestRecoversRotatedBookieAndArenaInAFreshServiceProcess() throws Exception {
+        observeManifestNativeClosedCohort(ManifestClosedAudit.OWNED_CROSS_JVM);
+    }
+
     private enum ManifestClosedAudit {
         OPEN, NATIVE, DATA, SOURCES, ADMISSION, ADMISSION_DELETE, ADMISSION_SOURCE, PREPARATION, PREPARATION_FORCE,
         READY, READY_SOURCE, SWITCH_PREFIX, SWITCH_DATA, SWITCH_RACE, SETTLE, SETTLE_ROTATE, SETTLE_ROTATE_REUSE,
         FIRST_OPEN_FACTS, FIRST_OPEN_WRITE, FIRST_OPEN_READ_OWNER,
         WRITER_CONSUME, WRITER_CONSUME_DELETE, WRITER_CONSUME_UNKNOWN,
         WRITER_BIND_REUSE, WRITER_BIND_RACE, WRITER_BIND_PARTIAL, OWNED_CONTINUATION, OWNED_CONTINUATION_PARTIAL,
-        OWNED_BOOKIE_ROTATION, OWNED_ARENA_ROTATION;
+        OWNED_BOOKIE_ROTATION, OWNED_ARENA_ROTATION, OWNED_CROSS_JVM;
 
         boolean continuesWriter() {
             return this == OWNED_CONTINUATION || this == OWNED_CONTINUATION_PARTIAL || rotatesBookie();
         }
 
         boolean rotatesBookie() {
-            return this == OWNED_BOOKIE_ROTATION || this == OWNED_ARENA_ROTATION;
+            return this == OWNED_BOOKIE_ROTATION || this == OWNED_ARENA_ROTATION || this == OWNED_CROSS_JVM;
         }
 
         boolean usesReusedTailFixtures() {
@@ -20072,7 +20079,8 @@ public class SegmentProfileInitialSocketClientTest {
                 }
                 assertNull(registry.readPeer(bookie).peer());
                 for (int i = 0; i < paths.size(); i++) {
-                    if (audit.rotatesBookie() && i == paths.size() - 1) {
+                    if (audit.rotatesBookie() && audit != ManifestClosedAudit.OWNED_CROSS_JVM
+                            && i == paths.size() - 1) {
                         var deleted = readPublicProfileMetadata(fixture, paths.get(i));
                         assertEquals(nativeBefore.get(i).birthZxid(), deleted.birthZxid());
                         assertTrue(deleted.version() > nativeBefore.get(i).version());
@@ -20677,6 +20685,11 @@ public class SegmentProfileInitialSocketClientTest {
         long bytes = ManifestSegmentStorage.manifestFirstOpenDataReadBytes(manifest);
         var recovery = new ManifestSegmentStorage.RecoveryStartup(admitted.scope(), admitted.operation(),
                 firstOpen.probe(), rows, bytes);
+        if (audit == ManifestClosedAudit.OWNED_CROSS_JVM) {
+            assertManifestContinuationAcrossProcesses(fixture, layout, firstOpen, requirementsRoot, ready,
+                    recovery, sdk, pool, registry, second, third, nativeState);
+            return;
+        }
         var cuts = new ArrayList<SegmentArenaControlLog.Inspection>();
         var journals = new ArrayList<Path>();
         var sizes = new ArrayList<Long>();
@@ -20751,6 +20764,16 @@ public class SegmentProfileInitialSocketClientTest {
                 assertEquals(cuts.get(i).sessionEpoch() + 1, arena.dataSessionEpoch());
             }
             var arena = manifestMember(storage, ordinal, "arena", SegmentArenaControlLog.class);
+            // RocksDB can append diagnostics while the running service rejects a destructive control operation.
+            record DiagnosticLog(Map<String, Object> identity, byte[] prefix) { }
+            String identityAttributes = "unix:dev,ino,uid,gid,mode";
+            var diagnostics = new HashMap<Path, DiagnosticLog>();
+            for (int i = 0; i < manifest.arenas().size(); i++) {
+                var config = manifest.arenaConfig(layout.runtime(), i);
+                Path log = SegmentDerivedIndex.directory(config).resolve("LOG");
+                diagnostics.put(log, new DiagnosticLog(Files.readAttributes(log, identityAttributes),
+                        Files.readAllBytes(log)));
+            }
             var logs = manifestTreeDigests(layout);
             var destructiveIo = new SegmentFileIo();
             assertThrows(IOException.class, () -> arena.checkpoint(destructiveIo));
@@ -20758,7 +20781,18 @@ public class SegmentProfileInitialSocketClientTest {
             assertThrows(IOException.class, () -> bookie.checkpoint(destructiveIo));
             assertThrows(IOException.class, () -> bookie.rotate(destructiveIo));
             assertEquals(0, destructiveIo.writes);
-            assertEquals(logs, manifestTreeDigests(layout));
+            var afterRejection = manifestTreeDigests(layout);
+            for (var diagnostic : diagnostics.entrySet()) {
+                Path log = diagnostic.getKey();
+                var original = diagnostic.getValue();
+                assertNotNull(logs.remove(log));
+                assertNotNull(afterRejection.remove(log));
+                assertEquals(original.identity(), Files.readAttributes(log, identityAttributes));
+                byte[] current = Files.readAllBytes(log);
+                assertTrue(current.length >= original.prefix().length);
+                assertArrayEquals(original.prefix(), Arrays.copyOf(current, original.prefix().length));
+            }
+            assertEquals(logs, afterRejection);
             writeClosedPublicProfileLedger(sdk, request, payload);
             assertOwnedManifestRoute(storage, layout, context, shard);
             assertTrue(bookie.appliedThrough() > admitted.bookie().cut());
@@ -20832,6 +20866,102 @@ public class SegmentProfileInitialSocketClientTest {
             assertColdManifestContinuation(fixture, layout, firstOpen, requirementsRoot, recovery, address,
                     session, cuts, context.ledgerId(), payload, admitted, second, third, registry, 4, -1);
         }
+    }
+
+    private void assertManifestContinuationAcrossProcesses(Fixture fixture, ManifestWireLayout layout,
+            ManifestFirstOpenFixture firstOpen, String requirementsRoot, ProfileManifestClosedReady.Receipt ready,
+            ManifestSegmentStorage.RecoveryStartup recovery, BookKeeper sdk, ProfileRecoveryPeerPool pool,
+            ZKProfileRegistrationStore registry, ServiceEpisode second, ServiceEpisode third,
+            ManifestSwitchNative nativeState) throws Exception {
+        var manifest = layout.manifest();
+        String bookieId = manifest.bookieId().toString();
+        var consumed = nativeState.reservations().readManifestWriterConsumption(ready,
+                System.nanoTime() + TimeUnit.SECONDS.toNanos(5));
+        assertNotNull(consumed);
+        var request = publicCreateRequest(fixture, 49);
+        var context = publicProfileCreateContext(request);
+        var readable = new HashSet<>(fixture.retainedReadContexts);
+        readable.add(context);
+        fixture.retainedReadContexts = Set.copyOf(readable);
+        byte[] payload = bytes(41, 49);
+        long writerPid;
+        long writerSession;
+        var before = manifestDataDigests(layout);
+        try (var writer = new ManifestCrashProcess(fixture, layout, requirementsRoot, firstOpen.policy(),
+                recovery, 3)) {
+            writerPid = writer.process.pid();
+            writerSession = writer.requireRecoveryRegistration(registry, bookieId, 3);
+            writeClosedPublicProfileLedger(sdk, request, payload);
+            assertPublicProfilePoolDrained(pool);
+            writer.closeRecovery();
+            assertFalse(writer.process.isAlive());
+        }
+        assertNull(registry.readPeer(bookieId).peer());
+        assertNotEquals(before, manifestDataDigests(layout));
+
+        var preflight = firstOpen.policy().preflight(layout.runtime(), nativeState.required().store(),
+                nativeState.required().source(), nativeState.reservations());
+        var budget = manifestWireBudget(ManifestSegmentStorage.manifestContinuationCapacity(layout.capacity(),
+                manifest, recovery.maximumRows(), layout.limits().controlLogBytes(),
+                layout.runtime().maxPendingEntries()));
+        var bookieOwner = SegmentControlFormat.Owner.BOOKIE;
+        long oldBookieGeneration = ready.admitted().admission().bookie().physical();
+        SegmentControlRotation.Root bookieRoot;
+        try (var maintenance = layout.owner(budget)) {
+            bookieRoot = maintenance.rotateContinuationBookie(preflight, recovery, nativeState.metadata(),
+                    registry, Duration.ofSeconds(30), new SegmentFileIo());
+            assertManifestObservationReleased(budget);
+        }
+        assertEquals(oldBookieGeneration + 1, bookieRoot.generation());
+        assertFalse(Files.exists(SegmentControlRotation.path(layout.runtime(), bookieOwner, oldBookieGeneration)));
+        var bookieProof = SegmentControlCheckpoint.read(layout.runtime(), SegmentFileHeader.forBookie(manifest),
+                bookieOwner, bookieRoot.second(), layout.limits().controlLogBytes()).bookieHistory();
+        assertNotNull(bookieProof);
+        assertEquals(ready.admitted().admission().bookie().cut(), bookieProof.through);
+
+        int shard = SegmentOwnerLoop.shardFor(context.ledgerId(), manifest.shardArenas().size());
+        int ordinal = manifest.arenaForShard(shard);
+        var arenaRoot = rotateManifestArena(layout, firstOpen, nativeState, recovery, ordinal, new SegmentFileIo());
+        var arenaConfig = manifest.arenaConfig(layout.runtime(), ordinal);
+        long oldArenaGeneration = readManifestArenaImage(layout, ordinal, arenaRoot.second()).arenaOrigin()
+                .generation();
+        assertTrue(oldArenaGeneration > 1);
+        assertEquals(oldArenaGeneration + 1, arenaRoot.generation());
+        assertFalse(Files.exists(SegmentControlRotation.path(arenaConfig, SegmentControlFormat.Owner.ARENA,
+                oldArenaGeneration)));
+
+        var watcher = new ZooKeeperWatcherBase(10000, false);
+        try (var reader = new ManifestCrashProcess(fixture, layout, requirementsRoot, firstOpen.policy(),
+                    recovery, 4);
+                var zk = new ZooKeeper(fixture.cluster.getZooKeeperConnectString(), 10000, watcher);
+                var coldSdk = sdk(fixture)) {
+            watcher.waitForConnection();
+            var coldRegistry = new ZKProfileRegistrationStore(zk, SOCKET_SERVICE_READINESS,
+                    ZooDefs.Ids.OPEN_ACL_UNSAFE, Duration.ofSeconds(5));
+            assertNotEquals(writerPid, reader.process.pid());
+            assertNotEquals(writerSession, reader.requireRecoveryRegistration(coldRegistry, bookieId, 4));
+            var coldMetadata = new ProfileLedgerMetadataStore(zk, (AbstractZkLedgerManager) fixture.manager,
+                    ZooDefs.Ids.OPEN_ACL_UNSAFE, Duration.ofSeconds(5));
+            var coldReservations = new ZKProfileReservationStore(zk, "/socket-initial", ZooDefs.Ids.OPEN_ACL_UNSAFE,
+                    Duration.ofSeconds(5));
+            var coldPool = publicProfilePeerPool(fixture, coldRegistry);
+            coldSdk.enableProfile(new ProfileInitialLifecycleCoordinator(coldReservations, coldMetadata,
+                    VALIDATOR, fixture.cold), new ProfileRecoveryCoordinator(coldReservations, coldMetadata,
+                    fixture.cold), VALIDATOR, coldPool, 4);
+            second.service.close();
+            third.service.close();
+            for (int survivor = 1; survivor < 3; survivor++) {
+                assertNull(coldRegistry.readPeer(fixture.identities.get(survivor).bookieId().toString()).peer());
+            }
+            assertPublicProfilePayload(coldSdk, fixture, 44, bytes(900, 7));
+            assertPublicProfilePayload(coldSdk, fixture, 45, bytes(900, 7));
+            assertPublicProfilePayload(coldSdk, fixture, context.ledgerId(), payload);
+            assertPublicProfilePoolDrained(coldPool);
+            reader.closeRecovery();
+        }
+        assertNull(registry.readPeer(bookieId).peer());
+        assertEquals(consumed, nativeState.reservations().readManifestWriterConsumption(ready,
+                System.nanoTime() + TimeUnit.SECONDS.toNanos(5)));
     }
 
     private void assertColdManifestContinuation(Fixture fixture, ManifestWireLayout layout,
@@ -23711,6 +23841,17 @@ public class SegmentProfileInitialSocketClientTest {
         }
     }
 
+    private record ManifestChildRecovery(List<ProfileManifestClosedAdmission.ArenaEpoch> arenas, UUID operation,
+            String probe, int maximumRows, long maximumDataReadBytes,
+            SegmentManifestStartupPolicy.OldDisposition disposition) {
+        ManifestSegmentStorage.RecoveryStartup startup(SegmentArenaManifest manifest) {
+            var scope = new ProfileManifestClosedAdmission.Scope(manifest.bookieId().toString(),
+                    manifest.incarnation(), manifest.identity(), arenas);
+            return new ManifestSegmentStorage.RecoveryStartup(scope, operation, Path.of(probe), maximumRows,
+                    maximumDataReadBytes);
+        }
+    }
+
     private final class ManifestCrashProcess implements AutoCloseable {
         private final Process process;
         private final SegmentClosedReconstruction.ManifestLaunch switchLaunch;
@@ -23726,6 +23867,24 @@ public class SegmentProfileInitialSocketClientTest {
         ManifestCrashProcess(Fixture fixture, ManifestWireLayout layout, String requiredRoot,
                 ZKProfileStartupRequirementsStore.SourceIdentity source, RetainedManifestAccess access,
                 InetSocketAddress address, long generation, ManifestSwitchNative switchNative) throws Exception {
+            this(fixture, layout, requiredRoot, source, access.old(), access.newUid(), address, generation,
+                    switchNative, null);
+        }
+
+        ManifestCrashProcess(Fixture fixture, ManifestWireLayout layout, String requiredRoot,
+                SegmentManifestStartupPolicy policy, ManifestSegmentStorage.RecoveryStartup recovery,
+                long generation) throws Exception {
+            this(fixture, layout, requiredRoot, policy.source(), policy.oldScope(), policy.newUid(),
+                    new InetSocketAddress("127.0.0.1", 0), generation, null,
+                    new ManifestChildRecovery(recovery.scope().arenas(), recovery.operation(),
+                            recovery.probe().toString(), recovery.maximumRows(), recovery.maximumDataReadBytes(),
+                            policy.oldDisposition()));
+        }
+
+        private ManifestCrashProcess(Fixture fixture, ManifestWireLayout layout, String requiredRoot,
+                ZKProfileStartupRequirementsStore.SourceIdentity source, SegmentManifestAccessObservation.OldScope old,
+                long uid, InetSocketAddress address, long generation, ManifestSwitchNative switchNative,
+                ManifestChildRecovery recovery) throws Exception {
             var directory = temporary.newFolder().toPath();
             ready = directory.resolve("ready");
             log = directory.resolve("child.log");
@@ -23738,15 +23897,21 @@ public class SegmentProfileInitialSocketClientTest {
                 properties.store(out, "Disposable manifest halt fixture");
             }
             var input = directory.resolve("input.json");
-            new ObjectMapper().writeValue(input.toFile(), Map.of("manifest", layout.manifest().path().toString(),
-                    "manifestIdentity", layout.manifest().identity().value(), "source", source, "old", access.old(),
-                    "newUid", access.newUid(), "requiredRoot", requiredRoot, "port", address.getPort(),
-                    "generation", generation));
+            var fields = new HashMap<String, Object>(Map.of("manifest", layout.manifest().path().toString(),
+                    "manifestIdentity", layout.manifest().identity().value(), "source", source, "old", old,
+                    "newUid", uid, "requiredRoot", requiredRoot, "port", address.getPort(), "generation", generation));
+            if (recovery != null) {
+                fields.put("recovery", recovery);
+            }
+            new ObjectMapper().writeValue(input.toFile(), fields);
             var command = new ArrayList<>(List.of(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
                     "-Xmx256m", "-XX:MaxDirectMemorySize=64m"));
             String nativeIo = System.getProperty("bookkeeper.native.io.library.path");
             if (nativeIo != null) {
                 command.add("-Dbookkeeper.native.io.library.path=" + nativeIo);
+            }
+            if (recovery != null) {
+                command.add("-Djava.io.tmpdir=" + System.getProperty("java.io.tmpdir"));
             }
             command.addAll(List.of("-cp", System.getProperty("java.class.path"), ManifestCrashProbe.class.getName(),
                     configuration.toString(), input.toString(), ready.toString()));
@@ -23766,12 +23931,34 @@ public class SegmentProfileInitialSocketClientTest {
         }
 
         String awaitReady() throws Exception {
-            long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
+            return awaitReady(Duration.ofSeconds(20));
+        }
+
+        private String awaitReady(Duration timeout) throws Exception {
+            long until = System.nanoTime() + timeout.toNanos();
             while (!Files.exists(ready) && process.isAlive() && System.nanoTime() < until) {
                 Thread.sleep(10);
             }
             assertTrue(Files.readString(log), Files.exists(ready) && process.isAlive());
             return Files.readString(ready);
+        }
+
+        long requireRecoveryRegistration(ZKProfileRegistrationStore registry, String bookie, long generation)
+                throws Exception {
+            String[] marker = awaitReady(Duration.ofSeconds(45)).split(" ");
+            assertEquals(3, marker.length);
+            assertEquals(process.pid(), Long.parseLong(marker[0]));
+            assertNotEquals(ProcessHandle.current().pid(), process.pid());
+            long session = Long.parseLong(marker[1]);
+            var address = new InetSocketAddress("127.0.0.1", Integer.parseInt(marker[2]));
+            assertRegisteredManifest(registry, bookie, address, generation, session);
+            return session;
+        }
+
+        void closeRecovery() throws Exception {
+            process.getOutputStream().write('C');
+            process.getOutputStream().flush();
+            awaitExit(0, "UW_MANIFEST_RECOVERY_CLOSED " + Files.readString(ready));
         }
 
         void awaitExit(int code, String terminal) throws Exception {
@@ -23804,7 +23991,7 @@ public class SegmentProfileInitialSocketClientTest {
         }
     }
 
-    /** Disposable child exercising the actual registered owner or a single durable original resolution. */
+    /** Disposable child exercising ordinary startup, adopted recovery, or one durable original resolution. */
     public static final class ManifestCrashProbe {
         public static void main(String[] args) throws Exception {
             var config = new ServerConfiguration();
@@ -23830,39 +24017,82 @@ public class SegmentProfileInitialSocketClientTest {
                     ZKProfileStartupRequirementsStore.SourceIdentity.class);
             var old = mapper.treeToValue(input.required("old"), SegmentManifestAccessObservation.OldScope.class);
             long uid = input.required("newUid").asLong();
-            var access = manifestAccess(layout, old, uid,
-                    Path.of("../scripts/unified-wal/probe-new-scope-access.py").toRealPath());
+            var recovery = input.has("recovery")
+                    ? mapper.treeToValue(input.required("recovery"), ManifestChildRecovery.class) : null;
             var policy = new SegmentManifestStartupPolicy(source, manifest,
                     SegmentManifestAccessObservation.expectedRoots(manifest, runtime), old, uid,
-                    SegmentManifestStartupPolicy.OldDisposition.DRAINED);
+                    recovery == null ? SegmentManifestStartupPolicy.OldDisposition.DRAINED : recovery.disposition());
             var options = new SegmentProfileOwnedResources.ResourceSettings(input.required("requiredRoot").asText(),
                     SOCKET_SERVICE_READINESS, "/socket-initial", ZooDefs.Ids.OPEN_ACL_UNSAFE, "ledger-profile",
-                    8, Duration.ofSeconds(7), Duration.ofMillis(50), 2, 4, 64);
+                    8, Duration.ofSeconds(recovery == null ? 7 : 40), Duration.ofMillis(50), 2, 4, 64);
+            var listener = new SegmentProfileListener.Settings(131072, 64, "socket-test", generation);
             var principal = socketProfilePrincipal();
+            ProfileStaticOperationAuthorizer staticAuthorizer = (caller, operation) -> caller.equals(principal);
+            ProfileControlAuthorizer exactAuthorizer = (caller, scope, authority) ->
+                    caller.equals(principal) && scope.equals(authority.scope()) ? Decision.ALLOW : Decision.DENY;
+            var read = new SegmentProfileReadConfig((caller, query) -> caller.equals(principal));
             var address = new InetSocketAddress("127.0.0.1", input.required("port").asInt());
-            try (var service = SegmentManifestResourceService.fromConfiguration(config,
-                    new SecretKeySpec(bytes(32, 7), "AES"), VALIDATOR, policy, access, options,
-                    manifestWireBudget(layout.capacity()),
-                    new SegmentProfileListener.Settings(131072, 64, "socket-test", generation),
-                    address, (caller, operation) -> caller.equals(principal),
-                    (caller, scope, authority) -> caller.equals(principal) && scope.equals(authority.scope())
-                            ? Decision.ALLOW : Decision.DENY,
-                    new SegmentProfileReadConfig((caller, query) -> caller.equals(principal)),
-                    new Generation(1), List.of(1))) {
-                assertEquals(address, service.start());
+            var key = new SecretKeySpec(bytes(32, 7), "AES");
+            var startup = recovery == null ? null : recovery.startup(manifest);
+            try (var service = startup == null
+                    ? SegmentManifestResourceService.fromConfiguration(config, key, VALIDATOR, policy,
+                            manifestAccess(layout, old, uid,
+                                    Path.of("../scripts/unified-wal/probe-new-scope-access.py").toRealPath()),
+                            options, manifestWireBudget(layout.capacity()), listener, address, staticAuthorizer,
+                            exactAuthorizer, read, new Generation(1), List.of(1))
+                    : SegmentManifestResourceService.fromRecoveryConfiguration(config, key, VALIDATOR, policy,
+                            startup, options, manifestWireBudget(ManifestSegmentStorage.manifestContinuationCapacity(
+                                    layout.capacity(), manifest, startup.maximumRows(), limits.controlLogBytes(),
+                                    runtime.maxPendingEntries())), listener, address, staticAuthorizer,
+                            exactAuthorizer, read, new Generation(1), List.of(1))) {
+                var boundAddress = service.start();
                 var resources = manifestField(service, "resources", SegmentProfileOwnedResources.class);
-                String marker = ProcessHandle.current().pid() + " " + manifestField(resources, "zk", ZooKeeper.class)
-                        .getSessionId();
+                var zk = manifestField(resources, "zk", ZooKeeper.class);
+                String marker = ProcessHandle.current().pid() + " " + zk.getSessionId();
+                if (startup == null) {
+                    assertEquals(address, boundAddress);
+                } else {
+                    assertRecoveryAllocationFloor(service, zk, startup);
+                    marker += " " + boundAddress.getPort();
+                }
                 System.out.println("UW_MANIFEST_SERVICE_READY " + marker);
                 Path ready = Path.of(args[2]);
                 var pending = ready.resolveSibling("ready.pending");
                 Files.writeString(pending, marker);
                 Files.move(pending, ready, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
-                assertEquals('H', System.in.read());
-                System.out.println("UW_MANIFEST_SERVICE_HALT " + marker);
-                System.out.flush();
-                Runtime.getRuntime().halt(23);
+                if (startup == null) {
+                    assertEquals('H', System.in.read());
+                    System.out.println("UW_MANIFEST_SERVICE_HALT " + marker);
+                    System.out.flush();
+                    Runtime.getRuntime().halt(23);
+                }
+                assertEquals('C', System.in.read());
+                assertTrue(service.close(Duration.ofSeconds(10)));
+                System.out.println("UW_MANIFEST_RECOVERY_CLOSED " + marker);
             }
+        }
+
+        private static void assertRecoveryAllocationFloor(SegmentManifestResourceService service, ZooKeeper zk,
+                ManifestSegmentStorage.RecoveryStartup startup) throws Exception {
+            var reservations = new ZKProfileReservationStore(zk, "/socket-initial", ZooDefs.Ids.OPEN_ACL_UNSAFE,
+                    Duration.ofSeconds(5));
+            var ready = reservations.readManifestClosedReady(startup.scope(),
+                    System.nanoTime() + TimeUnit.SECONDS.toNanos(5));
+            assertNotNull(ready);
+            assertEquals(startup.operation(), ready.ready().operation());
+            var storage = manifestField(service, "storage", ManifestSegmentStorage.class);
+            int inherited = 0;
+            for (int i = 0; i < startup.scope().arenas().size(); i++) {
+                var original = ready.admitted().admission().arenas().get(i);
+                var mode = original.mode();
+                if (mode == ProfileClosedReconstruction.HistoryMode.FULLY_SEALED_REUSE
+                        || mode == ProfileClosedReconstruction.HistoryMode.RECONSTRUCTED_FULL_REUSE) {
+                    var arena = manifestMember(storage, i, "arena", SegmentArenaControlLog.class);
+                    assertFalse(arena.permitsAllocationAppend(original.control().cut()));
+                    inherited++;
+                }
+            }
+            assertEquals(2, inherited);
         }
 
         private static void haltAfterOriginalResolution(ManifestWireLayout layout) throws Exception {

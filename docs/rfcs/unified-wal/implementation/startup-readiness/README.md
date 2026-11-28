@@ -495,6 +495,8 @@ UWNS2 对满足[原 action 4/5 条件的全图](../local-storage/README.md#固�
 
 [共同 Bookie 离线轮转](../local-storage/README.md#已接续共同-bookie-的离线轮转)和[指定 Arena 离线轮转](../local-storage/README.md#已接续-arena-的离线轮转)后，显式 owned recovery 仍从真实 UWMA 与 UWMC 认证原 Bookie cut 和全部 Arena OPEN 坐标。Bookie schema 3 和 Arena schema 4 各自支持任一合法镜像冷读。服务恢复当前控制后缀与实际 DATA，发布继续核对本次 startup 的当前资格、G1 与文件访问。
 
+[跨 JVM 验证](../local-storage/README.md#轮转图的跨-jvm-冷启动)使用两个独立服务进程和注册 session。写入进程健康退出并完成离线轮转后，读进程从磁盘与 ZooKeeper 冷启。恢复目标独立提供原 ledger 和新 ledger 的回读。
+
 
 2026-11-11，父版本 `9561daeed1`。原受控 manifest 服务在子 JVM 中实际注册后异常退出，旧 session 的临时注册自然消失。重放确认首个 Arena 从未分配 DATA，第二个 Arena 曾有已回收的 grant 且当前 OPEN 符合原 grant-free 谓词。父版在获取 fresh UWNS2 时拒绝该图。最终版的实际访问观测保持文件摘要。独立子进程在原全图锁下调用原 Arena 结算原语，持久应用首个成员的 action 4 后退出，留下真实混合前缀。后继完整 owner 续接该前缀，只为剩余成员写入 action 5，按原端点发布新的会话，随后由公开 SDK 以 3/3/3 写入、关闭，并仅从 manifest 目标读回。重开后的原 DATA 摘要保持。另一次实际服务退出保留后部成员的活跃 grant，整图拒绝，前部成员的控制 cut 和各根文件摘要保持。
 
