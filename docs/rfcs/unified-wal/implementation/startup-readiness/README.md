@@ -489,7 +489,7 @@ UWNS2 对满足[原 action 4/5 条件的全图](../local-storage/README.md#固�
 
 完整的待接管 OPEN 也支持[同一 owner 的本地点读](../local-storage/README.md#固定-manifest-待接管-open-的本地点读)。该路径以实际 DATA 和派生索引恢复后在原 shard owner 内验证记录，保持所有 guard 直到实际排空。普通服务的启动与发布链仍在独立的正式接管边界之后。
 
-已有真实本地点读的原持锁 owner 可[一次性消费待接管 OPEN](../local-storage/README.md#原-owner-的一次性写入激活消费)。ZooKeeper multi 将原 native 前置与消费排序。激活资格仅存在于确认成功的原实例，普通启动与业务注册沿后续正式 writer 授予合同。
+已有真实本地点读的原持锁 owner 可[一次性消费待接管 OPEN](../local-storage/README.md#原-owner-的一次性写入激活消费)。ZooKeeper multi 将原 native 前置与消费排序。激活资格仅存在于确认成功的原实例。
 
 原消费 owner 已能在同一实例[绑定真实 writer 并健康关盘](../local-storage/README.md#原消费-owner-绑定-writer-与健康关盘)。真实会话保持原 DATA 描述符与全部 guard。普通发布和业务准入仍等待可以证明后继权限的独立合同。
 

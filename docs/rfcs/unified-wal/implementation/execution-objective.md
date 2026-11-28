@@ -106,7 +106,9 @@
 
 步骤 12→14 接通 [固定 manifest 待接管 OPEN 的本地点读](local-storage/README.md#固定-manifest-待接管-open-的本地点读)。同一持锁 owner 重建并回读派生索引，从仍持有的 DATA fd 验证原 CLOSED payload。停止读后先排空原执行和 I/O，再释放原 guard；未交付的 OPEN 保持可重新接管。正式 writer 激活和服务注册待后续验收。
 
-步骤 12→14 接通 [原 owner 的一次性写入激活消费](local-storage/README.md#原-owner-的一次性写入激活消费)。当前原生 CLOSED、requirements、G1 与 UWMR 条件在同一次 ZooKeeper multi 核对并创建持久消费。结果仅安装到确认成功的原持锁实例。超时或关停后的 fresh owner 即使看到原字节也不能再次取得同组 OPEN 的激活资格。实际 writer 授予、后续持久恢复和业务注册待独立验收。
+步骤 12→14 接通 [原 owner 的一次性写入激活消费](local-storage/README.md#原-owner-的一次性写入激活消费)。当前原生 CLOSED、requirements、G1 与 UWMR 条件在同一次 ZooKeeper multi 核对并创建持久消费。结果仅安装到确认成功的原持锁实例。超时或关停后的 fresh owner 即使看到原字节也不能再次取得同组 OPEN 的激活资格。
+
+步骤 12→14 接通 [原消费 owner 绑定 writer 与健康关盘](local-storage/README.md#原消费-owner-绑定-writer-与健康关盘)。同一实例为全组绑定真实会话、原 Bookie cut 和 CLOSE reserve。每个 Arena 独立沿原路径排空并持久化 action 3。冷读结合原 OPEN 向量与 UWMC 认证全量或子集健康后继。新 grant、业务 DATA 和公开注册待独立验收。
 
 步骤 14/16 补充公开 writer JVM 异常退出后的 OPEN 恢复验证。子进程经公开 SDK 确认 3/3/3 两条 DATA 后直接 `halt(23)`。三个原 Bookie 继续运行。新 ZK session、SDK、协调器与实际注册池从原 OPEN 状态恢复到 `CLOSED(1, 35)`，独立只读池通过公开 SDK 读回原字节并完成资源排空。最终五项定向回归通过。此证据限定于客户端进程退出，详见 [profile-wire](profile-wire/README.md#公开-writer-jvm-退出后的-open-账本恢复)。
 

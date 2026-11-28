@@ -1072,7 +1072,7 @@ macOS APFS 上的真实三 Arena 四 DATA 夹具包含两个参与者和一个�
 
 同一受控 `ManifestAdmissionClient` 的一次 multi 检查各 SELF/EMPTY 原生成员、UWMA、SEALED UWMP、UWMR、原 schema 2 requirements 的节点与出生锚，以及 through=0 的原 G1 assignment/stream/head。它在 UWMR 的固定子路径创建 [UWMC](format-v1.md)，同时创建出生锚。原进程退出、目标无注册、OS guard 和本地读取证据由同一个 owner 在事务前后观察。ZooKeeper 条件检查使用版本与受保护的正向出生锚。
 
-实际回调、精确内容和出生读回以及新的访问快照与本地后验都完成后，活 owner 才在自身闸门内确认一次激活资格。已排空的访问探针在替换或关闭时各自退休。native 回调未终结时 close 继续保留 guard 和额度。未知、过期或关闭后迟到的回调不会交付。fresh owner 和重复调用也不能从同一 slot 再取得资格，即使本地 OPEN 和 DATA 仍保持原样。close 排空后释放本地资源并保留 native 消费。真实 writer 授予与业务注册属于后续阶段。
+实际回调、精确内容和出生读回以及新的访问快照与本地后验都完成后，活 owner 才在自身闸门内确认一次激活资格。已排空的访问探针在替换或关闭时各自退休。native 回调未终结时 close 继续保留 guard 和额度。未知、过期或关闭后迟到的回调不会交付。fresh owner 和重复调用也不能从同一 slot 再取得资格，即使本地 OPEN 和 DATA 仍保持原样。close 排空后释放本地资源并保留 native 消费。同一实例可以继续[绑定真实 writer](#原消费-owner-绑定-writer-与健康关盘)。
 
 2026-11-28，macOS 14.8.9 arm64、启用文件所有权的 APFS/JNI 与真实 ZooKeeper。三 Arena 四 DATA 夹具含轮转后的 action 8 与全组精确 OPEN。正常用例等待一笔真实索引点读排空后提交，按活动日志数据独立重算向量，回读消费与同 birth marker，并检查仅原活 owner 确认。另一用例在事务组包之后执行真实 EMPTY DELETE，ZooKeeper 返回 BADVERSION，消费槽保持缺席。迟到回调用例在服务器实际 OK 后扣住向 owner 的回调，独立会话读到消费。调用超时和两次短期 close 后，原七锁及额度仍保留，探针已排空。释放回调后 owner 可关闭，fresh owner 拒绝重开或准备同一组 OPEN。回执核对原业务文件及控制字节，期间 RocksDB 诊断 LOG 的正常追加受原字节前缀和身份约束。最终同一 reactor 5 项 socket 加 4 项编解码通过，Spotless 与 Checkstyle 通过。回执位于 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-writer-consume-parent-7b7c6242`。
 
@@ -1082,11 +1082,9 @@ macOS APFS 上的真实三 Arena 四 DATA 夹具包含两个参与者和一个�
 
 该 writer 唯一可追加的记录是自身原生 fd、DATA I/O 和 pin 健康终结后的 action 3。原关盘完成路径生成复用尾向量，新的 CLOSE 只重述继承的读界并保持原来源。每 Arena 单独 force，真实关盘错误保留未确认结果，同时继续排空独立 Arena。资源释放只有在其实际终结时进行。业务准入、分配、DATA 写、普通控制和注册仍待单独接线。
 
-`observeManifestWriterHistory` 在全图持锁时以真实 UWMR、UWMC、实际原 OPEN 向量及每份相邻精确 CLOSE 认证历史。它区分合法全量、合法子集、无健康后继及无法验证的后缀。历史判断使用实际控制前驱和 native 槽位；不依赖未来 DATA 必须保持旧 READY 全文件摘要。fresh owner 不取得已消费 epoch 或任何下一 epoch 的写权。
+`observeManifestWriterHistory` 在全图持锁时以真实 UWMR、UWMC、实际原 OPEN 向量及每份相邻精确 CLOSE 认证历史。各 Arena 可独立关盘，因此合法子集不要求组成 manifest 顺序前缀。撕裂、错误绑定及额外后继拒绝认证。历史检查当前 DATA 标头、实际控制前驱和 native 槽位。授予之前仍核对原 READY 的完整文件摘要。fresh owner 不取得已消费 epoch 或任何下一 epoch 的写权。
 
-
-
-
+2026-11-28，macOS 14.8.9 arm64、启用文件所有权的 APFS/JNI 和真实 ZooKeeper。三 Arena 四 DATA 正例通过同一 owner 消费、绑定和关闭，检查原 DATA 描述符与执行 owner、CLOSE reserve、实际日志的相邻后继及旧 grant 拒绝续写。带轮转的两个 Arena 分别保留健康和重建复用尾界，两份恢复镜像分别冷读。close 在绑定闸门前获胜时，原七锁和额度在尝试退场前保留，日志仅有 OPEN。部分用例让中间 Arena 的 CLOSE 在实际写入前失败，第一和第三个 Arena 的 CLOSE 各自 force 并通过冷读认证。重编码同形错误 UUID 后认证拒绝，恢复原字节后通过。最终同一 reactor 5 项 socket 加 46 项 Arena 通过，Spotless 和 Checkstyle 通过。实际失败窗口在写入前。Linux、CLOSE force 后丢确认与公开服务不在本次实测范围。父 reader 的后缀拒绝来自源码核对。回执位于 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-bind-close-parent-00710d88`。
 
 ### 单 DATA 文件的 CLOSED 重建准入
 

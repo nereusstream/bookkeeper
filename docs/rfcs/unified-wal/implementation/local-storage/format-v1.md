@@ -191,7 +191,7 @@ action 6 只接受原发布 owner 验证全组 active 并清理完成后构造�
 
 槽位及空 `birth-<attempt>` 子节点在同一受保护 multi 中创建，均为持久且不可变。实际回读要求记录、marker 的 birth zxid 相同，记录的 modified zxid 等于其 birth。原 UWMA、UWMP、UWMR 及本地 Arena/Bookie 记录保持既有字节。详见[原 owner 的一次性写入激活消费](README.md#原-owner-的一次性写入激活消费)。
 
-原 UWMC owner 真实绑定 writer 后，健康关盘使用 `DEVICE_STATE` action 3。body 仍用原 v1 16 字节或含既有复用尾向量的 v2。两个外层 generation 和 body epoch 都取准确的 successor epoch。operation UUID 是以下输入的 SHA-256 前 16 字节，再设 UUID version 8 和 RFC variant。
+原 UWMC owner 真实绑定 writer 后，健康关盘使用 `DEVICE_STATE` action 3。body 仍用原 v1 16 字节或含既有复用尾向量的 v2。外层 `operationGeneration`、`expectedGeneration` 和 body epoch 都取准确的 successor epoch。operation UUID 是以下输入的 SHA-256 前 16 字节，再设 UUID version 8 和 RFC variant。
 
 | 顺序 | 字段 |
 |---|---|
