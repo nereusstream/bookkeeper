@@ -1074,6 +1074,9 @@ macOS APFS 上的真实三 Arena 四 DATA 夹具包含两个参与者和一个�
 
 实际回调、精确内容和出生读回以及新的访问快照与本地后验都完成后，活 owner 才在自身闸门内确认一次激活资格。已排空的访问探针在替换或关闭时各自退休。native 回调未终结时 close 继续保留 guard 和额度。未知、过期或关闭后迟到的回调不会交付。fresh owner 和重复调用也不能从同一 slot 再取得资格，即使本地 OPEN 和 DATA 仍保持原样。close 排空后释放本地资源并保留 native 消费。真实 writer 授予与业务注册属于后续阶段。
 
+2026-11-28，macOS 14.8.9 arm64、启用文件所有权的 APFS/JNI 与真实 ZooKeeper。三 Arena 四 DATA 夹具含轮转后的 action 8 与全组精确 OPEN。正常用例等待一笔真实索引点读排空后提交，按活动日志数据独立重算向量，回读消费与同 birth marker，并检查仅原活 owner 确认。另一用例在事务组包之后执行真实 EMPTY DELETE，ZooKeeper 返回 BADVERSION，消费槽保持缺席。迟到回调用例在服务器实际 OK 后扣住向 owner 的回调，独立会话读到消费。调用超时和两次短期 close 后，原七锁及额度仍保留，探针已排空。释放回调后 owner 可关闭，fresh owner 拒绝重开或准备同一组 OPEN。回执核对原业务文件及控制字节，期间 RocksDB 诊断 LOG 的正常追加受原字节前缀和身份约束。最终同一 reactor 5 项 socket 加 4 项编解码通过，Spotless 与 Checkstyle 通过。回执位于 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-writer-consume-parent-7b7c6242`。
+
+
 
 
 ### 单 DATA 文件的 CLOSED 重建准入
