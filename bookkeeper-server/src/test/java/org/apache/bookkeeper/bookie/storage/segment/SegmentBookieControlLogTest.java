@@ -1813,8 +1813,10 @@ public class SegmentBookieControlLogTest {
         var b = manifest.arenaConfig(runtime, 1);
         assertFalse(SegmentArenaControlLog.inspect(a, SegmentFileHeader.forArena(manifest, 0),
                 manifestLimits().controlLogBytes()).sessionOpen());
-        assertTrue(SegmentArenaControlLog.inspect(b, SegmentFileHeader.forArena(manifest, 1),
-                manifestLimits().controlLogBytes()).sessionOpen());
+        var failed = SegmentArenaControlLog.inspect(b, SegmentFileHeader.forArena(manifest, 1),
+                manifestLimits().controlLogBytes());
+        assertTrue(failed.sessionOpen());
+        assertEquals(1, failed.currentAllocations());
         org.apache.commons.io.FileUtils.deleteDirectory(SegmentDerivedIndex.directory(a).toFile());
         var settings = manifestExecution(1, 2048);
         var cap = ManifestSegmentStorage.capacity(manifest, runtime, settings, manifestLimits());
@@ -1878,7 +1880,8 @@ public class SegmentBookieControlLogTest {
             var settings = manifestExecution(1, 2048);
             var runtime = manifestRuntime(manifest);
             var cap = ManifestSegmentStorage.capacity(manifest, runtime, settings, manifestLimits());
-            var owner = manifestStorage(manifest, settings, manifestBudget(cap.dataBytes(), cap.controlBytes()));
+            var budget = manifestBudget(cap.dataBytes(), cap.controlBytes());
+            var owner = manifestStorage(manifest, settings, budget);
             Path data = IsolatedSegmentFiles.dataPath(manifest.arenaConfig(runtime, 1), 0);
             var injected = new IOException("Original manifest DATA first close failed");
             var fault = new AtomicReference<SegmentDataFileLockTest.FaultChannel>();
@@ -1895,11 +1898,27 @@ public class SegmentBookieControlLogTest {
                 owner.startNew();
             }
             assertNotNull(fault.get());
+            // An untouched OPEN can be resolved after process exit. Leave a real grant in the failed member.
+            int shard = 0;
+            assertEquals(1, manifest.arenaForShard(shard));
+            var allocator = (SegmentArenaControlDriver) manifestMemberField(owner, 1, "allocator");
+            var granted = new CompletableFuture<SegmentArenaControlLog.Result>();
+            assertTrue(allocator.requestPool(new SegmentArenaControlLog.PoolRequest(shard, new Generation(1), 1, 1),
+                    (rows, failure) -> {
+                        if (failure == null) {
+                            granted.complete(rows.get(0));
+                        } else {
+                            granted.completeExceptionally(failure);
+                        }
+                    }));
+            assertEquals(SegmentArenaControlLog.Status.APPLIED_DURABLE, granted.get(5, TimeUnit.SECONDS).status());
             var first = assertThrows(IOException.class, owner::close);
             assertSame(injected, first.getCause());
             assertSame(first, assertThrows(IOException.class, owner::close));
             assertEquals(1, fault.get().closes.get());
             assertTrue(fault.get().actual.isOpen());
+            assertTrue(budget.used(ProfileReceiveBudget.Lane.DATA) > 0);
+            assertTrue(budget.used(ProfileReceiveBudget.Lane.CONTROL) > 0);
             assertThrows(IllegalStateException.class, owner::controls);
             Files.writeString(root.resolve("manifest-close-ready"), "first close retained");
             assertEquals(1, System.in.read());

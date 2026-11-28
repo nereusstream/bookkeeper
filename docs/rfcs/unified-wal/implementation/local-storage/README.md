@@ -2382,6 +2382,8 @@ per-Arena create/open消费已存完整manifest，只创建本Arena的DATA、sup
 
 最终源码分两轮运行八类定向用例，116 项通过，5 项 Linux 亲和性用例按平台条件跳过。旧 v8 真实服务重建用例使用隔离 APFS 临时卷及既有 macOS JNI 夹具，宿主默认临时目录触发磁盘使用率门槛的结果单独归档。Spotless、Checkstyle 通过。源码哈希、原始 XML 和反向验证位于 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-local-owner-evidence-ab6af1c6`。
 
+后续修正首次关闭失败的回归夹具。旧夹具的失败 Arena 在子 JVM 退出后实际重放为 OPEN、零 grant、`NEVER_ALLOCATED`，该图沿 action 4 合法重开并重建缺失索引。修正后的子进程先通过实际 allocator 取得持久 DATA grant，再注入同一次首次关闭失败。子进程存活时，失败成员的描述符、原 OS 锁和预算仍保留，其他 Arena 与 Bookie 可独立排空。子进程退出后，实际重放确认该成员仍 OPEN 且持有 grant，整图拒绝启动，另一 Arena 的索引保持缺失。生产恢复规则保持原样。macOS 14.8.9 arm64、启用文件所有权的 APFS/JNI 上，目标用例与完整 `SegmentBookieControlLogTest` 的 317 项均通过。
+
 执行入口限 OFF/SYSTEM/PARK。显式借用的回环 mTLS 分发沿同一图和预算，详见 [固定多 Arena 的隔离 mTLS 分发](../profile-wire/README.md#固定多-arena-的隔离-mtls-分发)。owned startup、注册、Main、共同 Classic route、自动维护协同、跨 Arena 异常 OPEN 恢复和长期 filesystem 预算仍待验收。
 
 ## 共同 ROUTE 的持久命令与恢复
