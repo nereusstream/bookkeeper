@@ -1064,6 +1064,8 @@ macOS APFS 上的真实三 Arena 四 DATA 夹具包含两个参与者和一个�
 
 该 owner 保持只读，业务控制、分配、DATA 续写、注册和 DELETE catch-up 均维持拒绝。关闭先停收，请求与原生 I/O、执行线程、索引和文件全部结束后释放 guard 和额度。未交付 writer 的原精确 OPEN 仍可由 fresh owner 重新验证并读取。正式 writer 接管属于后续阶段。
 
+2026-11-28，macOS 14.8.9 arm64、启用文件所有权的 APFS/JNI 和真实 ZooKeeper。三 Arena 四 DATA 夹具先确认部分 OPEN 无法准备只读 owner，再用完整且含轮转历史的图，从两个 Arena 通过实际 RocksDB Get 和所持 DATA fd 验证原 payload。第三次读在实际 Get 返回后、DATA 读取前挂起。调用超时与短期 close 都保留原 guard 和额度，拒绝新读，独立 JVM 在原 OS guard 处失败。实际排空后 fresh owner 读回原数据。同一个 owner 随后拒绝原生 EMPTY 成员已发生 DELETE 的当前图。核对派生索引以外的业务文件内容和身份，保留 READY、原精确 OPEN 和注册离线。最终同一 reactor 通过 7 项 socket 和 41 项批格式测试，Spotless 与 Checkstyle 通过。原回执在 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-read-owner-parent-e4c7d21d`。
+
 
 ### 单 DATA 文件的 CLOSED 重建准入
 

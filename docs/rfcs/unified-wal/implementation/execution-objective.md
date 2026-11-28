@@ -104,6 +104,8 @@
 
 步骤 12→14 接通 [固定 manifest 的待接管首次 OPEN](local-storage/README.md#固定-manifest-的待接管首次-open)。同一 READY 下，实际 DATA writer 完成恢复扫描与同步，Arena 依次持久化后继 OPEN。原无 grant 成员先走原 action 4/5。新 owner 可核验精确持久前缀后续接。资源排空后仅保留待接管状态，服务接管、索引更新、注册和业务准入仍待验收。
 
+步骤 12→14 接通 [固定 manifest 待接管 OPEN 的本地点读](local-storage/README.md#固定-manifest-待接管-open-的本地点读)。同一持锁 owner 重建并回读派生索引，从仍持有的 DATA fd 验证原 CLOSED payload。停止读后先排空原执行和 I/O，再释放原 guard；未交付的 OPEN 保持可重新接管。正式 writer 激活和服务注册待后续验收。
+
 步骤 14/16 补充公开 writer JVM 异常退出后的 OPEN 恢复验证。子进程经公开 SDK 确认 3/3/3 两条 DATA 后直接 `halt(23)`。三个原 Bookie 继续运行。新 ZK session、SDK、协调器与实际注册池从原 OPEN 状态恢复到 `CLOSED(1, 35)`，独立只读池通过公开 SDK 读回原字节并完成资源排空。最终五项定向回归通过。此证据限定于客户端进程退出，详见 [profile-wire](profile-wire/README.md#公开-writer-jvm-退出后的-open-账本恢复)。
 
 正常 D2 的原 helper 依赖组新增可能复用检查。沿用实际读取的 ELF SONAME、逻辑名称与 dev/ino，在原候选可达范围内按每个 NEEDED ordinal 检查可能命中的全部原 context。真实文件反例先失败后通过，最终 107 项定向 JUnit 和 Java 样式通过。实际 glibc 加载与首次 diagnostics 执行仍待验收。详见 [startup-readiness](startup-readiness/README.md#正常-d2-launcher-的-helper-可能复用检查)。
