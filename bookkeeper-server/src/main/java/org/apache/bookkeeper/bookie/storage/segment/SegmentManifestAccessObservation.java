@@ -61,6 +61,11 @@ final class SegmentManifestAccessObservation {
     private static final ObjectMapper JSON = new ObjectMapper().enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
             .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
 
+    static long observationControlBytes() {
+        // Bound the decoded tree, request and receipt copies, and the path/identity inventory together.
+        return 64L * MAX_OUTPUT + 8L * MAX_INPUT;
+    }
+
     record OldScope(String bookieId, String user, long uid, List<Map<String, String>> roots, UUID episode) {
         OldScope(String bookieId, String user, long uid, List<Map<String, String>> roots) {
             this(bookieId, user, uid, roots, null);

@@ -1038,6 +1038,14 @@ macOS APFS 上的真实三 Arena 四 DATA 夹具包含两个参与者和一个�
 
 真实三 Arena 四 DATA 夹具先提交两个前驱 checkpoint，再结算和轮转。原日志截断后，分别移开每个镜像，剩余镜像都能独立重放原结算。移除前驱保留规则的故障变体使后一份镜像独立恢复失败。另一真实用例回收空 grant，经公开 SDK 分别写满两个 1 MiB 复用 extent，再经当前 CLOSED 和完整 DATA 审计生成 READY。每个轮转镜像独立恢复原健康尾界或重建尾界及旧 grant 的禁止续写边界。6 项定向测试、Spotless 和 Checkstyle 通过。证据位于 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-rotation-parent-63c15aa1`。
 
+### 固定 manifest 的首次 OPEN 前置观察
+
+以 `3b565527a3` 为基线。离线观察在同一次原图持锁期间重验全 I、共同 Bookie 控制及原路由、全部已结算参与 Arena 和其余原成员。原进程见证、schema 2 requirements、未前进的原 G1 和原生 READY 仍须有效。读取当前完整 native CLOSED 成员，按 UWMA 验证每个 context、SELF/EMPTY 证明、关闭摘要、边界、长度和路由。部分结算或当前成员变化拒绝。来源摘要沿用 READY 已封存的历史值。
+
+探针沿用 UWNS2 的真实 old/new UID 访问、完整文件库存和临时标记排空。待写原文件由实际启动路径派生，覆盖活动控制日志、锁、active DATA、索引锁、现有 coverage 和 readiness，以及恢复可能同步的 checkpoint 发布页。checkpoint 镜像和 retained DATA 进入库存并检查读访问。探针完成后重新核对全文件库存、原目录与锁、数据和结算向量、CLOSED 成员及原生权限。整个观察使用同一个绝对期限。导出的快照用于复核本次观察，首次后继 OPEN 和索引重建仍需独立验收。
+
+真实三 Arena 四 DATA 夹具在轮转后的结算图上验证新的 active inode、实际活动日志及 retained 库存。部分结算、旧访问快照和同字节替换的 active 对象均被拒。实际探针已启动并持有全部 guard 时，使用原生逻辑删除把一个 EMPTY 成员推进到 DELETE，末次 CLOSED 复核拒绝交付观察，历史 READY 仍可读。正反例核对持久文件内容和对象身份保持，普通启动继续拒绝。5 项定向测试、Spotless 和 Checkstyle 通过。证据位于 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-first-open-facts-parent-3b565527`。
+
 ### 单 DATA 文件的 CLOSED 重建准入
 
 基线 `e96bd97d6d`。原受控 publisher 的 PID、进程出生与注册 session 在其运行期间取得，等待进程实际退出。原三把锁下完整重放控制历史。仅支持一个已安装、fenced 且 normal-inactive 的 ledger，一个 DATA 文件和当前单 fragment `3/3/3` CLOSED。旧 target 仍是原成员，保留在原删除目标历史。原 Bookie 的唯一已应用 recovery grant 须与当前 native SELF intent、commit birth、完整 close scope 和本地 terminal 应用精确对应。旧准入要求 grant 列表为空的断言在真实非空 close 上失败，重放实际返回一条已关闭的 `[0,1]` SELF grant。其他已应用 grant、额外本地 context、MOVE、FREE、复用和删除状态拒绝。

@@ -32,6 +32,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.netty.bootstrap.ServerBootstrap;
 import io.netty.buffer.ByteBuf;
@@ -19721,13 +19722,22 @@ public class SegmentProfileInitialSocketClientTest {
         observeManifestNativeClosedCohort(ManifestClosedAudit.SETTLE_ROTATE_REUSE);
     }
 
+    @Test
+    public void manifestFirstOpenObservesFreshAccessAndCurrentClosedCohortWithoutOpening() throws Exception {
+        observeManifestNativeClosedCohort(ManifestClosedAudit.FIRST_OPEN_FACTS);
+    }
+
     private enum ManifestClosedAudit {
         OPEN, NATIVE, DATA, SOURCES, ADMISSION, ADMISSION_DELETE, ADMISSION_SOURCE, PREPARATION, PREPARATION_FORCE,
-        READY, READY_SOURCE, SWITCH_PREFIX, SWITCH_DATA, SWITCH_RACE, SETTLE, SETTLE_ROTATE, SETTLE_ROTATE_REUSE
+        READY, READY_SOURCE, SWITCH_PREFIX, SWITCH_DATA, SWITCH_RACE, SETTLE, SETTLE_ROTATE, SETTLE_ROTATE_REUSE,
+        FIRST_OPEN_FACTS
     }
 
     private record ManifestSwitchNative(ManifestRequirements required, ZKProfileReservationStore reservations,
             ProfileLedgerMetadataStore metadata, ZKProfileRegistrationStore registry) { }
+
+    private record ManifestFirstOpenFixture(SegmentManifestStartupPolicy policy, SegmentManifestAccessObservation old,
+            Path probe, java.util.concurrent.Callable<Void> deleteEmpty) { }
 
     private void observeManifestNativeClosedCohort(ManifestClosedAudit audit) throws Exception {
         assumeTrue("Unix permission-bit experiment requires a non-root target credential",
@@ -19736,7 +19746,8 @@ public class SegmentProfileInitialSocketClientTest {
         boolean preparation = audit == ManifestClosedAudit.PREPARATION
                 || audit == ManifestClosedAudit.PREPARATION_FORCE;
         boolean reused = audit == ManifestClosedAudit.SETTLE_ROTATE_REUSE;
-        boolean rotate = audit == ManifestClosedAudit.SETTLE_ROTATE || reused;
+        boolean firstOpen = audit == ManifestClosedAudit.FIRST_OPEN_FACTS;
+        boolean rotate = audit == ManifestClosedAudit.SETTLE_ROTATE || reused || firstOpen;
         boolean settle = audit == ManifestClosedAudit.SETTLE || rotate;
         boolean switching = audit == ManifestClosedAudit.SWITCH_DATA || audit == ManifestClosedAudit.SWITCH_RACE
                 || settle;
@@ -19883,8 +19894,12 @@ public class SegmentProfileInitialSocketClientTest {
                             if (switching) {
                                 third.service.close();
                                 if (settle) {
+                                    var firstOpenFixture = firstOpen
+                                            ? firstOpenFixture(fixture, layout, access, source, metadata, sdk,
+                                                    contexts.get(2).ledgerId())
+                                            : null;
                                     assertManifestSettlement(layout, rows, receipt, switchNative, publisher,
-                                            rotate, reused);
+                                            rotate, reused, firstOpenFixture);
                                 } else {
                                     assertManifestDataSwitch(fixture, layout, rows, receipt, switchNative, publisher,
                                             plainPublisher, audit == ManifestClosedAudit.SWITCH_RACE, () -> {
@@ -19939,7 +19954,7 @@ public class SegmentProfileInitialSocketClientTest {
                 }
                 assertNull(registry.readPeer(bookie).peer());
                 for (int i = 0; i < paths.size(); i++) {
-                    if (audit == ManifestClosedAudit.ADMISSION_DELETE && i == paths.size() - 1) {
+                    if ((audit == ManifestClosedAudit.ADMISSION_DELETE || firstOpen) && i == paths.size() - 1) {
                         continue;
                     }
                     assertPublicProfileMetadataUnchanged(nativeBefore.get(i),
@@ -20191,9 +20206,27 @@ public class SegmentProfileInitialSocketClientTest {
         assertTrue(checkpointed);
     }
 
+    private static ManifestFirstOpenFixture firstOpenFixture(Fixture fixture, ManifestWireLayout layout,
+            RetainedManifestAccess access, ZKProfileStartupRequirementsStore.SourceIdentity source,
+            ProfileLedgerMetadataStore metadata, BookKeeper sdk, long emptyLedger) throws IOException {
+        var policy = new SegmentManifestStartupPolicy(source, layout.manifest(),
+                SegmentManifestAccessObservation.expectedRoots(layout.manifest(), layout.runtime()),
+                access.old(), access.newUid(), access.disposition());
+        var probe = Path.of("../scripts/unified-wal/probe-new-scope-access.py").toRealPath();
+        return new ManifestFirstOpenFixture(policy, access.observed(), probe, () -> {
+            var deletion = new ProfileDeleteCoordinator(fixture.reservations, metadata, fixture.cold)
+                    .beginDelete(emptyLedger, bytes(16, 109), sdk.getClientCtx(), Duration.ofSeconds(8));
+            assertEquals(ZKProfileReservationStore.DeleteStatus.LOGICALLY_DELETED,
+                    deletion.result().get(8, TimeUnit.SECONDS).status());
+            deletion.completion().get(5, TimeUnit.SECONDS);
+            return null;
+        });
+    }
+
     private static void assertManifestSettlement(ManifestWireLayout layout, int rows,
             ProfileManifestClosedReady.Receipt ready, ManifestSwitchNative nativeState,
-            SegmentClosedReconstruction.OldPublisher publisher, boolean rotate, boolean reused) throws Exception {
+            SegmentClosedReconstruction.OldPublisher publisher, boolean rotate, boolean reused,
+            ManifestFirstOpenFixture firstOpen) throws Exception {
         var manifest = layout.manifest();
         var admitted = ready.admitted().admission();
         var scope = admitted.scope();
@@ -20249,6 +20282,10 @@ public class SegmentProfileInitialSocketClientTest {
         }
         var partial = manifestPlacementSnapshot(layout, stages);
         assertManifestSettlementStartupRefused(layout, stages, partial);
+        if (firstOpen != null) {
+            assertFirstOpenObservable(layout, rows, ready, nativeState, publisher, stages, firstOpen,
+                    "complete settled Arena vector");
+        }
         if (rotate) {
             try (var owner = layout.owner(budget)) {
                 var refused = assertThrows(IOException.class, () -> owner.rotateSettledManifestArena(scope,
@@ -20315,6 +20352,149 @@ public class SegmentProfileInitialSocketClientTest {
                         target, reused);
             }
         }
+        if (firstOpen != null) {
+            assertManifestFirstOpenObservation(layout, rows, ready, nativeState, publisher, stages, first,
+                    firstOpen);
+        }
+    }
+
+    private static ManifestSegmentStorage.ManifestFirstOpenObservation assertFirstOpenObservable(
+            ManifestWireLayout layout, int rows, ProfileManifestClosedReady.Receipt ready,
+            ManifestSwitchNative nativeState, SegmentClosedReconstruction.OldPublisher publisher, List<Path> stages,
+            ManifestFirstOpenFixture fixture, String refusal) throws Exception {
+        var manifest = layout.manifest();
+        var budget = manifestWireBudget(layout.capacity().withRecoveryDependencies(manifest.arenas().size(), rows)
+                .withAdditionalData(ManifestSegmentStorage.manifestImageDataBytes())
+                .withAdditionalControl(ManifestSegmentStorage.manifestSwitchControlBytes(manifest))
+                .withAdditionalControl(SegmentClosedReconstruction.manifestClosedControlBytes())
+                .withAdditionalControl(SegmentManifestAccessObservation.observationControlBytes()));
+        var scope = ready.admitted().admission().scope();
+        var operation = ready.ready().operation();
+        long bytes = ManifestSegmentStorage.manifestSwitchDataReadBytes(manifest);
+        var before = manifestPlacementSnapshot(layout, stages);
+        ManifestSegmentStorage.ManifestFirstOpenObservation result = null;
+        try (var owner = layout.owner(budget)) {
+            if (refusal == null) {
+                result = owner.observeManifestFirstOpen(scope, operation, rows, bytes, Duration.ofSeconds(35),
+                        nativeState.reservations(), nativeState.metadata(), publisher, fixture.policy(),
+                        fixture.probe());
+            } else {
+                var rejected = assertThrows(IOException.class, () -> owner.observeManifestFirstOpen(scope, operation,
+                        rows, bytes, Duration.ofSeconds(35), nativeState.reservations(), nativeState.metadata(),
+                        publisher, fixture.policy(), fixture.probe()));
+                assertTrue(rejected.toString(), rejected.getMessage().contains(refusal));
+            }
+            assertManifestObservationReleased(budget);
+        }
+        assertEquals(before, manifestPlacementSnapshot(layout, stages));
+        assertEquals(ready, nativeState.reservations().readManifestClosedReady(scope));
+        return result;
+    }
+
+    private static void assertManifestFirstOpenObservation(ManifestWireLayout layout, int rows,
+            ProfileManifestClosedReady.Receipt ready, ManifestSwitchNative nativeState,
+            SegmentClosedReconstruction.OldPublisher publisher, List<Path> stages, int rotated,
+            ManifestFirstOpenFixture fixture) throws Exception {
+        var result = assertFirstOpenObservable(layout, rows, ready, nativeState, publisher, stages, fixture, null);
+        var manifest = layout.manifest();
+        var config = manifest.arenaConfig(layout.runtime(), rotated);
+        var data = IsolatedSegmentFiles.dataPath(config, 0);
+        var retained = stages.get(rotated).resolve("retained-old-0");
+        var journal = SegmentControlRotation.path(config, SegmentControlFormat.Owner.ARENA, 2);
+        assertEquals(ready, result.ready());
+        assertEquals(3, result.members().size());
+        assertEquals(1, result.members().stream().filter(
+                m -> m.kind() == ProfileClosedReconstruction.Kind.EMPTY_TERMINAL).count());
+        var receipt = new ObjectMapper().readTree(result.access().receipt());
+        var writes = manifestProbeWritePaths(receipt);
+        assertTrue(writes.contains(data));
+        assertTrue(writes.contains(journal));
+        assertTrue(writes.contains(SegmentControlCheckpoint.superblock(config, 0)));
+        assertTrue(writes.contains(SegmentControlCheckpoint.superblock(config, 1)));
+        assertFalse(writes.contains(retained));
+        assertFalse(writes.contains(SegmentControlCheckpoint.path(config, SegmentControlFormat.Owner.ARENA, 0)));
+        var inventory = new HashMap<Path, Long>();
+        for (var file : receipt.path("existingFiles")) {
+            inventory.put(Path.of(file.path("path").asText()), file.path("inode").asLong());
+        }
+        assertEquals(Files.getAttribute(data, "unix:ino"), inventory.get(data));
+        assertEquals(Files.getAttribute(journal, "unix:ino"), inventory.get(journal));
+        assertEquals(Files.getAttribute(retained, "unix:ino"), inventory.get(retained));
+        assertNotEquals(inventory.get(data), inventory.get(retained));
+
+        var oldWrites = manifestProbeWritePaths(new ObjectMapper().readTree(fixture.old().receipt()));
+        assertThrows(IOException.class, () -> fixture.old().requireCurrent(manifest, layout.runtime(), oldWrites));
+        result.access().requireCurrent(manifest, layout.runtime(), writes);
+        Path saved = manifest.controlDirectory().getParent().resolve(".test-displaced-active-" + UUID.randomUUID());
+        Files.move(data, saved);
+        try {
+            Files.copy(saved, data, java.nio.file.StandardCopyOption.COPY_ATTRIBUTES);
+            var stale = assertThrows(IOException.class,
+                    () -> result.access().requireCurrent(manifest, layout.runtime(), writes));
+            assertTrue(stale.toString(), stale.getMessage().contains("file inventory changed"));
+        } finally {
+            Files.deleteIfExists(data);
+            Files.move(saved, data);
+        }
+        result.access().requireCurrent(manifest, layout.runtime(), writes);
+        assertManifestSettlementStartupRefused(layout, stages, manifestPlacementSnapshot(layout, stages));
+        assertFirstOpenRejectsDeleteDuringProbe(layout, rows, ready, nativeState, publisher, stages, fixture);
+    }
+
+    private static void assertFirstOpenRejectsDeleteDuringProbe(ManifestWireLayout layout, int rows,
+            ProfileManifestClosedReady.Receipt ready, ManifestSwitchNative nativeState,
+            SegmentClosedReconstruction.OldPublisher publisher, List<Path> stages,
+            ManifestFirstOpenFixture fixture) throws Exception {
+        Path scratch = Files.createTempDirectory("uw-first-open-probe-barrier-");
+        Path script = scratch.resolve("probe.py");
+        Path started = scratch.resolve("started");
+        Path released = scratch.resolve("released");
+        var json = new ObjectMapper();
+        Files.writeString(script, """
+                import os, pathlib, sys, time
+                pathlib.Path(%s).touch()
+                end = time.monotonic() + 18
+                while not pathlib.Path(%s).exists():
+                    if time.monotonic() >= end:
+                        sys.exit(3)
+                    time.sleep(0.02)
+                os.execv(sys.executable, [sys.executable, "-I", "-B", %s, *sys.argv[1:]])
+                """.formatted(json.writeValueAsString(started.toString()),
+                        json.writeValueAsString(released.toString()),
+                        json.writeValueAsString(fixture.probe().toString())));
+        var held = new ManifestFirstOpenFixture(fixture.policy(), fixture.old(), script, fixture.deleteEmpty());
+        var result = new FutureTask<>(() -> assertFirstOpenObservable(
+                layout, rows, ready, nativeState, publisher, stages, held, "CLOSED"));
+        var caller = new Thread(result, "manifest-first-open-access-probe");
+        caller.start();
+        try {
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+            while (Files.notExists(started) && !result.isDone() && System.nanoTime() < deadline) {
+                Thread.sleep(20);
+            }
+            assertTrue("Expected actual probe after the initial CLOSED and source reads", Files.exists(started));
+            assertManifestGuardsHeld(layout);
+            fixture.deleteEmpty().call();
+            Files.createFile(released);
+            result.get(20, TimeUnit.SECONDS);
+        } finally {
+            if (Files.notExists(released)) {
+                Files.createFile(released);
+            }
+            caller.join(36000);
+            assertFalse(caller.isAlive());
+            for (Path file : List.of(script, started, released, scratch)) {
+                Files.deleteIfExists(file);
+            }
+        }
+    }
+
+    private static Set<Path> manifestProbeWritePaths(JsonNode receipt) {
+        var writes = new HashSet<Path>();
+        for (var path : receipt.path("requiredWrites")) {
+            writes.add(Path.of(path.asText()));
+        }
+        return writes;
     }
 
     private static void assertManifestSettlementRotation(ManifestWireLayout layout, int rows,
@@ -21046,6 +21226,10 @@ public class SegmentProfileInitialSocketClientTest {
     private static void assertManifestAdmissionHeld(ManifestWireLayout layout, ProfileReceiveBudget budget) {
         assertTrue(budget.used(ProfileReceiveBudget.Lane.DATA) > 0);
         assertTrue(budget.used(ProfileReceiveBudget.Lane.CONTROL) > 0);
+        assertManifestGuardsHeld(layout);
+    }
+
+    private static void assertManifestGuardsHeld(ManifestWireLayout layout) {
         var manifest = layout.manifest();
         assertThrows(IOException.class, () -> SegmentDataFileLock.openExistingControl(
                 manifest.controlDirectory().resolve("bookie-control.lock")));

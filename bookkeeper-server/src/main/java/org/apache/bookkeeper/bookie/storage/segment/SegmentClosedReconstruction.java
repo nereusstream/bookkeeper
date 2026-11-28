@@ -97,7 +97,7 @@ public final class SegmentClosedReconstruction {
                 ManifestSegmentStorage.RecoveryDependencies graph, int index) throws IOException, InterruptedException {
             var ledger = graph.bookie().ledgers().get(index);
             var observed = reader.read(ledger.context());
-            if (!members.get(index).equals(manifestClosedMember(graph, ledger, observed))) {
+            if (!members.get(index).equals(manifestClosedMember(graph.ledgerRoutes(), ledger, observed))) {
                 throw new IOException("Native CLOSED evidence changed during manifest cohort observation");
             }
             return observed;
@@ -143,7 +143,12 @@ public final class SegmentClosedReconstruction {
 
     static ManifestClosedCohort readManifestClosedCohort(ManifestSegmentStorage.RecoveryDependencies graph,
             ZKProfileReservationStore.ClosedReconstructionReader reader) throws IOException, InterruptedException {
-        var bookie = graph.bookie();
+        return readManifestClosedCohort(graph.bookie(), graph.ledgerRoutes(), reader);
+    }
+
+    static ManifestClosedCohort readManifestClosedCohort(SegmentBookieControlLog.RecoveryDependencies bookie,
+            Map<ProfileLedgerContext, ManifestSegmentStorage.LedgerRoute> routes,
+            ZKProfileReservationStore.ClosedReconstructionReader reader) throws IOException, InterruptedException {
         SegmentStorageInspector.requireClosedBookieHistory(bookie);
         var ledgers = bookie.ledgers();
         if (ledgers.isEmpty() || ledgers.size() > ProfileClosedReconstruction.MAX_MEMBERS) {
@@ -151,7 +156,7 @@ public final class SegmentClosedReconstruction {
         }
         var members = new ArrayList<ManifestClosedMember>(ledgers.size());
         for (var ledger : ledgers) {
-            members.add(manifestClosedMember(graph, ledger, reader.read(ledger.context())));
+            members.add(manifestClosedMember(routes, ledger, reader.read(ledger.context())));
         }
         long nonempty = members.stream()
                 .filter(member -> member.kind() == ProfileClosedReconstruction.Kind.NONEMPTY_SELF).count();
@@ -159,13 +164,14 @@ public final class SegmentClosedReconstruction {
         return new ManifestClosedCohort(reader, List.copyOf(members));
     }
 
-    private static ManifestClosedMember manifestClosedMember(ManifestSegmentStorage.RecoveryDependencies graph,
+    private static ManifestClosedMember manifestClosedMember(
+            Map<ProfileLedgerContext, ManifestSegmentStorage.LedgerRoute> routes,
             SegmentBookieControlLog.ObservedLedger ledger,
             ZKProfileReservationStore.ClosedReconstructionObservation observed) throws IOException {
         var proof = observed.proof();
         SegmentStorageInspector.requireClosedBookieMember(ledger, proof);
         var value = observed.snapshot().closed().metadata().metadata().getValue();
-        return new ManifestClosedMember(ledger.context(), graph.ledgerRoutes().get(ledger.context()),
+        return new ManifestClosedMember(ledger.context(), routes.get(ledger.context()),
                 ProfileClosedReconstruction.kind(proof), value.getLastEntryId(), value.getLength(),
                 ProfileClosedReconstruction.closedDigest(observed.snapshot(), proof));
     }
@@ -248,6 +254,15 @@ public final class SegmentClosedReconstruction {
                 throw new IOException("Original manifest publisher differs from native admission");
             }
             manifestLaunch.requireCurrent(deadline);
+        }
+
+        void requireManifestPreOpenPolicy(SegmentManifestStartupPolicy policy, IsolatedSegmentConfig runtime,
+                SegmentArenaManifest manifest, ZKProfileReservationStore reservations) throws IOException {
+            if (manifestLaunch == null || manifestLaunch.reservations != reservations
+                    || !manifestLaunch.manifest.equals(manifest) || !policy.manifest().equals(manifest)) {
+                throw new IOException("Manifest first OPEN requires the original launch and complete policy");
+            }
+            policy.preflight(runtime, manifestLaunch.requirements, manifestLaunch.source, reservations);
         }
     }
 

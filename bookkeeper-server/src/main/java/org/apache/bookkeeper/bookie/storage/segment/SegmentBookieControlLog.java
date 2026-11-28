@@ -809,7 +809,7 @@ final class SegmentBookieControlLog implements AutoCloseable {
                                 long appliedRecoveryGrants, boolean classicHistory, String historyDigest,
                                 List<ObservedLedger> ledgers, Map<Long, ProfileLedgerContext> tombstones,
                                 ProfileControlRequest.DeleteBinding deleteApplied, boolean deleteHandoff,
-                                boolean deleteEffective) { }
+                                boolean deleteEffective, Path activeJournal) { }
 
     static RecoveryDependencies inspectRecoveryDependencies(IsolatedSegmentConfig config, SegmentFileHeader identity,
             long maxLogBytes, SecretKey key, ProfileDescriptorValidator validator,
@@ -863,7 +863,7 @@ final class SegmentBookieControlLog implements AutoCloseable {
                 observed.checkpointGeneration, appliedGrants, !observed.classicRoutes.isEmpty(),
                 SegmentControlCheckpoint.reference(1, 0, history, maxLogBytes).digest(), ledgers,
                 Map.copyOf(observed.tombstones), observed.deleteApplied,
-                observed.deleteHandoff != null, observed.deleteEffective != null);
+                observed.deleteHandoff != null, observed.deleteEffective != null, observed.activeJournal());
         if (observed.channel != original) {
             observed.channel.close();
         }
@@ -1215,16 +1215,18 @@ final class SegmentBookieControlLog implements AutoCloseable {
             try {
                 log.validateStorageFiles();
                 log.recover();
-                var journal = log.rotationRoot == null ? config.directory().resolve("bookie-control")
-                        : SegmentControlRotation.path(config, SegmentControlFormat.Owner.BOOKIE,
-                                log.rotationRoot.generation());
-                return new ManifestRestartInspection(log.appliedThrough(), journal);
+                return new ManifestRestartInspection(log.appliedThrough(), log.activeJournal());
             } finally {
                 if (log.channel != original) {
                     log.channel.close();
                 }
             }
         }
+    }
+
+    private Path activeJournal() {
+        return rotationRoot == null ? config.directory().resolve("bookie-control")
+                : SegmentControlRotation.path(config, SegmentControlFormat.Owner.BOOKIE, rotationRoot.generation());
     }
 
     static SegmentBookieControlLog openManifestWhileLocked(IsolatedSegmentConfig config, SegmentFileHeader identity,

@@ -2108,14 +2108,18 @@ final class SegmentArenaControlLog implements AutoCloseable {
 
     enum ManifestSettlementState { UNCHANGED, PENDING, SETTLED }
 
-    static ManifestSettlementState inspectManifestSettlement(IsolatedSegmentConfig config, SegmentFileHeader identity,
+    record ManifestSettlementInspection(ManifestSettlementState state, Inspection cut, Path activeJournal) { }
+
+    static ManifestSettlementInspection inspectManifestSettlement(
+            IsolatedSegmentConfig config, SegmentFileHeader identity,
             long maxLogBytes, SegmentDataFileLock guard, SegmentOwnedFiles files, List<Path> originals,
             ProfileManifestClosedReady.Receipt ready, int ordinal, SegmentStorageInspector.RecoveryRows rows)
             throws IOException {
         try (var arena = reconstructionReplay(config, identity, maxLogBytes, new SegmentFileIo(), guard, files,
                 true, originals)) {
             arena.chargeRecoveryRows(rows);
-            return arena.manifestSettlementState(ready, ordinal);
+            return new ManifestSettlementInspection(arena.manifestSettlementState(ready, ordinal),
+                    arena.inspection(), arena.manifestRestartJournal());
         }
     }
 
