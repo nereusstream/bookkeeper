@@ -644,10 +644,12 @@ final class SegmentArenaControlLog implements AutoCloseable {
     private ManifestSegmentStorage.ManifestRecovery manifestRecovery;
     private int manifestRecoveryOrdinal;
     private byte[] manifestRecoveryCoordinate;
+    private SegmentControlRotation.ArenaOpenOrigin manifestOpenOrigin;
     private AppliedOperation manifestRecoveryOpen;
     private boolean manifestRecoveryAuthorized;
     private DataSession preparedManifestRecoveryOpen;
     private Command preparedManifestFirstOpen;
+    private CheckpointCommit preparedContinuationCheckpoint;
     private ManifestSegmentStorage.ManifestWriterBinding manifestWriter;
     private boolean verifiedReconstruction;
     private boolean sessionCloseReserved;
@@ -762,7 +764,10 @@ final class SegmentArenaControlLog implements AutoCloseable {
                 SegmentControlCapacity.times(4, layout.bytes(files)),
                 SegmentControlCapacity.times(2, layout.longs(files)),
                 SegmentControlCapacity.times(8, layout.reference()),
-                SegmentControlCapacity.times(2, layout.object(SegmentControlRotation.Root.class)));
+                SegmentControlCapacity.times(3, layout.object(SegmentControlRotation.Root.class)),
+                layout.object(SegmentControlRotation.ArenaOpenOrigin.class), layout.bytes(88),
+                SegmentControlCapacity.times(3,
+                        layout.bytes(SegmentControlRotation.ArenaOpenOrigin.ROTATED_BYTES)));
         // Callers can prepare a full P-command batch before append's capacity precheck. The original
         // command and replayFacts may coexist; never clip this workspace to the remaining journal bytes.
         long maxMove = SegmentControlCapacity.sum(moveGraph,
@@ -1164,7 +1169,9 @@ final class SegmentArenaControlLog implements AutoCloseable {
                     && manifestWriter != null && sessionOwner == manifestWriter.writer()
                     && manifestWriter.closeOperation().equals(batch.get(0).operationId());
             boolean recoveryOpen = batch.size() == 1 && batch.get(0) == preparedManifestRecoveryOpen;
-            if (!firstOpen && !manifestClose && !recoveryOpen && !hasLiveManifestContinuation()
+            boolean maintenance = rotating == Thread.currentThread() && batch.size() == 1
+                    && batch.get(0) == preparedContinuationCheckpoint;
+            if (!firstOpen && !manifestClose && !recoveryOpen && !maintenance && !hasLiveManifestContinuation()
                     && (hasManifestFirstOpenPrefix()
                         || pendingManifestReconstruction != null && (rotating != Thread.currentThread()
                             || batch.size() != 1 || !(batch.get(0) instanceof CheckpointCommit)))) {
@@ -1180,7 +1187,8 @@ final class SegmentArenaControlLog implements AutoCloseable {
             for (Command command : batch) {
                 validateCommand(command);
                 if (isManifestFirstOpenPhase(command) && !firstOpen && !recoveryOpen
-                        || isManifestWriterClose(command) && !manifestClose) {
+                        || isManifestWriterClose(command) && !manifestClose
+                        || hasManifestFirstOpenPrefix() && command instanceof CheckpointCommit && !maintenance) {
                     throw new IOException("Manifest session identity requires its protected writer");
                 }
                 if (command instanceof Free free) {
@@ -1752,20 +1760,25 @@ final class SegmentArenaControlLog implements AutoCloseable {
     }
 
     SegmentControlCheckpoint.Reference checkpoint(SegmentFileIo checkpointIo) throws IOException {
+        return checkpoint(checkpointIo, null);
+    }
+
+    private SegmentControlCheckpoint.Reference checkpoint(SegmentFileIo checkpointIo,
+            ManifestSegmentStorage.ArenaHistoryRotation continuation) throws IOException {
         Objects.requireNonNull(checkpointIo, "checkpointIo");
         SegmentControlCheckpoint.Snapshot snapshot;
         long generation;
         int slot;
         synchronized (this) {
             requireControlWritable();
-            if (hasManifestFirstOpenPrefix()
-                    || pendingManifestReconstruction != null && rotating != Thread.currentThread()) {
+            if ((hasManifestFirstOpenPrefix() || pendingManifestReconstruction != null)
+                    && (rotating != Thread.currentThread() || hasManifestFirstOpenPrefix() && continuation == null)) {
                 throw new IOException("Pending manifest reconstruction requires the original manifest rotation");
             }
             if (checkpointing || checkpointGeneration == Long.MAX_VALUE) {
                 throw new IOException("Arena checkpoint is active or its generation is exhausted");
             }
-            snapshot = checkpointSnapshot();
+            snapshot = checkpointSnapshot(continuation != null);
             generation = checkpointGeneration + 1;
             slot = publishedCheckpoint == null ? 0 : 1 - publishedCheckpoint.slot();
             checkpointing = true;
@@ -1775,26 +1788,34 @@ final class SegmentArenaControlLog implements AutoCloseable {
             snapshot = new SegmentControlCheckpoint.Snapshot(snapshot.through(), snapshot.logOffset(),
                     snapshot.operations().stream().sorted(Comparator.comparingLong(
                             SegmentControlCheckpoint.ImageRecord::sequence)).toList(),
-                    snapshot.compactedCheckpointHistory());
+                    snapshot.compactedCheckpointHistory(), null, snapshot.arenaOrigin());
             SegmentControlCheckpoint.Reference reference = SegmentControlCheckpoint.reference(
                     generation, slot, snapshot, maxLogBytes);
             SegmentControlCheckpoint.write(config, identity, SegmentControlFormat.Owner.ARENA,
-                    reference, snapshot, checkpointIo);
+                    reference, snapshot, checkpointIo, inspectionFiles);
             SegmentControlCheckpoint.verify(config, identity, SegmentControlFormat.Owner.ARENA,
-                    reference, snapshot, maxLogBytes);
-            Result result = submitBatch(List.of(new CheckpointCommit(UUID.randomUUID(), reference))).get(0);
+                    reference, snapshot, maxLogBytes, inspectionFiles);
+            var command = new CheckpointCommit(UUID.randomUUID(), reference);
+            if (continuation != null) {
+                continuation.live().check();
+                synchronized (this) {
+                    preparedContinuationCheckpoint = command;
+                }
+            }
+            Result result = submitBatch(List.of(command)).get(0);
             if (result.status() != Status.APPLIED_DURABLE) {
                 throw new IOException("Arena checkpoint was not committed");
             }
             committed = true;
             if (rotationRoot == null) {
-                SegmentControlCheckpoint.publish(config, SegmentControlFormat.Owner.ARENA, reference, checkpointIo);
+                SegmentControlCheckpoint.publish(config, SegmentControlFormat.Owner.ARENA,
+                        reference, checkpointIo, inspectionFiles);
             } else {
                 SegmentControlRotation.publish(config, SegmentControlFormat.Owner.ARENA, reference,
-                        rotationRoot, checkpointIo);
+                        rotationRoot, checkpointIo, inspectionFiles);
             }
             if (!reference.equals(SegmentControlCheckpoint.publication(
-                    config, SegmentControlFormat.Owner.ARENA, slot))) {
+                    config, SegmentControlFormat.Owner.ARENA, slot, inspectionFiles))) {
                 throw new IOException("Arena checkpoint publication verification failed");
             }
             synchronized (this) {
@@ -1810,6 +1831,7 @@ final class SegmentArenaControlLog implements AutoCloseable {
             throw failure;
         } finally {
             synchronized (this) {
+                preparedContinuationCheckpoint = null;
                 checkpointing = false;
             }
         }
@@ -1819,18 +1841,19 @@ final class SegmentArenaControlLog implements AutoCloseable {
         return Optional.ofNullable(publishedCheckpoint);
     }
 
-    private SegmentControlCheckpoint.Snapshot checkpointSnapshot() {
+    private SegmentControlCheckpoint.Snapshot checkpointSnapshot(boolean continuation) {
         Set<UUID> retainedCheckpoints = retainedCheckpointIds();
         return new SegmentControlCheckpoint.Snapshot(appliedThrough, appliedOffset,
                 appliedOperations.values().stream().filter(operation ->
                         !(operation.command() instanceof CheckpointCommit)
                                 || operation.status() != Status.APPLIED_DURABLE
                                 || retainedCheckpoints.contains(operation.command().operationId()))
-                        .map(CheckpointOperation::new).toList(), true);
+                        .map(CheckpointOperation::new).toList(), true, null, continuation ? manifestOpenOrigin : null);
     }
 
-    private void requireManifestRotationImageSpace() throws IOException {
-        long bytes = SegmentControlCheckpoint.reference(1, 0, checkpointSnapshot(), maxLogBytes).payloadBytes();
+    private void requireManifestRotationImageSpace(boolean continuation) throws IOException {
+        long bytes = SegmentControlCheckpoint.reference(1, 0, checkpointSnapshot(continuation),
+                maxLogBytes).payloadBytes();
         // The next image can add one 208-byte checkpoint frame and its 16-byte image record prefix.
         long next = bytes + 224;
         if (next > Integer.MAX_VALUE || next - maxLogBytes > maxLogBytes) {
@@ -1850,13 +1873,23 @@ final class SegmentArenaControlLog implements AutoCloseable {
     /** Runtime rotation retains the OPEN session and cursor, with actual DATA I/O and read pins excluded. */
     SegmentControlRotation.Root rotate(SegmentFileIo rotationIo,
                                        IsolatedSegmentFiles.ReclamationGuard protectedWriter) throws IOException {
-        return rotate(rotationIo, protectedWriter, null);
+        return rotate(rotationIo, protectedWriter, null, null);
+    }
+
+    SegmentControlRotation.Root rotateManifestContinuation(SegmentFileIo io,
+            ManifestSegmentStorage.ArenaHistoryRotation continuation) throws IOException {
+        if (continuation.arena() != this || manifestRecovery == null || manifestRecoveryAuthorized
+                || manifestOpenOrigin == null || manifestRecoveryOpen == null || sessionOpen) {
+            throw new IOException("Arena history maintenance requires its locked, healthy continuation");
+        }
+        return rotate(io, null, continuation.live(), continuation);
     }
 
     private SegmentControlRotation.Root rotate(SegmentFileIo rotationIo,
-            IsolatedSegmentFiles.ReclamationGuard protectedWriter, SegmentDataRecovery.AuditCheckpoint authority)
+            IsolatedSegmentFiles.ReclamationGuard protectedWriter, SegmentDataRecovery.AuditCheckpoint authority,
+            ManifestSegmentStorage.ArenaHistoryRotation continuation)
             throws IOException {
-        boolean settledManifest = authority != null;
+        boolean settledManifest = authority != null && continuation == null;
         Objects.requireNonNull(rotationIo, "rotationIo");
         if (protectedWriter != null) {
             IsolatedSegmentFiles writer;
@@ -1868,7 +1901,8 @@ final class SegmentArenaControlLog implements AutoCloseable {
         synchronized (this) {
             requireControlWritable();
             long closeBytes = sessionCloseReserved ? sessionCloseBytes(0) : 0;
-            if (hasManifestFirstOpenPrefix() || (pendingManifestReconstruction != null) != settledManifest
+            if (hasManifestFirstOpenPrefix() != (continuation != null)
+                    || continuation == null && (pendingManifestReconstruction != null) != settledManifest
                     || rotating != null || checkpointing || writing || pending != null
                     || (sessionOwner != null || sessionCloseReserved) && protectedWriter == null
                     || checkpointGeneration > Long.MAX_VALUE - 2
@@ -1882,8 +1916,8 @@ final class SegmentArenaControlLog implements AutoCloseable {
                     throw new IOException("Arena quarantine notification is still in flight");
                 }
             }
-            if (settledManifest) {
-                requireManifestRotationImageSpace();
+            if (authority != null) {
+                requireManifestRotationImageSpace(continuation != null);
             }
             rotating = Thread.currentThread();
         }
@@ -1892,23 +1926,28 @@ final class SegmentArenaControlLog implements AutoCloseable {
         boolean created = false;
         boolean publicationAttempted = false;
         try {
-            if (settledManifest) {
+            if (authority != null) {
                 authority.check();
             }
-            SegmentControlCheckpoint.Reference first = checkpoint(rotationIo);
-            if (settledManifest) {
+            SegmentControlCheckpoint.Reference first = checkpoint(rotationIo, continuation);
+            if (authority != null) {
                 authority.check();
             }
-            SegmentControlCheckpoint.Reference second = checkpoint(rotationIo);
-            if (settledManifest) {
+            SegmentControlCheckpoint.Reference second = checkpoint(rotationIo, continuation);
+            if (authority != null) {
                 authority.check();
             }
             SegmentControlRotation.Root root = new SegmentControlRotation.Root(physicalGeneration.value() + 1,
                     first, checkpointId(first), second, checkpointId(second));
+            if (continuation != null) {
+                verifyManifestRotationImage(root, first, continuation);
+                verifyManifestRotationImage(root, second, continuation);
+                authority.check();
+            }
             target = SegmentControlRotation.path(config, SegmentControlFormat.Owner.ARENA, root.generation());
             if (Files.exists(target, LinkOption.NOFOLLOW_LINKS)) {
                 // Both fresh publications recover the current journal. Delete only a proven older/orphan file.
-                try (FileChannel orphan = FileChannel.open(target, StandardOpenOption.READ,
+                try (FileChannel orphan = SegmentOwnedFiles.open(inspectionFiles, target, StandardOpenOption.READ,
                         LinkOption.NOFOLLOW_LINKS)) {
                     ByteBuffer header = ByteBuffer.allocate(4096);
                     SegmentFileIo.readFully(orphan, header, 0);
@@ -1921,22 +1960,31 @@ final class SegmentArenaControlLog implements AutoCloseable {
                     }
                 }
                 Files.delete(target);
-                IsolatedSegmentFiles.syncDirectory(config.directory());
+                SegmentOwnedFiles.syncDirectory(inspectionFiles, config.directory());
             }
-            candidate = FileChannel.open(target, StandardOpenOption.CREATE_NEW, StandardOpenOption.READ,
+            candidate = SegmentOwnedFiles.open(inspectionFiles, target, StandardOpenOption.CREATE_NEW,
+                    StandardOpenOption.READ,
                     StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS);
             created = true;
             rotationIo.writeFully(candidate, identity.encode(config, -4), 0);
             rotationIo.writeFully(candidate, SegmentControlRotation.header(SegmentControlFormat.Owner.ARENA, root),
                     4096);
             rotationIo.force(candidate, true);
-            IsolatedSegmentFiles.syncDirectory(config.directory());
+            SegmentOwnedFiles.syncDirectory(inspectionFiles, config.directory());
             if (!root.equals(SegmentControlRotation.readHeader(candidate, SegmentControlFormat.Owner.ARENA))) {
                 throw new IOException("Arena rotation candidate verification failed");
             }
+            if (continuation != null) {
+                authority.check();
+            }
             publicationAttempted = true;
-            SegmentControlRotation.publish(config, SegmentControlFormat.Owner.ARENA, first, root, rotationIo);
-            SegmentControlRotation.publish(config, SegmentControlFormat.Owner.ARENA, second, root, rotationIo);
+            SegmentControlRotation.publish(config, SegmentControlFormat.Owner.ARENA, first, root,
+                    rotationIo, inspectionFiles);
+            SegmentControlRotation.publish(config, SegmentControlFormat.Owner.ARENA, second, root,
+                    rotationIo, inspectionFiles);
+            if (continuation != null) {
+                authority.check();
+            }
             // The independent lock remains held. This marker prevents empty-log and old-decoder fallback.
             rotationIo.writeFully(originalChannel,
                     SegmentControlRotation.header(SegmentControlFormat.Owner.ARENA, root),
@@ -1958,7 +2006,7 @@ final class SegmentArenaControlLog implements AutoCloseable {
                 previous.close();
                 Files.delete(SegmentControlRotation.path(config, SegmentControlFormat.Owner.ARENA,
                         previousGeneration));
-                IsolatedSegmentFiles.syncDirectory(config.directory());
+                SegmentOwnedFiles.syncDirectory(inspectionFiles, config.directory());
             }
             synchronized (this) {
                 Set<UUID> retained = retainedCheckpointIds();
@@ -1975,7 +2023,7 @@ final class SegmentArenaControlLog implements AutoCloseable {
                     candidate.close();
                     candidate = null;
                     Files.delete(target);
-                    IsolatedSegmentFiles.syncDirectory(config.directory());
+                    SegmentOwnedFiles.syncDirectory(inspectionFiles, config.directory());
                 } catch (IOException cleanup) {
                     failure.addSuppressed(cleanup);
                 }
@@ -1994,6 +2042,39 @@ final class SegmentArenaControlLog implements AutoCloseable {
         }
     }
 
+    private void verifyManifestRotationImage(SegmentControlRotation.Root root,
+            SegmentControlCheckpoint.Reference reference, ManifestSegmentStorage.ArenaHistoryRotation continuation)
+            throws IOException {
+        var verifier = new SegmentArenaControlLog(config, identity, maxLogBytes, io,
+                null, null, true, inspectionFiles);
+        verifier.manifestRecovery = manifestRecovery;
+        verifier.manifestRecoveryOrdinal = manifestRecoveryOrdinal;
+        verifier.rotationRoot = root;
+        verifier.physicalGeneration = new Generation(root.generation());
+        verifier.restoreSnapshot(reference);
+        if (reference.equals(root.first())) {
+            verifier.replayRootCommit(root.firstId(), root.first());
+        }
+        verifier.replayRootCommit(root.secondId(), root.second());
+        var coordinate = ByteBuffer.allocate(88);
+        var state = verifier.manifestContinuationState(continuation.bookieCut(), coordinate,
+                new SegmentStorageInspector.RecoveryRows(continuation.maximumRows()), false);
+        continuation.requireCoordinate(coordinate.array());
+        if (!state.continued() || state.restart().cut() != appliedThrough || state.restart().epoch() != sessionEpoch
+                || state.checkpoint() != checkpointGeneration || verifier.grantFreeSession != grantFreeSession
+                || !manifestOpenOrigin.equals(verifier.manifestOpenOrigin)
+                || verifier.reconstructionNoAppendThrough != reconstructionNoAppendThrough
+                || !Objects.equals(verifier.pendingManifestReconstruction, pendingManifestReconstruction)
+                || !allocations.equals(verifier.allocations) || !allocationTails.equals(verifier.allocationTails)
+                || !streamStarts.equals(verifier.streamStarts) || !retiredSlots.equals(verifier.retiredSlots)
+                || !retiredRanges.equals(verifier.retiredRanges) || retiredBookieCut != verifier.retiredBookieCut
+                || !issuedAllocationIds.equals(verifier.issuedAllocationIds)
+                || allocationHighWatermark != verifier.allocationHighWatermark
+                || !selectedMoves.equals(verifier.selectedMoves) || !committedCopies.equals(verifier.committedCopies)) {
+            throw new IOException("Arena rotation slot did not independently recover its current applied state");
+        }
+    }
+
     /** Retain the active physical roots and latest predecessors; business results remain unchanged. */
     private Set<UUID> retainedCheckpointIds() {
         Set<UUID> retained = new HashSet<>();
@@ -2001,10 +2082,12 @@ final class SegmentArenaControlLog implements AutoCloseable {
                 && operation.status() == Status.APPLIED_DURABLE)
                 .sorted(Comparator.comparingLong(AppliedOperation::sequence).reversed()).limit(2)
                 .forEach(operation -> retained.add(operation.command().operationId()));
-        if (pendingManifestReconstruction != null) {
+        long originalThrough = manifestRecoveryOpen != null ? manifestRecoveryOpen.sequence()
+                : pendingManifestReconstruction != null ? pendingManifestReconstruction.arenaCut() : -1;
+        if (originalThrough >= 0) {
             for (var operation : appliedOperations.values()) {
                 if (operation.command() instanceof CheckpointCommit && operation.status() == Status.APPLIED_DURABLE
-                        && operation.sequence() <= pendingManifestReconstruction.arenaCut()) {
+                        && operation.sequence() <= originalThrough) {
                     retained.add(operation.command().operationId());
                 }
             }
@@ -2282,7 +2365,7 @@ final class SegmentArenaControlLog implements AutoCloseable {
                 if (permit.state() != ManifestSettlementState.SETTLED) {
                     throw new IOException("Manifest rotation requires its verified durable settlement");
                 }
-                arena.rotate(io, null, permit.checkpoint());
+                arena.rotate(io, null, permit.checkpoint(), null);
             } else if (permit.state() == ManifestSettlementState.PENDING) {
                 var command = manifestReconstructionCommand(ready, ordinal);
                 arena.preparedSessionEnd = command;
@@ -2326,18 +2409,22 @@ final class SegmentArenaControlLog implements AutoCloseable {
     }
 
     private void writeManifestOpenCoordinate(ByteBuffer vector) {
+        writeManifestOpenCoordinate(vector, new SegmentControlRotation.ArenaOpenOrigin(rotationRoot));
+    }
+
+    private void writeManifestOpenCoordinate(ByteBuffer vector, SegmentControlRotation.ArenaOpenOrigin origin) {
         UUID open = manifestFirstOpenRecord.command().operationId();
         UUID arena = identity.arenaId();
         vector.putLong(arena.getMostSignificantBits()).putLong(arena.getLeastSignificantBits())
                 .putLong(open.getMostSignificantBits()).putLong(open.getLeastSignificantBits())
-                .putLong(manifestFirstOpenRecord.sequence()).putLong(physicalGeneration.value())
+                .putLong(manifestFirstOpenRecord.sequence()).putLong(origin.generation())
                 .putLong(checkpointGeneration);
-        if (rotationRoot == null) {
+        if (origin.root() == null) {
             vector.put(new byte[32]);
         } else {
             try {
                 var digest = MessageDigest.getInstance("SHA-256");
-                digest.update(SegmentControlRotation.header(SegmentControlFormat.Owner.ARENA, rotationRoot));
+                digest.update(SegmentControlRotation.header(SegmentControlFormat.Owner.ARENA, origin.root()));
                 vector.put(digest.digest());
             } catch (NoSuchAlgorithmException unsupported) {
                 throw new IllegalStateException(unsupported);
@@ -2444,6 +2531,11 @@ final class SegmentArenaControlLog implements AutoCloseable {
 
     private ManifestFirstOpenPlan manifestFirstOpenPlan(ProfileManifestClosedReady.Receipt ready, int ordinal,
             boolean historical) throws IOException {
+        return manifestFirstOpenPlan(ready, ordinal, historical, null);
+    }
+
+    private ManifestFirstOpenPlan manifestFirstOpenPlan(ProfileManifestClosedReady.Receipt ready, int ordinal,
+            boolean historical, SegmentControlRotation.ArenaOpenOrigin archivedOrigin) throws IOException {
         var admitted = ready.admitted().admission();
         var original = admitted.arenas().get(ordinal);
         var epoch = admitted.scope().arenas().get(ordinal);
@@ -2469,14 +2561,19 @@ final class SegmentArenaControlLog implements AutoCloseable {
         }
         ManifestSettlementState settlement = ManifestSettlementState.UNCHANGED;
         Command resolution = null;
+        long originalPhysical = archivedOrigin == null ? physicalGeneration.value() : archivedOrigin.generation();
         if (pendingManifestReconstruction != null) {
-            requireManifestSettlementBinding(ready, ordinal, predecessorCut);
+            var root = archivedOrigin == null ? rotationRoot : archivedOrigin.root();
+            boolean inOriginalCheckpoint = archivedOrigin == null ? manifestResolutionInCheckpoint
+                    : root != null && root.first().through() > point.cut();
+            requireManifestSettlementBinding(ready, ordinal, predecessorCut, originalPhysical, root,
+                    inOriginalCheckpoint);
             if (manifestFirstOpenResolution != null || !opened && sessionOpen) {
                 throw new IOException("Manifest first OPEN has an unexpected resolution after settlement");
             }
             settlement = ManifestSettlementState.SETTLED;
         } else {
-            if (physicalGeneration.value() != point.physical() || checkpointGeneration != point.checkpoint()
+            if (originalPhysical != point.physical() || checkpointGeneration != point.checkpoint()
                     || predecessorCut != point.cut()
                     || !point.history().equals(recoveryHistoryDigest(predecessorCut))) {
                 throw new IOException("Manifest first OPEN lost its original Arena control predecessor");
@@ -2610,13 +2707,19 @@ final class SegmentArenaControlLog implements AutoCloseable {
 
     private void requireManifestSettlementBinding(ProfileManifestClosedReady.Receipt ready, int ordinal, long cut)
             throws IOException {
+        requireManifestSettlementBinding(ready, ordinal, cut, physicalGeneration.value(), rotationRoot,
+                manifestResolutionInCheckpoint);
+    }
+
+    private void requireManifestSettlementBinding(ProfileManifestClosedReady.Receipt ready, int ordinal, long cut,
+            long observedPhysical, SegmentControlRotation.Root observedRoot, boolean resolutionInCheckpoint)
+            throws IOException {
         var original = ready.admitted().admission().arenas().get(ordinal);
         var point = original.control();
-        long observedPhysical = physicalGeneration.value();
         if (!pendingManifestReconstruction.equals(manifestReconstructionCommand(ready, ordinal))
                 || !original.sessionOpen() || cut <= point.cut()
                 || manifestPredecessorCheckpoint != point.checkpoint() || observedPhysical < point.physical()
-                || observedPhysical != point.physical() && (!manifestResolutionInCheckpoint || rotationRoot == null
+                || observedPhysical != point.physical() && (!resolutionInCheckpoint || observedRoot == null
                         || checkpointGeneration <= manifestPredecessorCheckpoint)) {
             throw new IOException("Manifest settlement does not match the exact original resolution");
         }
@@ -3235,7 +3338,9 @@ final class SegmentArenaControlLog implements AutoCloseable {
             int length = recordLength(offset, size, sequence);
             Command command = readCommand(offset, length, sequence);
             // A later publication cannot hide a pending first OPEN phase in a compacted prefix.
-            if (sawFirstOpenPhase && command instanceof CheckpointCommit) {
+            if (sawFirstOpenPhase && command instanceof CheckpointCommit checkpoint
+                    && (manifestRecovery == null || checkpoint.reference().through() != sequence - 1
+                        || checkpoint.reference().logOffset() != offset)) {
                 throw new IOException("Unexpected Arena checkpoint after a manifest first OPEN phase");
             }
             sawFirstOpenPhase |= isManifestFirstOpenPhase(command);
@@ -3262,6 +3367,7 @@ final class SegmentArenaControlLog implements AutoCloseable {
         }
         candidates.sort(Comparator.comparingLong(SegmentControlCheckpoint.Reference::generation).reversed());
         boolean restored = false;
+        var recoveryFailure = new IOException("No recoverable Arena checkpoint after prefix reclamation");
         for (SegmentControlCheckpoint.Reference reference : candidates) {
             try {
                 restoreSnapshot(reference);
@@ -3275,11 +3381,12 @@ final class SegmentArenaControlLog implements AutoCloseable {
                 restored = true;
                 break;
             } catch (IOException | IllegalArgumentException invalidImage) {
+                recoveryFailure.addSuppressed(invalidImage);
                 resetRecoveredState();
             }
         }
         if (!restored) {
-            throw new IOException("No recoverable Arena checkpoint after prefix reclamation");
+            throw recoveryFailure;
         }
         sequence = appliedThrough + 1;
         for (long offset = appliedOffset; offset < size;) {
@@ -3303,17 +3410,26 @@ final class SegmentArenaControlLog implements AutoCloseable {
 
     private void restoreSnapshot(SegmentControlCheckpoint.Reference reference) throws IOException {
         resetRecoveredState();
-        SegmentControlCheckpoint.replayRecords(config, identity, SegmentControlFormat.Owner.ARENA,
-                reference, maxLogBytes, (operation, compactedHistory) -> {
+        SegmentControlCheckpoint.replayArenaRecords(config, identity, reference, maxLogBytes, origin -> {
+            if (manifestRecovery == null || origin.generation() > physicalGeneration.value()
+                    || origin.generation() == physicalGeneration.value()
+                        && !Objects.equals(origin.root(), rotationRoot)) {
+                throw new IOException("Arena checkpoint requires its protected original OPEN and physical context");
+            }
+            manifestOpenOrigin = origin;
+        }, (operation, compactedHistory) -> {
             Command command = decodeCommand(operation.record(), operation.sequence());
             validateCommand(command);
-            if (isManifestFirstOpenPhase(command) || isManifestWriterClose(command)) {
+            if (manifestOpenOrigin == null && (isManifestFirstOpenPhase(command) || isManifestWriterClose(command))) {
                 throw new IOException("Manifest successor session must be a physical Arena control suffix");
             }
             if (appliedOperations.containsKey(command.operationId())) {
                 throw new IOException("Repeated operation in Arena checkpoint");
             }
             appliedThrough = operation.sequence();
+            if (manifestOpenOrigin != null) {
+                durableThrough = appliedThrough;
+            }
             if (compactedHistory && command instanceof CheckpointCommit commit
                     && operation.status() == Status.APPLIED_DURABLE.ordinal() + 1) {
                 if (commit.operationGeneration().value() <= checkpointGeneration
@@ -3329,7 +3445,8 @@ final class SegmentArenaControlLog implements AutoCloseable {
                 manifestResolutionInCheckpoint = true;
             }
         }, inspectionFiles);
-        if (checkpointGeneration != reference.generation() - 1) {
+        if (checkpointGeneration != reference.generation() - 1
+                || manifestOpenOrigin != null && (manifestRecoveryOpen == null || sessionOpen)) {
             throw new IOException("Arena checkpoint does not retain its committed predecessor");
         }
         appliedThrough = reference.through();
@@ -3372,7 +3489,9 @@ final class SegmentArenaControlLog implements AutoCloseable {
             int length = recordLength(offset, size, sequence);
             Command command = readCommand(offset, length, sequence);
             // A later publication cannot hide a pending first OPEN phase in a compacted prefix.
-            if (sawFirstOpenPhase && command instanceof CheckpointCommit) {
+            if (sawFirstOpenPhase && command instanceof CheckpointCommit checkpoint
+                    && (manifestRecovery == null || checkpoint.reference().through() != sequence - 1
+                        || checkpoint.reference().logOffset() != offset)) {
                 throw new IOException("Unexpected Arena checkpoint after a manifest first OPEN phase");
             }
             sawFirstOpenPhase |= isManifestFirstOpenPhase(command);
@@ -3462,6 +3581,7 @@ final class SegmentArenaControlLog implements AutoCloseable {
         manifestFirstOpenRecord = null;
         manifestFirstCloseRecord = null;
         manifestRecoveryCoordinate = null;
+        manifestOpenOrigin = null;
         manifestRecoveryOpen = null;
         verifiedReconstruction = false;
         checkpointGeneration = 0;
@@ -3763,15 +3883,24 @@ final class SegmentArenaControlLog implements AutoCloseable {
     }
 
     private void captureManifestRecoveryCoordinate() throws IOException {
-        if (manifestFirstOpenPlan(manifestRecovery.ready(), manifestRecoveryOrdinal, true).state()
+        var origin = manifestOpenOrigin == null
+                ? new SegmentControlRotation.ArenaOpenOrigin(rotationRoot) : manifestOpenOrigin;
+        var root = origin.root();
+        if (root != null && (root.through() >= manifestFirstOpenRecord.sequence() || !knownRotation(root)
+                || appliedOperations.get(root.firstId()).sequence() != root.first().through() + 1
+                || appliedOperations.get(root.secondId()).sequence() != root.second().through() + 1)) {
+            throw new IOException("Arena OPEN origin lost its exact original checkpoint commits");
+        }
+        if (manifestFirstOpenPlan(manifestRecovery.ready(), manifestRecoveryOrdinal, true, manifestOpenOrigin).state()
                 != ManifestFirstOpenState.OPEN
                 || !manifestFirstCloseRecord.command().operationId().equals(
                         manifestWriterCloseId(manifestRecovery.consumed()))) {
             throw new IOException("Manifest continuation CLOSE differs from its actual UWMC and OPEN predecessor");
         }
         var coordinate = ByteBuffer.allocate(88);
-        writeManifestOpenCoordinate(coordinate);
+        writeManifestOpenCoordinate(coordinate, origin);
         manifestRecoveryCoordinate = coordinate.array();
+        manifestOpenOrigin = origin;
     }
 
     private Status apply(Command command) throws IOException {
@@ -3781,12 +3910,18 @@ final class SegmentArenaControlLog implements AutoCloseable {
         boolean continuationOpen = tagged && !firstOpen && manifestRecoveryCoordinate != null
                 && manifestRecoveryOpen == null && manifestFirstCloseRecord.sequence() == appliedThrough - 1
                 && manifestContinuationOpen().equals(command);
+        boolean continuationCheckpoint = command instanceof CheckpointCommit checkpoint
+                && manifestRecoveryOpen != null && !sessionOpen
+                && checkpoint.expectedGeneration() == checkpointGeneration
+                && checkpoint.reference().through() == appliedThrough - 1
+                && !appliedOperations.containsKey(command.operationId());
         if (manifestClose) {
             if (manifestFirstOpenRecord == null || manifestFirstCloseRecord != null
                     || manifestFirstOpenRecord.sequence() != appliedThrough - 1) {
                 throw new IOException("Manifest writer CLOSE is outside its exact successor OPEN");
             }
-        } else if (!continuationOpen && (manifestRecoveryOpen != null ? tagged || command instanceof CheckpointCommit
+        } else if (!continuationOpen && !continuationCheckpoint
+                && (manifestRecoveryOpen != null ? tagged || command instanceof CheckpointCommit
                     || !sessionOpen && !(command instanceof DataSession)
                 : manifestFirstOpenRecord != null || manifestFirstOpenResolution != null && !firstOpen
                     || pendingManifestReconstruction != null && !firstOpen

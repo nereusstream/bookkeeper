@@ -1102,11 +1102,19 @@ Bookie 在原历史切点与当前末尾分别重放。Arena 在读到原健康 
 
 以 `be2398f63b` 为基线。显式 `rotateContinuationBookie` 持有完整原图的七把锁。当前 commissioned schema 2、retained G1、目标离线、fresh Unix 访问、受保护 UWMA/UWMR/UWMC、完整健康 continuation 及 active/retained/stage 同时通过核验。首次维护使用原 Bookie 实际选中的 checkpoint、根及到原 cut 的真实日志。它以原选中镜像的恢复方式重放 base，随后以普通 journal 方式重放 suffix，再核对原历史摘要、原坐标和完整依赖。后续维护直接承接已认证的历史区。
 
-每份 [Bookie schema 3 镜像](format-v1.md#bookie-checkpoint-schema-3)独立保留原历史区和当前 compacted 状态。在首个镜像之前检查两槽大小与日志预留。两个镜像各自经过 force、字节核验和独立重放，再沿原双发布及 marker 过程回收旧物理前缀。只有一份可用时，须从该份镜像独立认证原 cut 并恢复当前 suffix。两份均失效且原前缀已回收时拒绝启动。Arena 控制继续保留原 UWMC OPEN 物理坐标，Arena checkpoint/rotation 保持拒绝。运行期仍沿原容量限制退压，本入口在服务下线时运行。
+每份 [Bookie schema 3 镜像](format-v1.md#bookie-checkpoint-schema-3)独立保留原历史区和当前 compacted 状态。在首个镜像之前检查两槽大小与日志预留。两个镜像各自经过 force、字节核验和独立重放，再沿原双发布及 marker 过程回收旧物理前缀。只有一份可用时，须从该份镜像独立认证原 cut 并恢复当前 suffix。两份均失效且原前缀已回收时拒绝启动。运行期仍沿原容量限制退压，本入口在服务下线时运行。
 
 2026-11-28，macOS 14.8.9 arm64、启用文件所有权的 APFS/JNI、真实 ZooKeeper 与回环 mTLS。三 Arena 四 DATA 图的原 Bookie 已在 UWMA 前轮转，受控 SDK 写入新 ledger 后健康关闭。注入中断发生于第一份 schema 3 镜像已提交并发布、第二份镜像已 force 但尚未提交时。原活动日志的全部字节保留，另有首个 checkpoint commit。fresh owner 从合法根读回并完成轮转，原活动日志已删除。较新当前区剪掉了一条原 checkpoint 行，历史区仍从真实记录认证原 cut。轮流屏蔽另一份镜像后，两次 owned 冷启均通过。首轮追加了实际 G1 删除后继及一笔公开 SDK 3/3/3 新 ledger，第二轮从相同 Bookie root 与真实 suffix 读回。在两台 survivor 关闭时，目标独自读回两个原 ledger、轮转前的新 ledger 和轮转后的新 ledger。仅存镜像的历史区损坏时，启动拒绝且文件保持。Bookie 维护前后核对允许变更的 Bookie 文件以外的整个库存、原 native ledger 和 UWMC。
 
 最终同一 reactor 通过 3 项 socket、3 项 Bookie 和 46 项 Arena，Spotless 与 Checkstyle 通过。冷启使用同一 JVM 内的新 owned service 和新连接，实际中断来自 force 回调注入。Linux、真实掉电、容量耗尽注入以及运行期自动轮转未实测。回执位于 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-bookie-history-parent-be2398f6`。
+
+### 已接续 Arena 的离线轮转
+
+`rotateContinuationArena` 在全组健康关闭后持有原七把锁，重新核验原 native 恢复链、当前 commissioning/G1、目标注册缺席、fresh Unix 访问和全组 continuation。每次选择 manifest 中一个实际 Arena。入口使用该成员的活动控制描述符，保留同图的共同 Bookie、其他 Arena、DATA、retained、stage 和 native 回执。
+
+首轮从实际旧根及日志得到原 OPEN 的物理上下文。后续轮转从已认证的 [Arena schema 4 镜像](format-v1.md#arena-checkpoint-schema-4)继续保留同一个原根。两份镜像分别用同一条规范记录流重放原 UWMA 历史、结算或原健康/4/5 分支、原 OPEN/CLOSE 和 continuation。原根引用及提交必须存在于各自的历史中。写镜像和回收后的内存剪裁使用同一套规则，保留首次 continuation OPEN 之前参与原证明的成功 checkpoint。旧 grant 禁续写边界和已有复用尾的来源与端点由真实操作恢复。当前 suffix 恢复普通 grant、CLOSE 和有效的离线维护提交。
+
+第一份镜像写入前核算两份完整镜像、两个 checkpoint commit 和独立重放的工作区。两份镜像分别重放，原坐标与同锁核验的其他 Arena 共同匹配 UWMC，当前状态与实际 writer cut 一致，然后才发布和回收旧日志。单槽恢复沿现有 owned 路径继续验证全部原凭据和本次启动资格。该入口为离线维护。运行中的普通 checkpoint 和自动轮转继续受限，日志容量不足仍按原策略退压。
 
 ### 单 DATA 文件的 CLOSED 重建准入
 

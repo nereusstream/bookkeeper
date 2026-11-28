@@ -204,7 +204,7 @@ action 6 只接受原发布 owner 验证全组 active 并清理完成后构造�
 
 完成全组健康 CLOSE 后，显式 owned recovery 启动在旧 CLOSE 后相邻写入新 epoch 的首个 `DEVICE_STATE` v1 action 2。原 body 仍为 16 字节。`expectedGeneration` 为已消费 epoch，`operationGeneration` 和 body epoch 为其后继。operation UUID 取 SHA-256 前 16 字节，设置 UUID version 8 和 RFC variant。输入按顺序拼接 ASCII `UW-MANIFEST-CONTINUATION-OPEN-V1`（无终止符）、实际 UWMC birth zxid u64、完整 UWMC 96 字节、Arena UUID、准确健康 CLOSE UUID、CLOSE sequence u64 和新 epoch u64。UUID 均为 16 字节，整数大端。冷读在已有精确 CLOSE 的实际物理边界核对该 action 2，再按普通控制语义处理后继。后来的普通 OPEN 和 CLOSE 使用 UUIDv4。
 
-原 Bookie 控制按 UWMA cut 取证，当前控制独立重放。Arena 原 UWMC OPEN 坐标在读到 tagged CLOSE 时记录。后续控制不得把旧复用尾的端点或来源改成新会话的结果。显式离线 Bookie 维护可用下述 schema 3 保留原切点。Arena 仍以原物理前缀核验 OPEN 坐标。普通未采用该历史的图维持原 checkpoint/rotation 合同。
+原 Bookie 控制按 UWMA cut 取证，当前控制独立重放。Arena 原 UWMC OPEN 坐标在读到 tagged CLOSE 时计算。后续控制保持旧复用尾的端点和来源。显式离线维护用 Bookie schema 3 保留原切点，用 Arena schema 4 保留原 OPEN 的物理上下文。普通图沿用原 checkpoint/rotation 合同。
 
 ### Bookie checkpoint schema 3
 
@@ -217,6 +217,8 @@ action 6 只接受原发布 owner 验证全组 active 并清理完成后构造�
 仅适用于保留已消费 OPEN 原物理上下文的 manifest Arena。沿用 128 字节镜像 envelope 和 64 字节 `Reference`。镜像 `version` 为 `4`，偏移 80 的 u32 为规范、压缩后的 Arena 记录数，偏移 84 的 u32 为紧接记录的原物理上下文字节数，88 至 123 为零。记录流与原物理上下文共同计入原镜像大小上限，`Reference` 的 SHA-256 覆盖两者。
 
 原物理上下文从 ASCII `UWAO0001`（8 字节）和原物理代 u64 开始，整数均为大端。原代为 1 时共 16 字节。原代至少为 2 时共 176 字节，后接原轮转根的第一份 64 字节 `Reference`、16 字节提交 UUID、第二份 64 字节 `Reference` 和 16 字节提交 UUID。可从这些字段派生原规范 4096 字节 Arena rotation header，镜像记录流仍只有一份。schema 3 继续专属 Bookie，Arena v1/v2 与 `Reference`、发布页和轮转根的编码保持兼容。
+
+首笔 continuation OPEN 之前已进入实际重放的成功 checkpoint 操作继续和原规范业务记录一起保存。读者核对原轮转根的一对准确 CP 命令、各自引用、实际序号和成功状态。若 action 8 后曾轮转，原根还须覆盖该 action 8。由原 cut 的规范操作重算 UWMA 历史摘要，并重放 action 8 或原健康/4/5 分支、确定 OPEN、准确 tagged CLOSE 及紧随的 continuation OPEN。每个 Arena 由原物理上下文、真实历史 checkpoint 代和 OPEN 身份重算 88 字节坐标，完整 manifest 向量须与受保护 UWMC 相符。后续普通业务和健康 CLOSE 用当前日志接续，离线维护 CP 只允许来自已健康关闭会话的精确控制切点。当前 writer 仍需单独经过完整启动资格与发布。
 
 文件隔离后续 ALLOC 条件失败，原 grant 和 stream 起点仍保留。实际故障可先设置易失准入 gate，只有日志中的 DEVICE_STATE 改变重放状态。持久隔离和无法解析的 OPEN 在控制重放后阻止物理重开。缺少隔离记录或后续 DATA sync 成功均无法解除该限制。实际 driver 和生命周期验证见[本地状态](README.md)。
 
