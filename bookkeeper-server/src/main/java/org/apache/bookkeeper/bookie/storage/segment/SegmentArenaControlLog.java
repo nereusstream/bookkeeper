@@ -2072,6 +2072,11 @@ final class SegmentArenaControlLog implements AutoCloseable {
 
     synchronized ManifestContinuationState manifestContinuationState(long bookieCut, ByteBuffer original,
             SegmentStorageInspector.RecoveryRows rows) throws IOException {
+        return manifestContinuationState(bookieCut, original, rows, true);
+    }
+
+    synchronized ManifestContinuationState manifestContinuationState(long bookieCut, ByteBuffer original,
+            SegmentStorageInspector.RecoveryRows rows, boolean startWriter) throws IOException {
         if (rows != null) {
             chargeRecoveryRows(rows);
         }
@@ -2080,9 +2085,9 @@ final class SegmentArenaControlLog implements AutoCloseable {
         }
         var restart = manifestRestart(bookieCut, true);
         if (restart.open() || restart.end() != SessionEnd.HEALTHY_CLOSE
-                || sessionEpoch == Long.MAX_VALUE || appliedThrough > Long.MAX_VALUE - 2
-                || maxLogBytes - nextOffset < QUARANTINE_RECORD_BYTES * 2L + sessionCloseBytes(0)
-                    + rotationReserveBytes()) {
+                || startWriter && (sessionEpoch == Long.MAX_VALUE || appliedThrough > Long.MAX_VALUE - 2
+                    || maxLogBytes - nextOffset < QUARANTINE_RECORD_BYTES * 2L + sessionCloseBytes(0)
+                        + rotationReserveBytes())) {
             throw new IOException("Manifest continuation needs a healthy closed epoch and reserved suffix space");
         }
         original.put(manifestRecoveryCoordinate);

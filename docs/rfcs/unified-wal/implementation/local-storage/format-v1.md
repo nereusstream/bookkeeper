@@ -204,7 +204,13 @@ action 6 只接受原发布 owner 验证全组 active 并清理完成后构造�
 
 完成全组健康 CLOSE 后，显式 owned recovery 启动在旧 CLOSE 后相邻写入新 epoch 的首个 `DEVICE_STATE` v1 action 2。原 body 仍为 16 字节。`expectedGeneration` 为已消费 epoch，`operationGeneration` 和 body epoch 为其后继。operation UUID 取 SHA-256 前 16 字节，设置 UUID version 8 和 RFC variant。输入按顺序拼接 ASCII `UW-MANIFEST-CONTINUATION-OPEN-V1`（无终止符）、实际 UWMC birth zxid u64、完整 UWMC 96 字节、Arena UUID、准确健康 CLOSE UUID、CLOSE sequence u64 和新 epoch u64。UUID 均为 16 字节，整数大端。冷读在已有精确 CLOSE 的实际物理边界核对该 action 2，再按普通控制语义处理后继。后来的普通 OPEN 和 CLOSE 使用 UUIDv4。
 
-原 Bookie 控制按 UWMA cut 从实际保留的 journal 和既有 checkpoint 重新取证，当前控制从独立的末尾重放。Arena 原 UWMC OPEN 坐标在读到 tagged CLOSE 时记录。后续控制不得把旧复用尾的端点或来源改成新会话的结果。恢复图不发布新的控制 checkpoint 或 rotation，防止覆盖原镜像及物理前缀。普通未采用该历史的图维持原 checkpoint/rotation 合同。
+原 Bookie 控制按 UWMA cut 取证，当前控制独立重放。Arena 原 UWMC OPEN 坐标在读到 tagged CLOSE 时记录。后续控制不得把旧复用尾的端点或来源改成新会话的结果。显式离线 Bookie 维护可用下述 schema 3 保留原切点。Arena 仍以原物理前缀核验 OPEN 坐标。普通未采用该历史的图维持原 checkpoint/rotation 合同。
+
+### Bookie checkpoint schema 3
+
+仅完整健康 continuation 图的共同 Bookie 使用。128 字节镜像 envelope 和 64 字节 `Reference` 保持原尺寸。镜像 `version` 为 `3`，偏移 80 的 u32 仍是当前 compacted 记录数，偏移 84 的 u32 是原 Bookie 历史区字节数，88 至 123 保留零。payload 从 4224 开始，由当前记录流和紧随其后的单个历史区组成。`Reference` SHA-256 覆盖整个 payload，计费仍受原 `2 × maxLogBytes` 上限约束，发布页与 rotation root 编码沿用原格式。通用 Bookie writer 需要原 manifest 授权才能恢复这种镜像。
+
+历史区固定头为 208 字节，大端，依次为 `UWBHIST1`（8 字节）、schema u32 `1`、flags u32（位 0 有选中原 base、位 1 base 已压缩、位 2 有原 rotation root），以及原物理代、checkpoint 代、cut、log offset、UWMA birth（各 u64）。随后是 32 字节 manifest identity、32 字节 UWMA 摘要、原 Bookie 目录 dev/ino（各 u64）、base 和 suffix 两个 u32 计数、64 字节原 base `Reference`。缺少 base 时该引用为全零。若有原 rotation root，下接原 4096 字节 Bookie 根页，再接实际选中原 base 的记录与到原 cut 为止的连续 Journal 记录。每行沿用 `sequence:u64, status:u32, length:u32, canonical record[length]`，journal 记录保持真实顺序及结果，包括虚拟重放的原根提交。历史重放同时核对原根提交、原物理边界、原 reference 和各条结果。由真实重放重算原 `historyDigest` 并比对受保护 UWMA。当前 Bookie 记录单独重放，随后应用当前 journal suffix。
 
 文件隔离后续 ALLOC 条件失败，原 grant 和 stream 起点仍保留。实际故障可先设置易失准入 gate，只有日志中的 DEVICE_STATE 改变重放状态。持久隔离和无法解析的 OPEN 在控制重放后阻止物理重开。缺少隔离记录或后续 DATA sync 成功均无法解除该限制。实际 driver 和生命周期验证见[本地状态](README.md)。
 

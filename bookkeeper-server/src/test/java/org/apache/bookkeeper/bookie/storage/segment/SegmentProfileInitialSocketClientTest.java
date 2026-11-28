@@ -19780,19 +19780,26 @@ public class SegmentProfileInitialSocketClientTest {
         observeManifestNativeClosedCohort(ManifestClosedAudit.OWNED_CONTINUATION_PARTIAL);
     }
 
+    @Test
+    public void ownedManifestRecoversEachBookieRotationImageWithOriginalAndCurrentHistory() throws Exception {
+        observeManifestNativeClosedCohort(ManifestClosedAudit.OWNED_BOOKIE_ROTATION);
+    }
+
     private enum ManifestClosedAudit {
         OPEN, NATIVE, DATA, SOURCES, ADMISSION, ADMISSION_DELETE, ADMISSION_SOURCE, PREPARATION, PREPARATION_FORCE,
         READY, READY_SOURCE, SWITCH_PREFIX, SWITCH_DATA, SWITCH_RACE, SETTLE, SETTLE_ROTATE, SETTLE_ROTATE_REUSE,
         FIRST_OPEN_FACTS, FIRST_OPEN_WRITE, FIRST_OPEN_READ_OWNER,
         WRITER_CONSUME, WRITER_CONSUME_DELETE, WRITER_CONSUME_UNKNOWN,
-        WRITER_BIND_REUSE, WRITER_BIND_RACE, WRITER_BIND_PARTIAL, OWNED_CONTINUATION, OWNED_CONTINUATION_PARTIAL;
+        WRITER_BIND_REUSE, WRITER_BIND_RACE, WRITER_BIND_PARTIAL, OWNED_CONTINUATION, OWNED_CONTINUATION_PARTIAL,
+        OWNED_BOOKIE_ROTATION;
 
         boolean continuesWriter() {
-            return this == OWNED_CONTINUATION || this == OWNED_CONTINUATION_PARTIAL;
+            return this == OWNED_CONTINUATION || this == OWNED_CONTINUATION_PARTIAL || this == OWNED_BOOKIE_ROTATION;
         }
 
         boolean usesReusedTailFixtures() {
-            return this == SETTLE_ROTATE_REUSE || this == WRITER_BIND_REUSE || this == OWNED_CONTINUATION;
+            return this == SETTLE_ROTATE_REUSE || this == WRITER_BIND_REUSE || this == OWNED_CONTINUATION
+                    || this == OWNED_BOOKIE_ROTATION;
         }
 
         boolean bindsWriter() {
@@ -19837,7 +19844,8 @@ public class SegmentProfileInitialSocketClientTest {
         try (var fixture = new Fixture(false, false, true, 3, 3, true, true);
                 var classic = new SegmentClassicScopeEpisodeTest.Episode(fixture.cluster.getZooKeeperConnectString(),
                         "/old-classic-manifest-native-closed")) {
-            var standard = physicalAudit ? replaceWithManifest(fixture, 0, 2, 3L * 1024 * 1024, true)
+            long secondFileBytes = (audit == ManifestClosedAudit.OWNED_BOOKIE_ROTATION ? 4L : 3L) * 1024 * 1024;
+            var standard = physicalAudit ? replaceWithManifest(fixture, 0, 2, secondFileBytes, true)
                     : replaceWithManifest(fixture, 0);
             var layout = reused ? manifestReuseLayout(standard) : standard;
             var manifest = layout.manifest();
@@ -19853,7 +19861,7 @@ public class SegmentProfileInitialSocketClientTest {
             var source = required.source().sourceIdentity();
             int peerEntries = reused ? 1024 : 16;
             // Two full old allocations plus one new foreground allocation must leave the maintenance reserve.
-            long peerBytes = audit == ManifestClosedAudit.OWNED_CONTINUATION ? 5L * 1024 * 1024
+            long peerBytes = audit.continuesWriter() && reused ? 5L * 1024 * 1024
                     : reused ? 4L * 1024 * 1024 : 0;
             try (var second = publicProfileSingleArenaPeer(fixture, 1, peerEntries, peerBytes);
                     var third = publicProfileSingleArenaPeer(fixture, 2, peerEntries, peerBytes);
@@ -19941,6 +19949,9 @@ public class SegmentProfileInitialSocketClientTest {
                 if (rotate) {
                     checkpointGrantedManifestArenas(layout, reused);
                 }
+                if (audit == ManifestClosedAudit.OWNED_BOOKIE_ROTATION) {
+                    checkpointOriginalManifestBookie(layout);
+                }
                 var before = manifestTreeDigests(layout);
                 var paths = contexts.stream().map(context -> manager.getLedgerPath(context.ledgerId())).toList();
                 var nativeBefore = new ArrayList<PublicProfileMetadata>();
@@ -19993,7 +20004,7 @@ public class SegmentProfileInitialSocketClientTest {
                                             rotate, reused, firstOpenFixture, writeFirstOpen, readFixture, consumption);
                                     if (audit.continuesWriter()) {
                                         assertOwnedManifestContinuation(fixture, layout, firstOpenFixture, root,
-                                                receipt, sdk, pool, registry, second, third, audit);
+                                                receipt, sdk, pool, registry, second, third, audit, switchNative);
                                     }
                                 } else {
                                     assertManifestDataSwitch(fixture, layout, rows, receipt, switchNative, publisher,
@@ -20049,6 +20060,12 @@ public class SegmentProfileInitialSocketClientTest {
                 }
                 assertNull(registry.readPeer(bookie).peer());
                 for (int i = 0; i < paths.size(); i++) {
+                    if (audit == ManifestClosedAudit.OWNED_BOOKIE_ROTATION && i == paths.size() - 1) {
+                        var deleted = readPublicProfileMetadata(fixture, paths.get(i));
+                        assertEquals(nativeBefore.get(i).birthZxid(), deleted.birthZxid());
+                        assertTrue(deleted.version() > nativeBefore.get(i).version());
+                        continue;
+                    }
                     if ((audit == ManifestClosedAudit.ADMISSION_DELETE || firstOpen || readOwner
                             || audit == ManifestClosedAudit.WRITER_CONSUME_DELETE) && i == paths.size() - 1) {
                         continue;
@@ -20641,7 +20658,7 @@ public class SegmentProfileInitialSocketClientTest {
     private void assertOwnedManifestContinuation(Fixture fixture, ManifestWireLayout layout,
             ManifestFirstOpenFixture firstOpen, String requirementsRoot, ProfileManifestClosedReady.Receipt ready,
             BookKeeper sdk, ProfileRecoveryPeerPool pool, ZKProfileRegistrationStore registry, ServiceEpisode second,
-            ServiceEpisode third, ManifestClosedAudit audit) throws Exception {
+            ServiceEpisode third, ManifestClosedAudit audit, ManifestSwitchNative nativeState) throws Exception {
         var admitted = ready.admitted().admission();
         var manifest = layout.manifest();
         int rows = 64;
@@ -20750,11 +20767,43 @@ public class SegmentProfileInitialSocketClientTest {
             assertThrows(IOException.class, ordinary::restart);
         }
         assertEquals(closedFiles, manifestTreeDigests(layout));
+        if (audit == ManifestClosedAudit.OWNED_BOOKIE_ROTATION) {
+            var rotated = rotateAndAuditManifestBookie(fixture, layout, firstOpen, requirementsRoot, ready,
+                    nativeState, recovery, address, registry, context.ledgerId());
+            firstOpen.deleteEmpty().call();
+            int generation = 4;
+            for (var image : List.of(rotated.first(), rotated.second())) {
+                Path other = SegmentControlCheckpoint.path(layout.runtime(), SegmentControlFormat.Owner.BOOKIE,
+                        1 - image.slot());
+                Path held = temporary.newFolder().toPath().resolve(other.getFileName());
+                Files.move(other, held);
+                try {
+                    assertColdManifestContinuation(fixture, layout, firstOpen, requirementsRoot, recovery, address,
+                            session, cuts, context.ledgerId(), payload, admitted, second, third, registry,
+                            generation++, rotated.through());
+                } finally {
+                    Files.move(held, other);
+                }
+            }
+        } else {
+            assertColdManifestContinuation(fixture, layout, firstOpen, requirementsRoot, recovery, address,
+                    session, cuts, context.ledgerId(), payload, admitted, second, third, registry, 4, -1);
+        }
+    }
+
+    private void assertColdManifestContinuation(Fixture fixture, ManifestWireLayout layout,
+            ManifestFirstOpenFixture firstOpen, String requirementsRoot,
+            ManifestSegmentStorage.RecoveryStartup recovery, InetSocketAddress address, long session,
+            List<SegmentArenaControlLog.Inspection> cuts,
+            long ledger, byte[] payload, ProfileManifestClosedAdmission admitted, ServiceEpisode second,
+            ServiceEpisode third, ZKProfileRegistrationStore registry, int generation, long rotatedThrough)
+            throws Exception {
+        var manifest = layout.manifest();
         var watcher = new ZooKeeperWatcherBase(10000, false);
         try (var client = new ZooKeeper(fixture.cluster.getZooKeeperConnectString(), 10000, watcher);
                 var coldSdk = sdk(fixture);
                 var active = configuredManifestContinuation(fixture, layout, requirementsRoot, firstOpen.policy(),
-                        recovery, address, 4)) {
+                        recovery, address, generation)) {
             watcher.waitForConnection();
             long reopenedSession;
             assertEquals(address, active.start());
@@ -20762,7 +20811,8 @@ public class SegmentProfileInitialSocketClientTest {
             assertNotEquals(session, reopenedSession);
             var coldRegistry = new ZKProfileRegistrationStore(client, SOCKET_SERVICE_READINESS,
                     ZooDefs.Ids.OPEN_ACL_UNSAFE, Duration.ofSeconds(5));
-            assertRegisteredManifest(coldRegistry, manifest.bookieId().toString(), address, 4, reopenedSession);
+            assertRegisteredManifest(coldRegistry, manifest.bookieId().toString(), address, generation,
+                    reopenedSession);
             var coldMetadata = new ProfileLedgerMetadataStore(client, (AbstractZkLedgerManager) fixture.manager,
                     ZooDefs.Ids.OPEN_ACL_UNSAFE, Duration.ofSeconds(5));
             var coldReservations = new ZKProfileReservationStore(client, "/socket-initial", ZooDefs.Ids.OPEN_ACL_UNSAFE,
@@ -20782,7 +20832,26 @@ public class SegmentProfileInitialSocketClientTest {
                         ? SegmentArenaControlLog.TailSource.HEALTHY_CLOSE
                         : SegmentArenaControlLog.TailSource.RECONSTRUCTION;
                 assertEquals(expected, extent.source());
-                assertEquals(cuts.get(i).sessionEpoch() + 2, arena.dataSessionEpoch());
+                assertEquals(cuts.get(i).sessionEpoch() + generation - 2, arena.dataSessionEpoch());
+                assertFalse(arena.permitsAllocationAppend(admitted.arenas().get(i).control().cut()));
+                assertThrows(IOException.class, arena::rotate);
+            }
+            if (rotatedThrough >= 0) {
+                var bookie = manifestField(storage, "bookie", SegmentBookieControlLog.class);
+                // A real retained G1 catch-up must be in the new journal, beyond the rotation root.
+                assertTrue(bookie.appliedThrough() > rotatedThrough);
+                assertTrue(manifestField(bookie, "tombstones", Map.class).containsKey(46L));
+                if (generation == 4) {
+                    var postRotation = publicCreateRequest(fixture, 50);
+                    var scoped = new HashSet<>(fixture.retainedReadContexts);
+                    var context = publicProfileCreateContext(postRotation);
+                    scoped.add(context);
+                    fixture.retainedReadContexts = Set.copyOf(scoped);
+                    long cut = bookie.appliedThrough();
+                    writeClosedPublicProfileLedger(coldSdk, postRotation, bytes(33, 50));
+                    assertOwnedManifestRoute(storage, layout, context, 0);
+                    assertTrue(bookie.appliedThrough() > cut);
+                }
             }
             second.service.close();
             third.service.close();
@@ -20791,10 +20860,138 @@ public class SegmentProfileInitialSocketClientTest {
             }
             assertPublicProfilePayload(coldSdk, fixture, 44, bytes(900, 7));
             assertPublicProfilePayload(coldSdk, fixture, 45, bytes(900, 7));
-            assertPublicProfilePayload(coldSdk, fixture, context.ledgerId(), payload);
+            assertPublicProfilePayload(coldSdk, fixture, ledger, payload);
+            if (rotatedThrough >= 0) {
+                assertPublicProfilePayload(coldSdk, fixture, 50, bytes(33, 50));
+            }
             assertPublicProfilePoolDrained(coldPool);
         }
         assertNull(registry.readPeer(manifest.bookieId().toString()).peer());
+    }
+
+    private static void checkpointOriginalManifestBookie(ManifestWireLayout layout) throws Exception {
+        try (var bookie = SegmentBookieControlLog.open(layout.runtime(), SegmentFileHeader.forBookie(layout.manifest()),
+                layout.limits().controlLogBytes(), new SecretKeySpec(bytes(32, 7), "AES"), VALIDATOR)) {
+            assertEquals(1, bookie.checkpoint().generation());
+            assertEquals(2, bookie.checkpoint().generation());
+            assertEquals(2, bookie.rotate().generation());
+        }
+    }
+
+    private SegmentControlRotation.Root rotateAndAuditManifestBookie(Fixture fixture, ManifestWireLayout layout,
+            ManifestFirstOpenFixture firstOpen, String requirementsRoot, ProfileManifestClosedReady.Receipt ready,
+            ManifestSwitchNative nativeState, ManifestSegmentStorage.RecoveryStartup recovery,
+            InetSocketAddress address, ZKProfileRegistrationStore registry, long newLedger) throws Exception {
+        var manifest = layout.manifest();
+        var owner = SegmentControlFormat.Owner.BOOKIE;
+        var secret = new SecretKeySpec(bytes(32, 7), "AES");
+        var scope = manifest.controlDirectory();
+        var identity = SegmentFileHeader.forBookie(manifest);
+        var limit = layout.limits().controlLogBytes();
+        var budget = manifestWireBudget(ManifestSegmentStorage.manifestContinuationCapacity(layout.capacity(),
+                manifest, recovery.maximumRows(), limit, layout.runtime().maxPendingEntries()));
+        var preflight = firstOpen.policy().preflight(layout.runtime(), nativeState.required().store(),
+                nativeState.required().source(), nativeState.reservations());
+        var originalPoint = ready.admitted().admission().bookie();
+        assertEquals(2, originalPoint.physical());
+        var journal = SegmentControlRotation.path(layout.runtime(), owner, originalPoint.physical());
+        byte[] old = Files.readAllBytes(journal);
+        var keep = manifestTreeDigests(layout);
+        var consumed = nativeState.reservations().readManifestWriterConsumption(ready,
+                System.nanoTime() + TimeUnit.SECONDS.toNanos(5));
+        var manager = (AbstractZkLedgerManager) fixture.manager;
+        var originalPaths = ready.admitted().admission().ledgers().stream()
+                .map(row -> manager.getLedgerPath(row.member().context().ledgerId())).toList();
+        var originalRows = new ArrayList<PublicProfileMetadata>();
+        for (var path : originalPaths) {
+            originalRows.add(readPublicProfileMetadata(fixture, path));
+        }
+        var forces = new AtomicInteger();
+        var fault = new SegmentFileIo(Integer.MAX_VALUE, -1, -1, false, null, null, () -> {
+            if (forces.incrementAndGet() == 3) {
+                throw new IllegalStateException("Second Bookie image was forced before its commit");
+            }
+        });
+        try (var maintenance = layout.owner(budget)) {
+            var failed = assertThrows(IllegalStateException.class, () -> maintenance.rotateContinuationBookie(
+                    preflight, recovery, nativeState.metadata(), nativeState.registry(), Duration.ofSeconds(30),
+                    fault));
+            assertEquals("Second Bookie image was forced before its commit", failed.getMessage());
+            assertManifestObservationReleased(budget);
+        }
+        byte[] interrupted = Files.readAllBytes(journal);
+        assertEquals(old.length + 208, interrupted.length);
+        assertArrayEquals(old, Arrays.copyOf(interrupted, old.length));
+        SegmentControlRotation.Root root;
+        try (var maintenance = layout.owner(budget)) {
+            root = maintenance.rotateContinuationBookie(preflight, recovery, nativeState.metadata(),
+                    nativeState.registry(), Duration.ofSeconds(30), new SegmentFileIo());
+            assertManifestObservationReleased(budget);
+        }
+        assertFalse(Files.exists(journal));
+        assertEquals(SegmentControlRotation.FIRST_RECORD, Files.size(scope.resolve("bookie-control")));
+        assertTrue(root.through() > originalPoint.cut());
+        assertEquals(originalPoint.physical() + 1, root.generation());
+        var after = manifestTreeDigests(layout);
+        var bookieFiles = Set.of(scope.resolve("bookie-control"), journal,
+                SegmentControlRotation.path(layout.runtime(), owner, root.generation()),
+                SegmentControlCheckpoint.superblock(layout.runtime(), 0),
+                SegmentControlCheckpoint.superblock(layout.runtime(), 1),
+                SegmentControlCheckpoint.path(layout.runtime(), owner, 0),
+                SegmentControlCheckpoint.path(layout.runtime(), owner, 1));
+        bookieFiles.forEach(file -> {
+            keep.remove(file);
+            after.remove(file);
+        });
+        assertEquals(keep, after);
+        var latest = SegmentControlCheckpoint.read(layout.runtime(), identity, owner, root.second(), limit);
+        var proof = latest.bookieHistory();
+        assertNotNull(proof);
+        var baseRow = proof.baseImage.operations().stream().filter(row -> row.record().getInt(16)
+                == SegmentControlFormat.Type.BOOKIE_CHECKPOINT_COMMIT.code).findFirst().orElseThrow();
+        assertFalse(latest.operations().stream().anyMatch(row -> row.sequence() == baseRow.sequence()));
+        assertEquals(originalPoint.cut(), proof.through);
+        assertEquals(originalPoint.physical(), proof.physical);
+        assertEquals(originalPoint.checkpoint(), proof.checkpoint);
+        assertNotNull(proof.rotation);
+        try (var guard = SegmentDataFileLock.openExistingControl(scope.resolve("bookie-control.lock"))) {
+            var observed = SegmentBookieControlLog.inspectManifestBookie(layout.runtime(), identity, limit, secret,
+                    VALIDATOR, guard, null, recovery.maximumRows(),
+                    new SegmentStorageInspector.RecoveryRows(recovery.maximumRows()), ready.admitted(), false);
+            assertEquals(ready.admitted().admission().bookie().history(), observed.original().historyDigest());
+            assertTrue(observed.current().ledgers().stream()
+                    .anyMatch(ledger -> ledger.context().ledgerId() == newLedger));
+        }
+        assertEquals(consumed, nativeState.reservations().readManifestWriterConsumption(ready,
+                System.nanoTime() + TimeUnit.SECONDS.toNanos(5)));
+        for (int i = 0; i < originalPaths.size(); i++) {
+            assertPublicProfileMetadataUnchanged(originalRows.get(i), readPublicProfileMetadata(fixture,
+                    originalPaths.get(i)));
+        }
+        assertNull(registry.readPeer(manifest.bookieId().toString()).peer());
+        Path preferred = SegmentControlCheckpoint.path(layout.runtime(), owner, root.second().slot());
+        Path other = SegmentControlCheckpoint.path(layout.runtime(), owner, root.first().slot());
+        Path held = temporary.newFolder().toPath().resolve(other.getFileName());
+        byte[] image = Files.readAllBytes(preferred);
+        long historyOffset = image.length - latest.bookieHistory().bytes().remaining();
+        Files.move(other, held);
+        try {
+            writeManifestSettlementFrame(preferred, historyOffset + 48,
+                    ByteBuffer.wrap(new byte[] {(byte) (image[Math.toIntExact(historyOffset + 48)] ^ 1)}));
+            var corrupt = manifestTreeDigests(layout);
+            try (var refused = configuredManifestContinuation(fixture, layout, requirementsRoot, firstOpen.policy(),
+                    recovery, address, 4)) {
+                assertThrows(IOException.class, refused::start);
+            }
+            assertEquals(corrupt, manifestTreeDigests(layout));
+            assertNull(registry.readPeer(manifest.bookieId().toString()).peer());
+        } finally {
+            int offset = Math.toIntExact(historyOffset);
+            writeManifestSettlementFrame(preferred, historyOffset,
+                    ByteBuffer.wrap(image, offset, image.length - offset));
+            Files.move(held, other);
+        }
+        return root;
     }
 
     private static void assertManifestContinuationRefusesWrongClose(Fixture fixture, ManifestWireLayout layout,
@@ -20843,7 +21040,8 @@ public class SegmentProfileInitialSocketClientTest {
                 "/socket-initial", ZooDefs.Ids.OPEN_ACL_UNSAFE, "ledger-profile", 8, Duration.ofSeconds(40),
                 Duration.ofMillis(50), 2, 4, 64);
         var budget = manifestWireBudget(ManifestSegmentStorage.manifestContinuationCapacity(
-                layout.capacity(), layout.manifest(), startup.maximumRows()));
+                layout.capacity(), layout.manifest(), startup.maximumRows(), layout.limits().controlLogBytes(),
+                layout.runtime().maxPendingEntries()));
         var control = fixture.controlConfigs.get(0);
         var read = new SegmentProfileReadConfig((caller, query) -> fixture.permitsReadContext(query.context()),
                 (caller, query) -> fixture.permitsReadContext(query.context()));

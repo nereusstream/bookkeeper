@@ -64,6 +64,7 @@ import org.apache.bookkeeper.discover.BookieRouteBinding;
 import org.apache.bookkeeper.discover.profile.ProfileDeleteDelivery;
 import org.apache.bookkeeper.discover.profile.ProfileDeleteHandoff;
 import org.apache.bookkeeper.discover.profile.ProfileDeleteRecord;
+import org.apache.bookkeeper.discover.profile.ProfileManifestClosedAdmission;
 
 /** Isolated Bookie-owned control log; no production route, DATA or ACK authority. */
 final class SegmentBookieControlLog implements AutoCloseable {
@@ -711,6 +712,17 @@ final class SegmentBookieControlLog implements AutoCloseable {
     private SegmentControlCheckpoint.Reference publishedCheckpoint;
     private long inspectionThrough = Long.MAX_VALUE;
     private boolean preserveRecoveryHistory;
+    private ProfileManifestClosedAdmission.Receipt historyAdmission;
+    private int historyRowLimit;
+    private SegmentBookieCutHistory cutHistory;
+    private RecoveryDependencies recoveredOriginalCut;
+    private OriginalCutReplay originalCutReplay;
+
+    private static final class OriginalCutReplay {
+        SegmentControlCheckpoint.Reference reference;
+        SegmentControlCheckpoint.Snapshot image;
+        final List<SegmentControlCheckpoint.Operation> suffix = new ArrayList<>();
+    }
     private boolean checkpointing;
     private DurableBatch pending;
     private FenceWrite pendingFenceWrite;
@@ -845,6 +857,110 @@ final class SegmentBookieControlLog implements AutoCloseable {
                 }
             }
         }
+    }
+
+    static long originalCutWorkingBytes(long logBytes, int pendingEntries) throws IOException {
+        // Current verification plus historical replay, encoded proof and independent image readback.
+        long replay = controlCapacity(SegmentControlCapacity.Layout.hotSpot(), logBytes, pendingEntries);
+        return SegmentControlCapacity.sum(replay, replay, SegmentControlCapacity.times(8, logBytes));
+    }
+
+    record ManifestBookieInspection(RecoveryDependencies original, RecoveryDependencies current,
+                                    SegmentBookieCutHistory history) { }
+
+    static ManifestBookieInspection inspectManifestBookie(IsolatedSegmentConfig config, SegmentFileHeader identity,
+            long maxLogBytes, SecretKey key, ProfileDescriptorValidator validator, SegmentDataFileLock guard,
+            SegmentOwnedFiles files, int maximumRows, SegmentStorageInspector.RecoveryRows rows,
+            ProfileManifestClosedAdmission.Receipt admission, boolean retainEvidence) throws IOException {
+        guard.requireHeld(config.directory().resolve("bookie-control.lock"));
+        RecoveryDependencies current;
+        try (FileChannel original = SegmentOwnedFiles.openRegularReadOnly(files,
+                config.directory().resolve("bookie-control"))) {
+            var log = new SegmentBookieControlLog(config, identity, maxLogBytes, new SegmentFileIo(),
+                    key, validator, original, null, null, files, true);
+            log.historyAdmission = admission;
+            log.historyRowLimit = maximumRows;
+            try {
+                log.validateStorageFiles();
+                log.recover();
+                current = log.recoveryDependencies(rows);
+                if (log.cutHistory != null) {
+                    var historical = log.recoveredOriginalCut;
+                    long originalRows = historical.ledgers().size() + (long) historical.tombstones().size();
+                    for (var ledger : historical.ledgers()) {
+                        originalRows += ledger.recoveryGrants().size() + (long) ledger.terminalBoundaries().size();
+                    }
+                    rows.charge(originalRows, "Original Bookie cut");
+                    return new ManifestBookieInspection(historical, current, log.cutHistory);
+                }
+            } finally {
+                if (log.channel != original) {
+                    log.channel.close();
+                }
+            }
+        }
+        long through = admission.admission().bookie().cut();
+        try (FileChannel original = SegmentOwnedFiles.openRegularReadOnly(files,
+                config.directory().resolve("bookie-control"))) {
+            var log = new SegmentBookieControlLog(config, identity, maxLogBytes, new SegmentFileIo(),
+                    key, validator, original, null, null, files, true);
+            log.inspectionThrough = through;
+            if (retainEvidence) {
+                log.originalCutReplay = new OriginalCutReplay();
+            }
+            try {
+                log.validateStorageFiles();
+                log.recover();
+                var history = log.recoveryDependencies(rows);
+                if (log.appliedThrough != through) {
+                    throw new IOException("Original Bookie control cut is not replayable from the retained prefix");
+                }
+                if (retainEvidence) {
+                    var replay = log.originalCutReplay;
+                    log.cutHistory = SegmentBookieCutHistory.capture(admission, log.physicalGeneration.value(),
+                            log.checkpointGeneration, log.appliedThrough, log.appliedOffset, log.rotationRoot,
+                            replay.reference, replay.image, replay.suffix, maxLogBytes);
+                    log.historyAdmission = admission;
+                    log.historyRowLimit = maximumRows;
+                    if (!history.equals(log.verifyOriginalCut(log.cutHistory))) {
+                        throw new IOException("Captured Bookie evidence does not reconstruct the actual original cut");
+                    }
+                }
+                return new ManifestBookieInspection(history, current, log.cutHistory);
+            } finally {
+                if (log.channel != original) {
+                    log.channel.close();
+                }
+            }
+        }
+    }
+
+    private RecoveryDependencies verifyOriginalCut(SegmentBookieCutHistory history) throws IOException {
+        if (historyAdmission == null) {
+            throw new IOException("Bookie checkpoint history requires its original manifest admission");
+        }
+        history.requireAdmission(historyAdmission);
+        // The verifier has no physical journal or mutable authority. It runs the same two replay modes.
+        var historical = new SegmentBookieControlLog(config, identity, maxLogBytes, new SegmentFileIo(), key,
+                descriptorValidator, null, null, routeBinding, ownedFiles, true);
+        historical.physicalGeneration = new Generation(history.physical);
+        historical.rotationRoot = history.rotation;
+        if (history.base != null) {
+            historical.replaySnapshot(history.base, history.baseImage);
+        }
+        for (var record : history.suffix) {
+            if (historical.replay(record.record(), record.sequence(), null).ordinal() + 1 != record.status()) {
+                throw new IOException("Bookie history journal outcome differs after original replay");
+            }
+        }
+        historical.appliedOffset = history.logOffset;
+        var result = historical.recoveryDependencies(new SegmentStorageInspector.RecoveryRows(historyRowLimit));
+        var original = historyAdmission.admission().bookie();
+        if (result.observedSequence() != original.cut() || result.checkpointGeneration() != original.checkpoint()
+                || !result.historyDigest().equals(original.history())) {
+            throw new IOException("Bookie checkpoint did not authenticate the original UWMA history and generations");
+        }
+        return result;
     }
 
     private RecoveryDependencies recoveryDependencies(SegmentStorageInspector.RecoveryRows budget)
@@ -1264,6 +1380,24 @@ final class SegmentBookieControlLog implements AutoCloseable {
                 StandardOpenOption.READ, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS);
         var log = new SegmentBookieControlLog(config, identity, maxLogBytes, io, key, validator,
                 original, null, null, files);
+        log.validateStorageFiles();
+        log.recover();
+        return log;
+    }
+
+    static SegmentBookieControlLog openManifestWithHistory(IsolatedSegmentConfig config, SegmentFileHeader identity,
+            long maxLogBytes, SecretKey key, ProfileDescriptorValidator validator, SegmentFileIo io,
+            SegmentDataFileLock guard, SegmentOwnedFiles files, ProfileManifestClosedAdmission.Receipt admission,
+            int maximumRows) throws IOException {
+        guard.requireHeld(config.directory().resolve("bookie-control.lock"));
+        requireRouteBinding(identity, null);
+        FileChannel original = SegmentOwnedFiles.open(files, config.directory().resolve("bookie-control"),
+                StandardOpenOption.READ, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS);
+        var log = new SegmentBookieControlLog(config, identity, maxLogBytes, io, key, validator,
+                original, null, null, files);
+        log.historyAdmission = admission;
+        log.historyRowLimit = maximumRows;
+        log.preserveRecoveryHistory = true;
         log.validateStorageFiles();
         log.recover();
         return log;
@@ -1749,32 +1883,24 @@ final class SegmentBookieControlLog implements AutoCloseable {
     }
 
     SegmentControlCheckpoint.Reference checkpoint(SegmentFileIo checkpointIo) throws IOException {
+        return checkpoint(checkpointIo, null);
+    }
+
+    private SegmentControlCheckpoint.Reference checkpoint(SegmentFileIo checkpointIo, SegmentBookieCutHistory history)
+            throws IOException {
         Objects.requireNonNull(checkpointIo, "checkpointIo");
         SegmentControlCheckpoint.Snapshot snapshot;
         long generation;
         int slot;
         synchronized (this) {
             requireWritable();
-            if (preserveRecoveryHistory) {
+            if (preserveRecoveryHistory && (history == null || rotating != Thread.currentThread())) {
                 throw new IOException("Bookie checkpoint would replace the manifest recovery prefix");
             }
             if (checkpointing || checkpointGeneration == Long.MAX_VALUE) {
                 throw new IOException("Bookie checkpoint is active or its generation is exhausted");
             }
-            Set<UUID> retainedCheckpoints = retainedCheckpointIds();
-            List<SegmentControlCheckpoint.ImageRecord> state = new ArrayList<>();
-            operations.forEach((id, operation) -> {
-                if (!checkpointState.containsKey(id)) {
-                    state.add(operation);
-                }
-            });
-            checkpointState.forEach((id, operation) -> {
-                if (!checkpointIds.contains(id) || retainedCheckpoints.contains(id)) {
-                    state.add(operation);
-                }
-            });
-            state.addAll(checkpointLacs.values());
-            snapshot = new SegmentControlCheckpoint.Snapshot(appliedThrough, appliedOffset, state, true);
+            snapshot = checkpointSnapshot(history);
             generation = checkpointGeneration + 1;
             slot = publishedCheckpoint == null ? 0 : 1 - publishedCheckpoint.slot();
             checkpointing = true;
@@ -1784,7 +1910,7 @@ final class SegmentBookieControlLog implements AutoCloseable {
             snapshot = new SegmentControlCheckpoint.Snapshot(snapshot.through(), snapshot.logOffset(),
                     snapshot.operations().stream().sorted(Comparator.comparingLong(
                             SegmentControlCheckpoint.ImageRecord::sequence)).toList(),
-                    snapshot.compactedCheckpointHistory());
+                    snapshot.compactedCheckpointHistory(), history);
             SegmentControlCheckpoint.Reference reference = SegmentControlCheckpoint.reference(
                     generation, slot, snapshot, maxLogBytes);
             SegmentControlCheckpoint.write(config, identity, SegmentControlFormat.Owner.BOOKIE,
@@ -1820,6 +1946,23 @@ final class SegmentBookieControlLog implements AutoCloseable {
                 checkpointing = false;
             }
         }
+    }
+
+    private SegmentControlCheckpoint.Snapshot checkpointSnapshot(SegmentBookieCutHistory history) {
+        Set<UUID> retainedCheckpoints = retainedCheckpointIds();
+        List<SegmentControlCheckpoint.ImageRecord> state = new ArrayList<>();
+        operations.forEach((id, operation) -> {
+            if (!checkpointState.containsKey(id)) {
+                state.add(operation);
+            }
+        });
+        checkpointState.forEach((id, operation) -> {
+            if (!checkpointIds.contains(id) || retainedCheckpoints.contains(id)) {
+                state.add(operation);
+            }
+        });
+        state.addAll(checkpointLacs.values());
+        return new SegmentControlCheckpoint.Snapshot(appliedThrough, appliedOffset, state, true, history);
     }
 
     synchronized Optional<SegmentControlCheckpoint.Reference> publishedCheckpoint() {
@@ -1878,10 +2021,28 @@ final class SegmentBookieControlLog implements AutoCloseable {
     }
 
     SegmentControlRotation.Root rotate(SegmentFileIo rotationIo) throws IOException {
+        return rotate(rotationIo, null);
+    }
+
+    SegmentControlRotation.Root rotateManifestBookie(SegmentFileIo io,
+            ManifestSegmentStorage.BookieHistoryRotation permit) throws IOException {
+        if (permit.bookie() != this || historyAdmission == null || !preserveRecoveryHistory) {
+            throw new IOException("Manifest Bookie maintenance lost its original locked owner");
+        }
+        return rotate(io, permit);
+    }
+
+    private SegmentControlRotation.Root rotate(SegmentFileIo rotationIo,
+            ManifestSegmentStorage.BookieHistoryRotation permit) throws IOException {
         Objects.requireNonNull(rotationIo, "rotationIo");
+        var history = permit == null ? null : permit.history();
+        if (permit != null) {
+            permit.live().check();
+            verifyOriginalCut(history);
+        }
         synchronized (this) {
             requireWritable();
-            if (preserveRecoveryHistory) {
+            if (preserveRecoveryHistory && permit == null) {
                 throw new IOException("Bookie rotation would reclaim the manifest recovery prefix");
             }
             if (rotating != null || checkpointing || writing || pending != null || activeAdmissions != 0
@@ -1892,6 +2053,19 @@ final class SegmentBookieControlLog implements AutoCloseable {
                     || nextOffset > maxLogBytes - 416) {
                 throw new IOException("Bookie rotation requires a quiescent writer and two commit slots");
             }
+            if (history != null) {
+                if (cutHistory == null ? !Objects.equals(publishedCheckpoint, history.base)
+                        : !cutHistory.bytes().equals(history.bytes())) {
+                    throw new IOException("First Bookie image would replace the only recoverable original cut");
+                }
+                int bytes = SegmentControlCheckpoint.reference(1, 0, checkpointSnapshot(history), maxLogBytes)
+                        .payloadBytes();
+                // The first actual CHECKPOINT_COMMIT adds at most its 208-byte record plus its image prefix.
+                long secondBytes = bytes + 224L;
+                if (secondBytes > Integer.MAX_VALUE || secondBytes - maxLogBytes > maxLogBytes) {
+                    throw new IOException("Both Bookie checkpoint images and original history exceed the bound");
+                }
+            }
             rotating = Thread.currentThread();
         }
         FileChannel candidate = null;
@@ -1899,10 +2073,18 @@ final class SegmentBookieControlLog implements AutoCloseable {
         boolean created = false;
         boolean publicationAttempted = false;
         try {
-            SegmentControlCheckpoint.Reference first = checkpoint(rotationIo);
-            SegmentControlCheckpoint.Reference second = checkpoint(rotationIo);
+            SegmentControlCheckpoint.Reference first = checkpoint(rotationIo, history);
+            if (permit != null) {
+                permit.live().check();
+            }
+            SegmentControlCheckpoint.Reference second = checkpoint(rotationIo, history);
             SegmentControlRotation.Root root = new SegmentControlRotation.Root(physicalGeneration.value() + 1,
                     first, checkpointId(first), second, checkpointId(second));
+            if (permit != null) {
+                verifyManifestRotationImage(root, first, history);
+                verifyManifestRotationImage(root, second, history);
+                permit.live().check();
+            }
             target = SegmentControlRotation.path(config, SegmentControlFormat.Owner.BOOKIE, root.generation());
             if (Files.exists(target, LinkOption.NOFOLLOW_LINKS)) {
                 // Both fresh publications recover the current journal. Delete only a proven older/orphan file.
@@ -1933,11 +2115,17 @@ final class SegmentBookieControlLog implements AutoCloseable {
             if (!root.equals(SegmentControlRotation.readHeader(candidate, SegmentControlFormat.Owner.BOOKIE))) {
                 throw new IOException("Bookie rotation candidate verification failed");
             }
+            if (permit != null) {
+                permit.live().check();
+            }
             publicationAttempted = true;
             SegmentControlRotation.publish(config, SegmentControlFormat.Owner.BOOKIE, first, root,
                     rotationIo, ownedFiles);
             SegmentControlRotation.publish(config, SegmentControlFormat.Owner.BOOKIE, second, root,
                     rotationIo, ownedFiles);
+            if (permit != null) {
+                permit.live().check();
+            }
             // The independent lock remains held. This marker prevents empty-log and old-decoder fallback.
             rotationIo.writeFully(originalChannel,
                     SegmentControlRotation.header(SegmentControlFormat.Owner.BOOKIE, root),
@@ -1996,6 +2184,34 @@ final class SegmentBookieControlLog implements AutoCloseable {
     }
 
     /** Retain the active physical roots and latest predecessors; business results remain unchanged. */
+    private void verifyManifestRotationImage(SegmentControlRotation.Root root,
+            SegmentControlCheckpoint.Reference reference, SegmentBookieCutHistory original) throws IOException {
+        var verifier = new SegmentBookieControlLog(config, identity, maxLogBytes, new SegmentFileIo(), key,
+                descriptorValidator, null, null, routeBinding, ownedFiles, true);
+        verifier.historyAdmission = historyAdmission;
+        verifier.historyRowLimit = historyRowLimit;
+        verifier.restoreSnapshot(reference);
+        if (verifier.cutHistory == null || !verifier.cutHistory.bytes().equals(original.bytes())) {
+            throw new IOException("Bookie rotation slot did not retain its exact original replay evidence");
+        }
+        if (reference.equals(root.first())) {
+            verifier.replayRootCommit(root.firstId(), root.first());
+        }
+        verifier.replayRootCommit(root.secondId(), root.second());
+        var actual = verifier.recoveryDependencies(new SegmentStorageInspector.RecoveryRows(historyRowLimit));
+        var current = recoveryDependencies(new SegmentStorageInspector.RecoveryRows(historyRowLimit));
+        if (actual.observedSequence() != current.observedSequence()
+                || actual.checkpointGeneration() != current.checkpointGeneration()
+                || !actual.ledgers().equals(current.ledgers()) || !actual.tombstones().equals(current.tombstones())
+                || !Objects.equals(actual.deleteApplied(), current.deleteApplied())
+                || actual.deleteHandoff() != current.deleteHandoff()
+                || actual.deleteEffective() != current.deleteEffective()
+                || actual.classicHistory() != current.classicHistory()
+                || actual.appliedRecoveryGrants() != current.appliedRecoveryGrants()) {
+            throw new IOException("Bookie rotation slot did not independently recover its current applied state");
+        }
+    }
+
     private Set<UUID> retainedCheckpointIds() {
         Set<UUID> retained = new HashSet<>();
         checkpointState.entrySet().stream().filter(entry -> checkpointIds.contains(entry.getKey()))
@@ -3479,7 +3695,20 @@ final class SegmentBookieControlLog implements AutoCloseable {
     private void restoreSnapshot(SegmentControlCheckpoint.Reference reference) throws IOException {
         SegmentControlCheckpoint.Snapshot snapshot = SegmentControlCheckpoint.read(
                 config, identity, SegmentControlFormat.Owner.BOOKIE, reference, maxLogBytes, ownedFiles);
+        var history = snapshot.bookieHistory();
+        var verified = history == null ? null : verifyOriginalCut(history);
         resetRecoveredState();
+        replaySnapshot(reference, snapshot);
+        cutHistory = history;
+        recoveredOriginalCut = verified;
+        if (originalCutReplay != null) {
+            originalCutReplay.reference = reference;
+            originalCutReplay.image = snapshot;
+        }
+    }
+
+    private void replaySnapshot(SegmentControlCheckpoint.Reference reference,
+            SegmentControlCheckpoint.Snapshot snapshot) throws IOException {
         for (SegmentControlCheckpoint.ImageRecord operation : snapshot.operations()) {
             if (snapshot.compactedCheckpointHistory()) {
                 SegmentControlParser.Command parsed = parse(operation.record(), operation.sequence());
@@ -3590,6 +3819,13 @@ final class SegmentBookieControlLog implements AutoCloseable {
     }
 
     private void resetRecoveredState() {
+        cutHistory = null;
+        recoveredOriginalCut = null;
+        if (originalCutReplay != null) {
+            originalCutReplay.reference = null;
+            originalCutReplay.image = null;
+            originalCutReplay.suffix.clear();
+        }
         ledgers.clear();
         tombstones.clear();
         classicRoutes.clear();
@@ -3637,7 +3873,7 @@ final class SegmentBookieControlLog implements AutoCloseable {
         return SegmentControlParser.parse(bytes, SegmentControlFormat.Owner.BOOKIE, LOG_GENERATION, sequence);
     }
 
-    private void replay(ByteBuffer bytes, long sequence, Integer frozenStatus) throws IOException {
+    private Status replay(ByteBuffer bytes, long sequence, Integer frozenStatus) throws IOException {
         SegmentControlParser.Command parsed = parse(bytes, sequence);
         if (frozenStatus != null && parsed.type() != SegmentControlFormat.Type.EXPLICIT_LAC
                 && (operations.containsKey(parsed.operationId())
@@ -3671,6 +3907,11 @@ final class SegmentBookieControlLog implements AutoCloseable {
         }
         appliedThrough = sequence;
         durableThrough = sequence;
+        if (originalCutReplay != null && frozenStatus == null) {
+            originalCutReplay.suffix.add(new SegmentControlCheckpoint.Operation(sequence, status.ordinal() + 1,
+                    bytes));
+        }
+        return status;
     }
 
     private void applyCheckpoint(SegmentControlCheckpoint.Reference reference, UUID operationId, long sequence)

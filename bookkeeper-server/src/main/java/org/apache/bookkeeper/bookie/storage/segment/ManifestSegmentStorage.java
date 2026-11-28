@@ -475,6 +475,37 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
         }
     }
 
+    static final class BookieHistoryRotation {
+        private final SegmentBookieControlLog bookie;
+        private final SegmentBookieCutHistory history;
+        private final SegmentDataRecovery.AuditCheckpoint live;
+
+        private BookieHistoryRotation(SegmentBookieControlLog bookie, SegmentBookieCutHistory history,
+                SegmentDataRecovery.AuditCheckpoint live) {
+            this.bookie = bookie;
+            this.history = history;
+            this.live = live;
+        }
+
+        SegmentBookieControlLog bookie() {
+            return bookie;
+        }
+
+        SegmentBookieCutHistory history() {
+            return history;
+        }
+
+        SegmentDataRecovery.AuditCheckpoint live() {
+            return live;
+        }
+    }
+
+    private record ContinuationInspection(ManifestRecovery recovery,
+            ZKProfileReservationStore.RetainedG1DeleteReplay retained,
+            SegmentBookieControlLog.ManifestBookieInspection bookie,
+            List<SegmentArenaControlLog.ManifestContinuationState> arenas, List<Path> stages,
+            Set<Path> writes, SegmentManifestAccessObservation access, boolean continued) { }
+
     private record RestartPlan(long bookieCut, List<SegmentArenaControlLog.ManifestRestart> arenas) { }
 
     record PreflightEpisode(SegmentManifestStartupPolicy.PreOpen preflight,
@@ -2735,25 +2766,70 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
         }
     }
 
-    static Capacity manifestContinuationCapacity(Capacity base, SegmentArenaManifest manifest, int maximumRows)
-            throws IOException {
+    static Capacity manifestContinuationCapacity(Capacity base, SegmentArenaManifest manifest, int maximumRows,
+            long controlLogBytes, int pendingEntries) throws IOException {
         return base.withRecoveryDependencies(manifest.arenas().size(), maximumRows)
                 .withAdditionalData(manifestImageDataBytes())
-                .withAdditionalControl(SegmentControlCapacity.sum(manifestSwitchControlBytes(manifest),
-                        ZKProfileReservationStore.manifestAdmissionControlBytes(),
-                        SegmentManifestAccessObservation.observationControlBytes()));
+                .withAdditionalControl(manifestContinuationControlBytes(manifest, controlLogBytes, pendingEntries));
     }
 
-    private PreflightEpisode prepareContinuationStartup(PreflightEpisode episode, RecoveryStartup startup,
-            ZKProfileRegistrationStore registry) throws IOException, InterruptedException {
+    private static long manifestContinuationControlBytes(SegmentArenaManifest manifest, long controlLogBytes,
+            int pendingEntries) throws IOException {
+        return SegmentControlCapacity.sum(manifestSwitchControlBytes(manifest),
+                ZKProfileReservationStore.manifestAdmissionControlBytes(),
+                SegmentManifestAccessObservation.observationControlBytes(),
+                SegmentBookieControlLog.originalCutWorkingBytes(controlLogBytes, pendingEntries));
+    }
+
+    /** Explicit offline maintenance of the common Bookie on the same healthy continuation graph. */
+    SegmentControlRotation.Root rotateContinuationBookie(SegmentManifestStartupPolicy.PreOpen preflight,
+            RecoveryStartup startup, ProfileLedgerMetadataStore metadata, ZKProfileRegistrationStore registry,
+            Duration timeout, SegmentFileIo io) throws Exception {
+        requireSwitchScope(startup.scope());
+        if (startup.maximumDataReadBytes() < manifestFirstOpenDataReadBytes(manifest)) {
+            throw new IOException("Manifest Bookie rotation needs the bounded original DATA placement proof");
+        }
+        preflight.reservations.requireManifestRecoveryClients(registry, metadata, preflight.requirements,
+                preflight.source, manifest.bookieId().toString());
+        long deadline = SegmentClosedReconstruction.manifestClosedDeadline(timeout);
+        var episode = new PreflightEpisode(preflight, metadata, null, deadline);
+        return withRecoveryGuardsUntil(startup.maximumRows(), deadline, manifestImageDataBytes(),
+                manifestContinuationControlBytes(manifest, limits.controlLogBytes(), control.maxPendingEntries()),
+                paths -> {
+                    var checked = inspectContinuation(episode, startup, registry, paths, true);
+                    openContinuationBookie(startup, checked);
+                    var permit = new BookieHistoryRotation(bookie, checked.bookie().history(), () -> {
+                        try {
+                            requireContinuationCurrent(preflight, checked.retained(), checked.recovery(),
+                                    registry, paths, deadline);
+                        } catch (InterruptedException interrupted) {
+                            Thread.currentThread().interrupt();
+                            var error = new InterruptedIOException("Manifest Bookie rotation interrupted");
+                            error.initCause(interrupted);
+                            throw error;
+                        }
+                    });
+                    var root = bookie.rotateManifestBookie(io, permit);
+                    permit.live().check();
+                    var actual = inspectContinuationBookie(startup, checked.recovery(), false,
+                            new SegmentStorageInspector.RecoveryRows(startup.maximumRows()));
+                    requireOriginalSwitchBookie(checked.recovery().ready().admitted().admission(), paths,
+                            actual.original());
+                    if (actual.history() == null || actual.current().observedSequence() != root.through()
+                            || actual.current().physicalGeneration() != root.generation()
+                            || !actual.history().bytes().equals(checked.bookie().history().bytes())) {
+                        throw new IOException("Manifest Bookie rotation did not recover its root and history");
+                    }
+                    return root;
+                });
+    }
+
+    private ContinuationInspection inspectContinuation(PreflightEpisode episode, RecoveryStartup startup,
+            ZKProfileRegistrationStore registry, List<FileIdentity> paths, boolean maintenance)
+            throws IOException, InterruptedException {
         var preflight = episode.preflight();
         var reservations = preflight.reservations;
         long deadline = episode.deadline();
-        reserveCapacity(manifestContinuationCapacity(capacity(manifest, control, settings, limits),
-                manifest, startup.maximumRows()));
-        requireRoots(true);
-        acquireGuards(true);
-        var paths = recoveryPathIdentities();
         requireRecoveryPaths(paths, deadline);
         var retained = preflight.requireCurrent(manifest, control, episode.metadata(), deadline);
         requireContinuationOffline(registry, deadline);
@@ -2768,20 +2844,25 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
         var recovery = new ManifestRecovery(ready, consumed);
         var admitted = ready.admitted().admission();
         var rows = new SegmentStorageInspector.RecoveryRows(startup.maximumRows());
-        var historical = SegmentBookieControlLog.inspectRecoveryDependencies(control, bookieIdentity,
-                limits.controlLogBytes(), key, validator, rows, bookieGuard, bookieFiles, List.of(),
-                admitted.bookie().cut());
+        var inspected = inspectContinuationBookie(startup, recovery, maintenance, rows);
+        var historical = inspected.original();
+        var current = inspected.current();
         requireOriginalSwitchBookie(admitted, paths, historical);
-        var current = SegmentBookieControlLog.inspectRecoveryDependencies(control, bookieIdentity,
-                limits.controlLogBytes(), key, validator, rows, bookieGuard, bookieFiles, List.of());
-        if (current.physicalGeneration() != historical.physicalGeneration()
-                || current.checkpointGeneration() != historical.checkpointGeneration()
-                || limits.controlLogBytes() - Files.size(current.activeJournal()) < 4096) {
-            throw new IOException("Manifest continuation requires the retained Bookie root with writable suffix space");
+        if (!maintenance && limits.controlLogBytes() - Files.size(current.activeJournal()) < 4096) {
+            throw new IOException("Manifest continuation requires writable Bookie suffix space");
         }
         var writes = new HashSet<Path>();
         collectBookieRestartWrites(writes, current.activeJournal());
         addCheckpointPublicationWrites(writes, control, current.checkpointGeneration());
+        if (maintenance) {
+            for (int slot = 0; slot < 2; slot++) {
+                writes.add(SegmentControlCheckpoint.superblock(control, slot));
+                Path image = SegmentControlCheckpoint.path(control, SegmentControlFormat.Owner.BOOKIE, slot);
+                if (Files.exists(image, LinkOption.NOFOLLOW_LINKS)) {
+                    writes.add(image);
+                }
+            }
+        }
         var coordinate = manifestOpenVector();
         var arenas = new ArrayList<SegmentArenaControlLog.ManifestContinuationState>(members.size());
         long rounds = -1;
@@ -2792,7 +2873,8 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
                 throw new IOException("Manifest continuation lost its original Arena root");
             }
             try (var arena = openContinuationArena(member, startup, recovery, i, true)) {
-                var state = arena.manifestContinuationState(current.observedSequence(), coordinate, rows);
+                var state = arena.manifestContinuationState(current.observedSequence(), coordinate, rows,
+                        !maintenance);
                 long round = state.restart().epoch() - admitted.scope().arenas().get(i).epoch() - 1;
                 if (round < 0 || state.continued() != (round > 0) || rounds >= 0 && rounds != round) {
                     throw new IOException("Manifest continuation has a mixed successor epoch prefix");
@@ -2804,7 +2886,7 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
             }
         }
         if (!consumed.record().openVectorDigest().equals(manifestOpenDigest(coordinate))
-                || rounds == 0 && !current.equals(historical)) {
+                || rounds == 0 && (maintenance || !current.equals(historical))) {
             throw new IOException("Manifest continuation differs from its native OPEN vector or original Bookie cut");
         }
         var stages = members.stream().map(member -> member.config.directory()
@@ -2818,13 +2900,45 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
         access.requirePolicyScope(preflight.policy);
         access.requireCurrent(manifest, control, writes);
         requireContinuationCurrent(preflight, retained, recovery, registry, paths, deadline);
-        bookie = SegmentBookieControlLog.openManifestWhileLocked(control, bookieIdentity, limits.controlLogBytes(),
-                key, validator, new SegmentFileIo(), bookieGuard, bookieFiles);
-        bookie.preserveManifestRecoveryHistory();
-        bookie.requireObservedJournal(access);
-        if (bookie.appliedThrough() != current.observedSequence()) {
+        return new ContinuationInspection(recovery, retained, inspected, List.copyOf(arenas), stages, writes, access,
+                rounds > 0);
+    }
+
+    private SegmentBookieControlLog.ManifestBookieInspection inspectContinuationBookie(RecoveryStartup startup,
+            ManifestRecovery recovery, boolean retain, SegmentStorageInspector.RecoveryRows rows) throws IOException {
+        return SegmentBookieControlLog.inspectManifestBookie(control, bookieIdentity, limits.controlLogBytes(), key,
+                validator, bookieGuard, bookieFiles, startup.maximumRows(), rows, recovery.ready().admitted(), retain);
+    }
+
+    private void openContinuationBookie(RecoveryStartup startup, ContinuationInspection checked) throws IOException {
+        bookie = SegmentBookieControlLog.openManifestWithHistory(control, bookieIdentity, limits.controlLogBytes(),
+                key, validator, new SegmentFileIo(), bookieGuard, bookieFiles, checked.recovery().ready().admitted(),
+                startup.maximumRows());
+        bookie.requireObservedJournal(checked.access());
+        if (bookie.appliedThrough() != checked.bookie().current().observedSequence()) {
             throw new IOException("Manifest continuation lost its current shared Bookie cut");
         }
+    }
+
+    private PreflightEpisode prepareContinuationStartup(PreflightEpisode episode, RecoveryStartup startup,
+            ZKProfileRegistrationStore registry) throws IOException, InterruptedException {
+        var preflight = episode.preflight();
+        long deadline = episode.deadline();
+        reserveCapacity(manifestContinuationCapacity(capacity(manifest, control, settings, limits),
+                manifest, startup.maximumRows(), limits.controlLogBytes(), control.maxPendingEntries()));
+        requireRoots(true);
+        acquireGuards(true);
+        var paths = recoveryPathIdentities();
+        var checked = inspectContinuation(episode, startup, registry, paths, false);
+        var recovery = checked.recovery();
+        var ready = recovery.ready();
+        var retained = checked.retained();
+        var access = checked.access();
+        var writes = checked.writes();
+        var live = (SegmentDataRecovery.AuditCheckpoint) () -> requireSwitchAuditLive(deadline);
+        var nativeIo = new NativeIOImpl();
+        var buffer = ByteBuffer.allocate(SegmentClosedReconstruction.COPY_BYTES);
+        openContinuationBookie(startup, checked);
         var reopened = manifestOpenVector();
         for (int i = 0; i < members.size(); i++) {
             requireRecoveryPaths(paths, deadline);
@@ -2832,11 +2946,11 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
             member.arena = openContinuationArena(member, startup, recovery, i, false);
             member.arena.requireContinuationJournal(access);
             var state = member.arena.manifestContinuationState(bookie.appliedThrough(), reopened, null);
-            if (!arenas.get(i).equals(state)) {
+            if (!checked.arenas().get(i).equals(state)) {
                 throw new IOException("Manifest continuation changed its Arena control cut after cold preflight");
             }
         }
-        if (!consumed.record().openVectorDigest().equals(manifestOpenDigest(reopened))) {
+        if (!recovery.consumed().record().openVectorDigest().equals(manifestOpenDigest(reopened))) {
             throw new IOException("Manifest continuation changed its historical OPEN vector after cold preflight");
         }
         var rebuilt = new ArrayList<SegmentDerivedIndex.Coverage>(members.size());
@@ -2869,8 +2983,8 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
                 throw new IOException("Manifest continuation index coverage changed during access observation");
             }
         }
-        requireInstalledSwitch(observeSwitchPlacements(ready, stages, new HashSet<>(paths), nativeIo, buffer,
-                live, rounds > 0));
+        requireInstalledSwitch(observeSwitchPlacements(ready, checked.stages(), new HashSet<>(paths), nativeIo,
+                buffer, live, checked.continued()));
         requireContinuationCurrent(preflight, retained, recovery, registry, paths, deadline);
         return new PreflightEpisode(preflight, episode.metadata(), retained, deadline);
     }
