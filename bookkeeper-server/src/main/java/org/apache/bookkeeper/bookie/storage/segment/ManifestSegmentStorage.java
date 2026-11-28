@@ -235,6 +235,50 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
         }
     }
 
+    record ManifestWriterHistory(ProfileManifestWriterConsumption.Receipt consumed, List<UUID> healthyCloses) { }
+
+    static final class ManifestWriterBinding {
+        private final SegmentArenaControlLog arena;
+        private final IsolatedSegmentFiles writer;
+        private final SegmentBookieControlLog bookie;
+        private final long bookieCut;
+        private final ProfileManifestWriterConsumption.Receipt consumed;
+        private UUID closeOperation;
+
+        private ManifestWriterBinding(Member member, SegmentBookieControlLog bookie, long bookieCut,
+                ProfileManifestWriterConsumption.Receipt consumed) {
+            arena = member.arena;
+            writer = member.files;
+            this.bookie = bookie;
+            this.bookieCut = bookieCut;
+            this.consumed = consumed;
+        }
+
+        IsolatedSegmentFiles writer() {
+            return writer;
+        }
+
+        SegmentArenaControlLog arena() {
+            return arena;
+        }
+
+        SegmentBookieControlLog bookie() {
+            return bookie;
+        }
+
+        long bookieCut() {
+            return bookieCut;
+        }
+
+        ProfileManifestWriterConsumption.Receipt consumed() {
+            return consumed;
+        }
+
+        UUID closeOperation() {
+            return closeOperation;
+        }
+    }
+
     private record ManifestSettlementInspection(SegmentBookieControlLog.RecoveryDependencies bookie,
             List<SegmentArenaControlLog.ManifestSettlementInspection> arenas) {
         List<SegmentArenaControlLog.ManifestSettlementState> states() {
@@ -490,6 +534,7 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
     private boolean freeing;
     private boolean cleanupAttempted;
     private IOException cleanupFailure;
+    private IOException manifestWriterEndFailure;
     private boolean listenerBorrowed;
     private OwnedListener ownedListener;
     private PreflightEpisode startupPreflight;
@@ -505,6 +550,9 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
     private boolean writerConsumptionInCall;
     private ProfileReceiveBudget.ControlWorkingSet writerConsumptionCredit;
     private ProfileManifestWriterConsumption.Receipt writerActivation;
+    private boolean writerBindingStarted;
+    private boolean writerBindingInCall;
+    private boolean manifestWritersBound;
 
     ManifestSegmentStorage(SegmentArenaManifest manifest, ManifestIdentity expected, IsolatedSegmentConfig runtime,
             SecretKey key, ProfileDescriptorValidator validator, SegmentExecutionGroup.Settings settings,
@@ -1177,9 +1225,21 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
             ProfileLedgerMetadataStore metadata, SegmentClosedReconstruction.OldPublisher publisher,
             SegmentManifestStartupPolicy policy, Path probe, SegmentDataRecovery.AuditCheckpoint beforeRead)
             throws Exception {
-        withManifestFirstOpen(scope, operation, maximumRows, maximumDataReadBytes, timeout, reservations,
-                metadata, publisher, policy, probe, null, Objects.requireNonNull(beforeRead));
+        prepareSettledManifestReads(scope, operation, maximumRows, maximumDataReadBytes, timeout, reservations,
+                metadata, publisher, policy, probe, beforeRead, new SegmentFileIo());
     }
+
+    void prepareSettledManifestReads(ProfileManifestClosedAdmission.Scope scope, UUID operation, int maximumRows,
+            long maximumDataReadBytes, Duration timeout, ZKProfileReservationStore reservations,
+            ProfileLedgerMetadataStore metadata, SegmentClosedReconstruction.OldPublisher publisher,
+            SegmentManifestStartupPolicy policy, Path probe, SegmentDataRecovery.AuditCheckpoint beforeRead,
+            SegmentFileIo arenaIo) throws Exception {
+        withManifestFirstOpen(scope, operation, maximumRows, maximumDataReadBytes, timeout, reservations,
+                metadata, publisher, policy, probe, null,
+                new ManifestReadPreparation(Objects.requireNonNull(beforeRead), Objects.requireNonNull(arenaIo)));
+    }
+
+    private record ManifestReadPreparation(SegmentDataRecovery.AuditCheckpoint beforeRead, SegmentFileIo arenaIo) { }
 
     @FunctionalInterface
     private interface FirstOpenRecheck {
@@ -1195,13 +1255,13 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
             int maximumRows, long maximumDataReadBytes, Duration timeout, ZKProfileReservationStore reservations,
             ProfileLedgerMetadataStore metadata, SegmentClosedReconstruction.OldPublisher publisher,
             SegmentManifestStartupPolicy policy, Path probe, SegmentFileIo openIo,
-            SegmentDataRecovery.AuditCheckpoint beforeRead) throws Exception {
+            ManifestReadPreparation readPreparation) throws Exception {
         requireSwitchScope(scope);
         Objects.requireNonNull(operation);
         Objects.requireNonNull(probe);
         publisher.requireManifestPreOpenPolicy(policy, control, manifest, reservations);
         boolean opening = openIo != null;
-        boolean preparing = beforeRead != null;
+        boolean preparing = readPreparation != null;
         long requiredReadBytes = opening || preparing ? manifestFirstOpenDataReadBytes(manifest)
                 : manifestSwitchDataReadBytes(manifest);
         if (maximumDataReadBytes < requiredReadBytes) {
@@ -1308,7 +1368,7 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
                 var stable = access.stableFileDigests(manifest, control, checkedElsewhere, fileLimit,
                         bookieFiles, nativeIo, buffer, live);
                 var rebuilt = prepareDormantReaders(ready, stages, placement, after, access, live,
-                        beforeRead, deadline);
+                        readPreparation, deadline);
                 var writesAfter = manifestFirstOpenWrites(after);
                 var fresh = observeSettledAccess(policy, writesAfter, probe, deadline);
                 fresh.requirePolicyScope(policy);
@@ -1358,8 +1418,8 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
             List<Path> stages,
             List<List<SegmentManifestSwitchPrefix.Phase>> placement, ManifestSettlementInspection original,
             SegmentManifestAccessObservation access, SegmentDataRecovery.AuditCheckpoint live,
-            SegmentDataRecovery.AuditCheckpoint beforeRead, long deadline) throws IOException, InterruptedException {
-        prepareManifestFirstOpenWriters(ready, stages, placement, original, access, live, new SegmentFileIo());
+            ManifestReadPreparation preparation, long deadline) throws IOException, InterruptedException {
+        prepareManifestFirstOpenWriters(ready, stages, placement, original, access, live, preparation.arenaIo());
         var indexes = new ArrayList<SegmentPointRead.PreparedIndex>(members.size());
         var publications = new ArrayList<SegmentDerivedIndex.Coverage>(members.size());
         for (int i = 0; i < members.size(); i++) {
@@ -1374,7 +1434,7 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
                     || !coverage.equals(member.index.coverage().orElse(null))) {
                 throw new IOException("Prepared manifest index did not retain its exact coverage");
             }
-            indexes.add(new SegmentPointRead.PreparedIndex(member.index, cut, bookieCut, beforeRead));
+            indexes.add(new SegmentPointRead.PreparedIndex(member.index, cut, bookieCut, preparation.beforeRead()));
             publications.add(coverage);
         }
         live.check();
@@ -1563,6 +1623,129 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
         }
     }
 
+    /** Attach the still-held descriptors as real writers. Their only enabled write is their own healthy CLOSE. */
+    void bindConsumedManifestWriters(int maximumRows, long maximumDataReadBytes, Duration timeout) throws Exception {
+        bindConsumedManifestWriters(maximumRows, maximumDataReadBytes, timeout, () -> { });
+    }
+
+    void bindConsumedManifestWriters(int maximumRows, long maximumDataReadBytes, Duration timeout,
+            SegmentDataRecovery.AuditCheckpoint beforeBinding) throws Exception {
+        long requestedDeadline = SegmentClosedReconstruction.manifestClosedDeadline(timeout);
+        if (maximumDataReadBytes < manifestSwitchDataReadBytes(manifest)) {
+            throw new IOException("Manifest writer binding exceeds its full DATA read bound");
+        }
+        PreparedManifestReads prepared;
+        ProfileManifestWriterConsumption.Receipt consumed;
+        synchronized (gate) {
+            prepared = preparedManifestReads;
+            consumed = writerActivation;
+            if (prepared == null || consumed == null || stopping || writerConsumptionInCall
+                    || writerBindingStarted || manifestWritersBound || execution.onOwnerThread()) {
+                throw new IOException("Manifest writer binding requires this live owner's private activation");
+            }
+            writerBindingStarted = true;
+            writerBindingInCall = true;
+        }
+        try {
+            var reservations = prepared.reservations();
+            long deadline = reservations.manifestReadyReadDeadline(requestedDeadline);
+            awaitPreparedReaders(deadline);
+            var reader = reservations.closedReconstructionReader(prepared.metadata(), manifest.bookieId(),
+                    manifest.incarnation(), deadline);
+            requirePreparedManifestRead(prepared, reader, deadline);
+            var writes = manifestFirstOpenWrites(prepared.control());
+            var access = observeSettledAccess(prepared.policy(), writes, prepared.probe(), deadline);
+            access.requirePolicyScope(prepared.policy());
+            prepared.access().requireOnlyDerivedChanges(access, manifest, control, Set.of());
+            if (!consumed.record().openVectorDigest().equals(
+                    verifyWriterConsumptionGraph(prepared, access, writes, maximumRows, deadline))) {
+                throw new IOException("Manifest writer binding lost the consumed successor OPEN vector");
+            }
+            long bookieCut = prepared.control().bookie().observedSequence();
+            var placements = new ArrayList<ManifestWriterBinding>(members.size());
+            for (var member : members) {
+                requireRecoveryObservationLive(deadline);
+                var binding = new ManifestWriterBinding(member, bookie, bookieCut, consumed);
+                binding.closeOperation = member.files.prepareManifestWriter(binding);
+                placements.add(binding);
+            }
+            if (!consumed.equals(reservations.readManifestWriterConsumption(prepared.ready(), deadline))) {
+                throw new IOException("Manifest writer binding lost its immutable native consumption");
+            }
+            requirePreparedManifestRead(prepared, reader, deadline);
+            beforeBinding.check();
+            synchronized (lifecycle) {
+                synchronized (gate) {
+                    requireRecoveryObservationLive(deadline);
+                    if (writerActivation != consumed || preparedManifestReads != prepared) {
+                        throw new IOException("Original manifest owner lost its private writer activation");
+                    }
+                    try {
+                        for (var binding : placements) {
+                            binding.writer().bindManifestWriter(binding);
+                        }
+                        manifestWritersBound = true;
+                        writerActivation = null;
+                    } catch (RuntimeException | Error failure) {
+                        for (var binding : placements) {
+                            binding.writer().unbindUndeliveredManifestWriter(binding);
+                        }
+                        throw failure;
+                    }
+                }
+            }
+        } finally {
+            synchronized (gate) {
+                writerBindingInCall = false;
+            }
+        }
+    }
+
+    /** Authenticate the surviving per-Arena CLOSE history under the original guards without reissuing the epoch. */
+    ManifestWriterHistory observeManifestWriterHistory(ProfileManifestClosedAdmission.Scope scope, UUID operation,
+            int maximumRows, Duration timeout, ZKProfileReservationStore reservations) throws Exception {
+        requireSwitchScope(scope);
+        long deadline = reservations.manifestReadyReadDeadline(
+                SegmentClosedReconstruction.manifestClosedDeadline(timeout));
+        return withRecoveryGuardsUntil(maximumRows, deadline, manifestImageDataBytes(),
+                manifestSwitchControlBytes(manifest), paths -> {
+                    var ready = reservations.readManifestClosedReady(scope, deadline);
+                    if (ready == null || !ready.ready().operation().equals(operation)) {
+                        throw new IOException("Manifest writer history requires its original READY");
+                    }
+                    var consumed = reservations.readManifestWriterConsumption(ready, deadline);
+                    if (consumed == null) {
+                        throw new IOException("Manifest writer history requires its protected native consumption");
+                    }
+                    var rows = new SegmentStorageInspector.RecoveryRows(maximumRows);
+                    var shared = SegmentBookieControlLog.inspectRecoveryDependencies(control, bookieIdentity,
+                            limits.controlLogBytes(), key, validator, rows, bookieGuard, bookieFiles, List.of());
+                    var admitted = ready.admitted().admission();
+                    requireOriginalSwitchBookie(admitted, paths, shared);
+                    var vector = manifestOpenVector();
+                    var closes = new ArrayList<UUID>();
+                    for (int i = 0; i < members.size(); i++) {
+                        requireRecoveryPaths(paths, deadline);
+                        var member = members.get(i);
+                        if (!paths.get(i + 1).equals(admitted.arenas().get(i).control().root())) {
+                            throw new IOException("Manifest writer history lost its original Arena root");
+                        }
+                        member.identity.requireStoredManifest(member.config, -4, member.owned);
+                        if (SegmentArenaControlLog.inspectManifestWriterEnd(member.config, member.identity,
+                                limits.controlLogBytes(), member.controlGuard, member.owned, ready,
+                                consumed, i, vector, rows)) {
+                            closes.add(member.identity.arenaId());
+                        }
+                    }
+                    if (!consumed.record().openVectorDigest().equals(manifestOpenDigest(vector))
+                            || !consumed.equals(reservations.readManifestWriterConsumption(ready, deadline))) {
+                        throw new IOException("Manifest writer history differs from its exact consumed OPEN vector");
+                    }
+                    requireRecoveryPaths(paths, deadline);
+                    return new ManifestWriterHistory(consumed, List.copyOf(closes));
+                });
+    }
+
     static long manifestWriterConsumptionControlBytes() throws IOException {
         return SegmentControlCapacity.sum(ZKProfileReservationStore.manifestAdmissionControlBytes(),
                 SegmentManifestAccessObservation.observationControlBytes());
@@ -1608,10 +1791,7 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
                 Math.max(12288, limits.controlLogBytes()), bookieFiles, nativeIo, buffer, live))) {
             throw new IOException("Manifest writer consumption lost its original non-derived file bytes");
         }
-        byte[] domain = "UW-MANIFEST-SUCCESSOR-OPENS-V1".getBytes(StandardCharsets.US_ASCII);
-        // An Arena UUID, its exact OPEN UUID, applied/physical/checkpoint cuts, and the rotation root digest.
-        var vector = ByteBuffer.allocate(domain.length + 1 + 88 * members.size())
-                .put(domain).put((byte) members.size());
+        var vector = manifestOpenVector();
         for (int i = 0; i < members.size(); i++) {
             live.check();
             var member = members.get(i);
@@ -1624,6 +1804,17 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
         }
         access.requireCurrent(manifest, control, writes);
         requireRecoveryPaths(prepared.paths(), deadline);
+        return manifestOpenDigest(vector);
+    }
+
+    private ByteBuffer manifestOpenVector() {
+        byte[] domain = "UW-MANIFEST-SUCCESSOR-OPENS-V1".getBytes(StandardCharsets.US_ASCII);
+        // An Arena UUID, its exact OPEN UUID, applied/physical/checkpoint cuts, and the rotation root digest.
+        return ByteBuffer.allocate(domain.length + 1 + 88 * members.size())
+                .put(domain).put((byte) members.size());
+    }
+
+    private static String manifestOpenDigest(ByteBuffer vector) {
         try {
             return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(vector.array()));
         } catch (NoSuchAlgorithmException unsupported) {
@@ -3351,7 +3542,7 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
         }
         synchronized (lifecycle) {
             synchronized (gate) {
-                if (preparedReadInCall || writerConsumptionInCall) {
+                if (preparedReadInCall || writerConsumptionInCall || writerBindingInCall) {
                     return false;
                 }
                 preparedManifestReads = null;
@@ -3398,10 +3589,16 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
                     closeResource(dataCredit);
                     closeResource(controlCredit);
                     closeResource(writerConsumptionCredit);
+                    synchronized (gate) {
+                        manifestWritersBound = false;
+                    }
                 }
             }
             if (cleanupFailure != null) {
                 throw cleanupFailure;
+            }
+            if (manifestWriterEndFailure != null) {
+                throw manifestWriterEndFailure;
             }
             return true;
         }
@@ -3430,7 +3627,19 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
     }
 
     private void closeMember(Member member) throws InterruptedException {
-        closeResource(member.files);
+        if (member.files != null) {
+            try {
+                member.files.close();
+            } catch (IsolatedSegmentFiles.ManifestWriterEndException unconfirmed) {
+                if (manifestWriterEndFailure == null) {
+                    manifestWriterEndFailure = unconfirmed;
+                } else {
+                    manifestWriterEndFailure.addSuppressed(unconfirmed);
+                }
+            } catch (Exception failure) {
+                retainFailure(failure);
+            }
+        }
         if (member.files != null && !member.files.closedForDrain()) {
             return;
         }

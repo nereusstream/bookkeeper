@@ -1076,6 +1076,15 @@ macOS APFS 上的真实三 Arena 四 DATA 夹具包含两个参与者和一个�
 
 2026-11-28，macOS 14.8.9 arm64、启用文件所有权的 APFS/JNI 与真实 ZooKeeper。三 Arena 四 DATA 夹具含轮转后的 action 8 与全组精确 OPEN。正常用例等待一笔真实索引点读排空后提交，按活动日志数据独立重算向量，回读消费与同 birth marker，并检查仅原活 owner 确认。另一用例在事务组包之后执行真实 EMPTY DELETE，ZooKeeper 返回 BADVERSION，消费槽保持缺席。迟到回调用例在服务器实际 OK 后扣住向 owner 的回调，独立会话读到消费。调用超时和两次短期 close 后，原七锁及额度仍保留，探针已排空。释放回调后 owner 可关闭，fresh owner 拒绝重开或准备同一组 OPEN。回执核对原业务文件及控制字节，期间 RocksDB 诊断 LOG 的正常追加受原字节前缀和身份约束。最终同一 reactor 5 项 socket 加 4 项编解码通过，Spotless 与 Checkstyle 通过。回执位于 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-writer-consume-parent-7b7c6242`。
 
+### 原消费 owner 绑定 writer 与健康关盘
+
+以 `00710d88e8` 为基线。只有原活实例中已确认的私有 writerActivation 能接入全组真实 writer。原 UWMC、READY、CLOSED cohort、requirements/G1、离线状态和全部 guard、控制、DATA、索引重新通过同一原 owner 的有界核验。逐成员预检原 DATA 排空和确切 CLOSE 帧空间后，在同一个闸门内安装原 Arena sessionOwner、CLOSE reserve、原 Bookie cut 和文件 sessionReady。close 先取得闸门时不会交付 writer。尚未发表的内存绑定在失败时撤回。
+
+该 writer 唯一可追加的记录是自身原生 fd、DATA I/O 和 pin 健康终结后的 action 3。原关盘完成路径生成复用尾向量，新的 CLOSE 只重述继承的读界并保持原来源。每 Arena 单独 force，真实关盘错误保留未确认结果，同时继续排空独立 Arena。资源释放只有在其实际终结时进行。业务准入、分配、DATA 写、普通控制和注册仍待单独接线。
+
+`observeManifestWriterHistory` 在全图持锁时以真实 UWMR、UWMC、实际原 OPEN 向量及每份相邻精确 CLOSE 认证历史。它区分合法全量、合法子集、无健康后继及无法验证的后缀。历史判断使用实际控制前驱和 native 槽位；不依赖未来 DATA 必须保持旧 READY 全文件摘要。fresh owner 不取得已消费 epoch 或任何下一 epoch 的写权。
+
+
 
 
 

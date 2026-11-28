@@ -191,6 +191,17 @@ action 6 只接受原发布 owner 验证全组 active 并清理完成后构造�
 
 槽位及空 `birth-<attempt>` 子节点在同一受保护 multi 中创建，均为持久且不可变。实际回读要求记录、marker 的 birth zxid 相同，记录的 modified zxid 等于其 birth。原 UWMA、UWMP、UWMR 及本地 Arena/Bookie 记录保持既有字节。详见[原 owner 的一次性写入激活消费](README.md#原-owner-的一次性写入激活消费)。
 
+原 UWMC owner 真实绑定 writer 后，健康关盘使用 `DEVICE_STATE` action 3。body 仍用原 v1 16 字节或含既有复用尾向量的 v2。两个外层 generation 和 body epoch 都取准确的 successor epoch。operation UUID 是以下输入的 SHA-256 前 16 字节，再设 UUID version 8 和 RFC variant。
+
+| 顺序 | 字段 |
+|---|---|
+| 1 | ASCII `UW-MANIFEST-WRITER-CLOSE-V1`，无终止符 |
+| 2 | 实际 UWMC birth zxid u64 与 UWMC 的完整 96 字节 |
+| 3 | Arena UUID 和实际已应用的 successor OPEN UUID，各 16 字节 |
+| 4 | successor OPEN sequence 和 successor epoch，各 u64 |
+
+整数大端。原继承尾的 allocation id、generation、排序及大小须等于实际旧 read boundary。重放保存原来源和旧 grant 禁止续写边界。结构读先接受精确 OPEN 后相邻唯一的同 epoch CLOSE 候选。原生 UWMR/UWMC 和实际 OPEN 向量通过认证后，才确认各 Arena 的健康后继。普通 reader 的健康 CLOSE 与已消费恢复语义各自保留。此阶段后缀仍在物理日志，原轮转根先恢复 action 8 与受保护前驱。已消费或有合法 CLOSE 的历史不授予原 epoch 或下一 epoch。
+
 文件隔离后续 ALLOC 条件失败，原 grant 和 stream 起点仍保留。实际故障可先设置易失准入 gate，只有日志中的 DEVICE_STATE 改变重放状态。持久隔离和无法解析的 OPEN 在控制重放后阻止物理重开。缺少隔离记录或后续 DATA sync 成功均无法解除该限制。实际 driver 和生命周期验证见[本地状态](README.md)。
 
 实际绑定的DATA合批路径在I/O前为该记录共享预留每文件160字节逻辑控制日志容量（128-byte header、16-byte body、16-byte footer）及原owner通知完成槽。普通控制追加不能占用这份容量，未知结果不释放实际I/O资源；成功DATA不写故障记录，只在I/O/owner终结后归还预留。控制忙时每文件保留一条通知并按原序执行，停收仍使用原ticket排空；预留不足先背压，Arena关闭/物理重开拒绝未终结通知。这不预分配实际文件系统空间，也不证明记录落盘前退出、实际控制I/O或owner失败已可跨重启解析。

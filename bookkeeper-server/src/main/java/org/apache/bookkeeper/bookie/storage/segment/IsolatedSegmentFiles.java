@@ -29,6 +29,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.UUID;
 import org.apache.bookkeeper.common.profile.startup.Generation;
 import org.apache.bookkeeper.common.profile.wire.ProfileLedgerContext;
 import org.apache.bookkeeper.common.util.nativeio.NativeIOImpl;
@@ -328,6 +329,7 @@ final class IsolatedSegmentFiles implements AutoCloseable {
     private boolean closed;
     private SegmentArenaControlLog sessionAuthority;
     private boolean sessionReady;
+    private ManifestSegmentStorage.ManifestWriterBinding manifestWriter;
     private SegmentBookieControlLog restartBookie;
     private long restartBookieCut;
     private final boolean[] restoredShards;
@@ -801,6 +803,9 @@ final class IsolatedSegmentFiles implements AutoCloseable {
 
     synchronized Reservation reserveAuthorized(SegmentBatchFormat.FrozenBatch batch,
                                                SegmentArenaControlLog authority) throws IOException {
+        if (manifestWriter != null) {
+            throw new IOException("Prepared manifest writer can only record its healthy CLOSE");
+        }
         if (reclamation != null) {
             throw new IOException("DATA admission is closed by whole-allocation verification");
         }
@@ -970,6 +975,33 @@ final class IsolatedSegmentFiles implements AutoCloseable {
         return new StartupInventoryLease(this, startupInventory);
     }
 
+    synchronized UUID prepareManifestWriter(ManifestSegmentStorage.ManifestWriterBinding binding)
+            throws IOException {
+        if (binding.writer() != this || manifestWriter != null
+                || binding.bookie().recoveryReadCut(config, identity) != binding.bookieCut()) {
+            throw new IOException("Manifest writer lost its real prepared DATA or Bookie owner");
+        }
+        return binding.arena().prepareManifestWriter(binding);
+    }
+
+    synchronized void bindManifestWriter(ManifestSegmentStorage.ManifestWriterBinding binding) {
+        manifestWriter = binding;
+        binding.arena().bindManifestWriter(binding);
+        restartBookie = binding.bookie();
+        restartBookieCut = binding.bookieCut();
+        sessionReady = true;
+    }
+
+    synchronized void unbindUndeliveredManifestWriter(ManifestSegmentStorage.ManifestWriterBinding binding) {
+        if (manifestWriter == binding) {
+            binding.arena().unbindUndeliveredManifestWriter(binding);
+            sessionReady = false;
+            restartBookie = null;
+            restartBookieCut = -1;
+            manifestWriter = null;
+        }
+    }
+
     synchronized void requirePendingManifestDescriptors(SegmentArenaControlLog arena,
             SegmentManifestAccessObservation access, NativeIOImpl nativeIo) throws IOException {
         requireStartingSession(arena);
@@ -1080,6 +1112,15 @@ final class IsolatedSegmentFiles implements AutoCloseable {
         return closed;
     }
 
+    /** DATA descriptors and obligations ended, but the bound successor's healthy CLOSE was not confirmed. */
+    static final class ManifestWriterEndException extends IOException {
+        private static final long serialVersionUID = 1L;
+
+        private ManifestWriterEndException(IOException cause) {
+            super("Manifest writer CLOSE was not confirmed", cause);
+        }
+    }
+
     @Override
     public synchronized void close() throws IOException {
         if (closed) {
@@ -1112,7 +1153,7 @@ final class IsolatedSegmentFiles implements AutoCloseable {
                 sessionAuthority.finishDataSession(this, healthy);
             } catch (IOException failure) {
                 if (first == null) {
-                    first = failure;
+                    first = healthy && manifestWriter != null ? new ManifestWriterEndException(failure) : failure;
                 } else {
                     first.addSuppressed(failure);
                 }
