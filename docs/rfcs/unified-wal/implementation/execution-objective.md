@@ -110,7 +110,9 @@
 
 步骤 12→14 接通 [原消费 owner 绑定 writer 与健康关盘](local-storage/README.md#原消费-owner-绑定-writer-与健康关盘)。同一实例为全组绑定真实会话、原 Bookie cut 和 CLOSE reserve。每个 Arena 独立沿原路径排空并持久化 action 3。冷读结合原 OPEN 向量与 UWMC 认证全量或子集健康后继。
 
-步骤 12→14 接通 [完整健康 CLOSE 后的受控 owned 重启](local-storage/README.md#完整健康-close-后的受控-owned-重启)。全组认证原恢复历史后只开启新 epoch，沿正常 G1、索引、注册和 SDK 写读合同启动。健康关闭后以实际变化的 Bookie 控制与 DATA 冷启。受控范围内保留原物理前缀，当前容量耗尽按原准入拒绝。接续后的控制轮转和生产隔离仍待独立验收。
+步骤 12→14 接通 [完整健康 CLOSE 后的受控 owned 重启](local-storage/README.md#完整健康-close-后的受控-owned-重启)。全组认证原恢复历史后只开启新 epoch，沿正常 G1、索引、注册和 SDK 写读合同启动。健康关闭后以实际变化的 Bookie 控制与 DATA 冷启。
+
+步骤 8→14 接通 [已接续共同 Bookie 的离线轮转](local-storage/README.md#已接续共同-bookie-的离线轮转)。原 Bookie 已有物理轮转的图在回收旧活动日志后，两份新镜像各自重放原 cut 与当前控制。owned service 在轮转后经公开 SDK 继续写读。Arena 续接历史的轮转、运行期自动轮转和生产隔离仍待独立验收。
 
 步骤 14/16 补充公开 writer JVM 异常退出后的 OPEN 恢复验证。子进程经公开 SDK 确认 3/3/3 两条 DATA 后直接 `halt(23)`。三个原 Bookie 继续运行。新 ZK session、SDK、协调器与实际注册池从原 OPEN 状态恢复到 `CLOSED(1, 35)`，独立只读池通过公开 SDK 读回原字节并完成资源排空。最终五项定向回归通过。此证据限定于客户端进程退出，详见 [profile-wire](profile-wire/README.md#公开-writer-jvm-退出后的-open-账本恢复)。
 

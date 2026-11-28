@@ -493,6 +493,8 @@ UWNS2 对满足[原 action 4/5 条件的全图](../local-storage/README.md#固�
 
 原消费 owner 能在同一实例[绑定真实 writer 并健康关盘](../local-storage/README.md#原消费-owner-绑定-writer-与健康关盘)。真实会话保持原 DATA 描述符与全部 guard。整组准确关闭后，显式 [owned recovery 启动](../local-storage/README.md#完整健康-close-后的受控-owned-重启)从下一 epoch 接入正常发布和真实业务。当前受信 SourceIdentity、commissioned requirements 与 retained G1 在本次原锁内重新确认。后继继续使用正常 catch-up、持久 readiness、ephemeral 注册和 listener admission。
 
+[共同 Bookie 离线轮转](../local-storage/README.md#已接续共同-bookie-的离线轮转)后，显式 owned recovery 可从任一完整 schema 3 镜像认证原 UWMA Bookie cut 并重放当前控制 suffix。后继发布仍使用本次 startup 的当前资格、G1 与文件访问。Arena 的原 OPEN 物理坐标继续留在原日志。
+
 
 2026-11-11，父版本 `9561daeed1`。原受控 manifest 服务在子 JVM 中实际注册后异常退出，旧 session 的临时注册自然消失。重放确认首个 Arena 从未分配 DATA，第二个 Arena 曾有已回收的 grant 且当前 OPEN 符合原 grant-free 谓词。父版在获取 fresh UWNS2 时拒绝该图。最终版的实际访问观测保持文件摘要。独立子进程在原全图锁下调用原 Arena 结算原语，持久应用首个成员的 action 4 后退出，留下真实混合前缀。后继完整 owner 续接该前缀，只为剩余成员写入 action 5，按原端点发布新的会话，随后由公开 SDK 以 3/3/3 写入、关闭，并仅从 manifest 目标读回。重开后的原 DATA 摘要保持。另一次实际服务退出保留后部成员的活跃 grant，整图拒绝，前部成员的控制 cut 和各根文件摘要保持。
 
