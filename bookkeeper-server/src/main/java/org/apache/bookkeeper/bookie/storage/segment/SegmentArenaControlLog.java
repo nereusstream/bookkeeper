@@ -3327,7 +3327,7 @@ final class SegmentArenaControlLog implements AutoCloseable {
                 // Recovery still has to validate one complete publication and every current suffix record.
             }
             if (valid && !inspectionOnly) {
-                SegmentControlCheckpoint.syncPublication(config, slot);
+                SegmentControlCheckpoint.syncPublication(config, slot, inspectionFiles);
             }
         }
         long sequence = rotationRoot.through() + 1;
@@ -3546,7 +3546,7 @@ final class SegmentArenaControlLog implements AutoCloseable {
             }
             // A complete but formerly unsynced publication must not be exposed before recovery sync.
             if (!inspectionOnly) {
-                SegmentControlCheckpoint.syncPublication(config, reference.slot());
+                SegmentControlCheckpoint.syncPublication(config, reference.slot(), inspectionFiles);
             }
             return;
         }

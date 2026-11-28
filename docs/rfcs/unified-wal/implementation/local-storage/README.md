@@ -1116,6 +1116,10 @@ Bookie 在原历史切点与当前末尾分别重放。Arena 在读到原健康 
 
 第一份镜像写入前核算两份完整镜像、两个 checkpoint commit 和独立重放的工作区。两份镜像分别重放，原坐标与同锁核验的其他 Arena 共同匹配 UWMC，当前状态与实际 writer cut 一致，然后才发布和回收旧日志。单槽恢复沿现有 owned 路径继续验证全部原凭据和本次启动资格。该入口为离线维护。运行中的普通 checkpoint 和自动轮转继续受限，日志容量不足仍按原策略退压。
 
+2026-11-28，macOS 14.8.9 arm64、启用文件所有权的 APFS/JNI、真实 ZooKeeper 和回环 mTLS。三 Arena 四 DATA 图在公开 SDK 3/3/3 写入后健康关闭，共同 Bookie 和 Arena 分别轮转。注入中断发生在 Arena 第一槽已提交并发布、第二槽已 force 但尚未提交时。原活动日志保留全部前缀及一笔 checkpoint commit，fresh owner 接续并回收旧代。轮流屏蔽共同 Bookie 和目标 Arena 的另一份镜像后，owned 服务均冷启成功，继承的健康和重建复用尾界及旧 grant 禁续写边界保持。间隔一笔公开 SDK 写入后再次轮转，镜像仍带原 OPEN 物理上下文，并包含实际新的 ALLOC_POOL。关闭两个 survivor 后，仅从恢复目标读回两笔原 ledger 与轮转前、轮转后写入的两笔 ledger。
+
+原无 grant 的 Arena 在原 cut 前实际有两条 checkpoint 操作。移除第一条并重算镜像摘要、引用与发布根后，仅留该槽启动，仍因原 UWMA 前驱不匹配而拒绝，控制和注册保持。每次维护均检查选中控制文件之外的库存与原生回执。最终同一 reactor 的 4 项 socket、3 项 Bookie、47 项 Arena 及 Spotless、Checkstyle 通过。扩展 Bookie 回归的一项普通重启断言在父源码重编译后独立复现。验证限于同 JVM 冷启和注入中断。回执位于 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-arena-origin-parent-c7b94b16`。
+
 ### 单 DATA 文件的 CLOSED 重建准入
 
 基线 `e96bd97d6d`。原受控 publisher 的 PID、进程出生与注册 session 在其运行期间取得，等待进程实际退出。原三把锁下完整重放控制历史。仅支持一个已安装、fenced 且 normal-inactive 的 ledger，一个 DATA 文件和当前单 fragment `3/3/3` CLOSED。旧 target 仍是原成员，保留在原删除目标历史。原 Bookie 的唯一已应用 recovery grant 须与当前 native SELF intent、commit birth、完整 close scope 和本地 terminal 应用精确对应。旧准入要求 grant 列表为空的断言在真实非空 close 上失败，重放实际返回一条已关闭的 `[0,1]` SELF grant。其他已应用 grant、额外本地 context、MOVE、FREE、复用和删除状态拒绝。

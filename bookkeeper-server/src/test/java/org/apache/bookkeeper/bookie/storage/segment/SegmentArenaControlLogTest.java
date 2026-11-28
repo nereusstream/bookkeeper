@@ -636,6 +636,8 @@ public class SegmentArenaControlLogTest {
             var reference = SegmentControlCheckpoint.reference(3, 0, image, limit);
             assertThrows(IOException.class, () -> SegmentControlCheckpoint.write(config, identity,
                     SegmentControlFormat.Owner.BOOKIE, reference, image, new SegmentFileIo()));
+            assertThrows(IOException.class, () -> SegmentControlCheckpoint.write(config,
+                    SegmentFileHeader.forBookie(manifest), owner, reference, image, new SegmentFileIo()));
             SegmentControlCheckpoint.write(config, identity, owner, reference, image, new SegmentFileIo());
             SegmentControlCheckpoint.verify(config, identity, owner, reference, image, limit);
             assertEquals(origin, SegmentControlCheckpoint.read(config, identity, owner, reference, limit)

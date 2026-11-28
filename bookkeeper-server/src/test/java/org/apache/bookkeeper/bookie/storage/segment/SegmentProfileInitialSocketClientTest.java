@@ -19785,21 +19785,30 @@ public class SegmentProfileInitialSocketClientTest {
         observeManifestNativeClosedCohort(ManifestClosedAudit.OWNED_BOOKIE_ROTATION);
     }
 
+    @Test
+    public void ownedManifestRecoversEachArenaRotationImageWithOriginalAndCurrentHistory() throws Exception {
+        observeManifestNativeClosedCohort(ManifestClosedAudit.OWNED_ARENA_ROTATION);
+    }
+
     private enum ManifestClosedAudit {
         OPEN, NATIVE, DATA, SOURCES, ADMISSION, ADMISSION_DELETE, ADMISSION_SOURCE, PREPARATION, PREPARATION_FORCE,
         READY, READY_SOURCE, SWITCH_PREFIX, SWITCH_DATA, SWITCH_RACE, SETTLE, SETTLE_ROTATE, SETTLE_ROTATE_REUSE,
         FIRST_OPEN_FACTS, FIRST_OPEN_WRITE, FIRST_OPEN_READ_OWNER,
         WRITER_CONSUME, WRITER_CONSUME_DELETE, WRITER_CONSUME_UNKNOWN,
         WRITER_BIND_REUSE, WRITER_BIND_RACE, WRITER_BIND_PARTIAL, OWNED_CONTINUATION, OWNED_CONTINUATION_PARTIAL,
-        OWNED_BOOKIE_ROTATION;
+        OWNED_BOOKIE_ROTATION, OWNED_ARENA_ROTATION;
 
         boolean continuesWriter() {
-            return this == OWNED_CONTINUATION || this == OWNED_CONTINUATION_PARTIAL || this == OWNED_BOOKIE_ROTATION;
+            return this == OWNED_CONTINUATION || this == OWNED_CONTINUATION_PARTIAL || rotatesBookie();
+        }
+
+        boolean rotatesBookie() {
+            return this == OWNED_BOOKIE_ROTATION || this == OWNED_ARENA_ROTATION;
         }
 
         boolean usesReusedTailFixtures() {
             return this == SETTLE_ROTATE_REUSE || this == WRITER_BIND_REUSE || this == OWNED_CONTINUATION
-                    || this == OWNED_BOOKIE_ROTATION;
+                    || rotatesBookie();
         }
 
         boolean bindsWriter() {
@@ -19844,7 +19853,7 @@ public class SegmentProfileInitialSocketClientTest {
         try (var fixture = new Fixture(false, false, true, 3, 3, true, true);
                 var classic = new SegmentClassicScopeEpisodeTest.Episode(fixture.cluster.getZooKeeperConnectString(),
                         "/old-classic-manifest-native-closed")) {
-            long secondFileBytes = (audit == ManifestClosedAudit.OWNED_BOOKIE_ROTATION ? 4L : 3L) * 1024 * 1024;
+            long secondFileBytes = (audit.rotatesBookie() ? 4L : 3L) * 1024 * 1024;
             var standard = physicalAudit ? replaceWithManifest(fixture, 0, 2, secondFileBytes, true)
                     : replaceWithManifest(fixture, 0);
             var layout = reused ? manifestReuseLayout(standard) : standard;
@@ -19949,8 +19958,11 @@ public class SegmentProfileInitialSocketClientTest {
                 if (rotate) {
                     checkpointGrantedManifestArenas(layout, reused);
                 }
-                if (audit == ManifestClosedAudit.OWNED_BOOKIE_ROTATION) {
+                if (audit.rotatesBookie()) {
                     checkpointOriginalManifestBookie(layout);
+                }
+                if (audit == ManifestClosedAudit.OWNED_ARENA_ROTATION) {
+                    checkpointOriginalUnusedManifestArena(layout, 2);
                 }
                 var before = manifestTreeDigests(layout);
                 var paths = contexts.stream().map(context -> manager.getLedgerPath(context.ledgerId())).toList();
@@ -20060,7 +20072,7 @@ public class SegmentProfileInitialSocketClientTest {
                 }
                 assertNull(registry.readPeer(bookie).peer());
                 for (int i = 0; i < paths.size(); i++) {
-                    if (audit == ManifestClosedAudit.OWNED_BOOKIE_ROTATION && i == paths.size() - 1) {
+                    if (audit.rotatesBookie() && i == paths.size() - 1) {
                         var deleted = readPublicProfileMetadata(fixture, paths.get(i));
                         assertEquals(nativeBefore.get(i).birthZxid(), deleted.birthZxid());
                         assertTrue(deleted.version() > nativeBefore.get(i).version());
@@ -20767,9 +20779,15 @@ public class SegmentProfileInitialSocketClientTest {
             assertThrows(IOException.class, ordinary::restart);
         }
         assertEquals(closedFiles, manifestTreeDigests(layout));
-        if (audit == ManifestClosedAudit.OWNED_BOOKIE_ROTATION) {
+        if (audit.rotatesBookie()) {
+            var listeningAddress = address;
+            int maintainedOrdinal = manifest.arenaForShard(0); // Ledger 50 is written to shard zero.
             var rotated = rotateAndAuditManifestBookie(fixture, layout, firstOpen, requirementsRoot, ready,
                     nativeState, recovery, address, registry, context.ledgerId());
+            var arenaRoot = audit == ManifestClosedAudit.OWNED_ARENA_ROTATION
+                    ? rotateAndAuditManifestArenas(fixture, layout, firstOpen, requirementsRoot, ready, nativeState,
+                            recovery, address, registry, cuts)
+                    : null;
             firstOpen.deleteEmpty().call();
             int generation = 4;
             for (var image : List.of(rotated.first(), rotated.second())) {
@@ -20778,12 +20796,37 @@ public class SegmentProfileInitialSocketClientTest {
                 Path held = temporary.newFolder().toPath().resolve(other.getFileName());
                 Files.move(other, held);
                 try {
-                    assertColdManifestContinuation(fixture, layout, firstOpen, requirementsRoot, recovery, address,
-                            session, cuts, context.ledgerId(), payload, admitted, second, third, registry,
-                            generation++, rotated.through());
+                    int nextGeneration = generation++;
+                    withArenaRotationImage(layout, maintainedOrdinal, arenaRoot, image.equals(rotated.first()), () -> {
+                        assertColdManifestContinuation(fixture, layout, firstOpen, requirementsRoot, recovery,
+                                listeningAddress, session, cuts, context.ledgerId(), payload, admitted, second, third,
+                                registry, nextGeneration, rotated.through());
+                        return null;
+                    });
                 } finally {
                     Files.move(held, other);
                 }
+            }
+            if (arenaRoot != null) {
+                var previous = readManifestArenaImage(layout, maintainedOrdinal, arenaRoot.second());
+                var repeated = rotateManifestArena(layout, firstOpen, nativeState, recovery, maintainedOrdinal,
+                        new SegmentFileIo());
+                assertEquals(arenaRoot.generation() + 1, repeated.generation());
+                assertTrue(repeated.through() > arenaRoot.through() + 2); // Further healthy SDK suffix and commits.
+                var config = manifest.arenaConfig(layout.runtime(), maintainedOrdinal);
+                assertFalse(Files.exists(SegmentControlRotation.path(config, SegmentControlFormat.Owner.ARENA,
+                        arenaRoot.generation())));
+                var latest = readManifestArenaImage(layout, maintainedOrdinal, repeated.second());
+                assertEquals(cuts.get(maintainedOrdinal).physicalGeneration(), latest.arenaOrigin().generation());
+                assertEquals(previous.arenaOrigin(), latest.arenaOrigin());
+                assertTrue(latest.operations().stream().anyMatch(row -> row.sequence() > arenaRoot.through()
+                        && row.record().getInt(16) == SegmentControlFormat.Type.ALLOC_POOL.code));
+                withArenaRotationImage(layout, maintainedOrdinal, repeated, true, () -> {
+                    assertColdManifestContinuation(fixture, layout, firstOpen, requirementsRoot, recovery,
+                            listeningAddress, session, cuts, context.ledgerId(), payload, admitted, second, third,
+                            registry, 6, rotated.through());
+                    return null;
+                });
             }
         } else {
             assertColdManifestContinuation(fixture, layout, firstOpen, requirementsRoot, recovery, address,
@@ -20875,6 +20918,204 @@ public class SegmentProfileInitialSocketClientTest {
             assertEquals(1, bookie.checkpoint().generation());
             assertEquals(2, bookie.checkpoint().generation());
             assertEquals(2, bookie.rotate().generation());
+        }
+    }
+
+    private static void checkpointOriginalUnusedManifestArena(ManifestWireLayout layout, int ordinal)
+            throws Exception {
+        var config = layout.manifest().arenaConfig(layout.runtime(), ordinal);
+        var identity = SegmentFileHeader.forArena(layout.manifest(), ordinal);
+        try (var data = SegmentDataFileLock.open(config.directory());
+                var control = SegmentDataFileLock.openExistingControl(config.directory().resolve("arena-control.lock"));
+                var arena = SegmentArenaControlLog.openManifestWhileLocked(config, identity,
+                        layout.limits().controlLogBytes(), new SegmentFileIo(), control, null, false)) {
+            data.requireHeld(config.directory().resolve("isolated.lock"));
+            assertEquals(1, arena.checkpoint().generation());
+            assertEquals(2, arena.checkpoint().generation());
+        }
+    }
+
+    private static SegmentControlRotation.Root rotateManifestArena(ManifestWireLayout layout,
+            ManifestFirstOpenFixture firstOpen, ManifestSwitchNative nativeState,
+            ManifestSegmentStorage.RecoveryStartup recovery, int ordinal, SegmentFileIo io) throws Exception {
+        var manifest = layout.manifest();
+        var limit = layout.limits().controlLogBytes();
+        var config = manifest.arenaConfig(layout.runtime(), ordinal);
+        long verifier = SegmentArenaControlLog.controlCapacity(SegmentControlCapacity.Layout.hotSpot(),
+                limit, config.maxPendingEntries(), config.dataFiles());
+        var budget = manifestWireBudget(ManifestSegmentStorage.manifestContinuationCapacity(layout.capacity(),
+                manifest, recovery.maximumRows(), limit, layout.runtime().maxPendingEntries())
+                .withAdditionalControl(verifier));
+        var preflight = firstOpen.policy().preflight(layout.runtime(), nativeState.required().store(),
+                nativeState.required().source(), nativeState.reservations());
+        try (var maintenance = layout.owner(budget)) {
+            try {
+                return maintenance.rotateContinuationArena(preflight, recovery, nativeState.metadata(),
+                        nativeState.registry(), manifest.arenas().get(ordinal).id(), Duration.ofSeconds(30), io);
+            } finally {
+                assertManifestObservationReleased(budget);
+            }
+        }
+    }
+
+    private static SegmentControlCheckpoint.Snapshot readManifestArenaImage(ManifestWireLayout layout,
+            int ordinal, SegmentControlCheckpoint.Reference reference) throws IOException {
+        var config = layout.manifest().arenaConfig(layout.runtime(), ordinal);
+        var identity = SegmentFileHeader.forArena(layout.manifest(), ordinal);
+        return SegmentControlCheckpoint.read(config, identity, SegmentControlFormat.Owner.ARENA,
+                reference, layout.limits().controlLogBytes());
+    }
+
+    private void withArenaRotationImage(ManifestWireLayout layout, int ordinal,
+            SegmentControlRotation.Root root, boolean useFirst, java.util.concurrent.Callable<Void> run)
+            throws Exception {
+        if (root == null) {
+            run.call();
+            return;
+        }
+        var config = layout.manifest().arenaConfig(layout.runtime(), ordinal);
+        var excluded = useFirst ? root.second() : root.first();
+        Path other = SegmentControlCheckpoint.path(config, SegmentControlFormat.Owner.ARENA, excluded.slot());
+        Path held = temporary.newFolder().toPath().resolve(other.getFileName());
+        Files.move(other, held);
+        try {
+            run.call();
+        } finally {
+            Files.move(held, other);
+        }
+    }
+
+    private SegmentControlRotation.Root rotateAndAuditManifestArenas(Fixture fixture, ManifestWireLayout layout,
+            ManifestFirstOpenFixture firstOpen, String requirementsRoot, ProfileManifestClosedReady.Receipt ready,
+            ManifestSwitchNative nativeState, ManifestSegmentStorage.RecoveryStartup recovery,
+            InetSocketAddress address, ZKProfileRegistrationStore registry,
+            List<SegmentArenaControlLog.Inspection> cuts) throws Exception {
+        var manifest = layout.manifest();
+        var owner = SegmentControlFormat.Owner.ARENA;
+        int maintainedOrdinal = manifest.arenaForShard(0);
+        var consumed = nativeState.reservations().readManifestWriterConsumption(ready,
+                System.nanoTime() + TimeUnit.SECONDS.toNanos(5));
+        var manager = (AbstractZkLedgerManager) fixture.manager;
+        var nativePaths = ready.admitted().admission().ledgers().stream()
+                .map(row -> manager.getLedgerPath(row.member().context().ledgerId())).toList();
+        var originalRows = new ArrayList<PublicProfileMetadata>();
+        for (String path : nativePaths) {
+            originalRows.add(readPublicProfileMetadata(fixture, path));
+        }
+        SegmentControlRotation.Root first = null;
+        for (int ordinal = 0; ordinal < cuts.size(); ordinal++) {
+            var config = manifest.arenaConfig(layout.runtime(), ordinal);
+            long physical = cuts.get(ordinal).physicalGeneration();
+            Path marker = config.directory().resolve("arena-control");
+            Path journal = physical == 1 ? marker : SegmentControlRotation.path(config, owner, physical);
+            var before = manifestTreeDigests(layout);
+            if (ordinal == maintainedOrdinal) {
+                assertTrue(physical > ready.admitted().admission().arenas().get(ordinal).control().physical());
+                byte[] old = Files.readAllBytes(journal);
+                var forces = new AtomicInteger();
+                var fault = new SegmentFileIo(Integer.MAX_VALUE, -1, -1, false, null, null, () -> {
+                    if (forces.incrementAndGet() == 3) {
+                        throw new IllegalStateException("Second Arena image was forced before its commit");
+                    }
+                });
+                var failed = assertThrows(IllegalStateException.class,
+                        () -> rotateManifestArena(layout, firstOpen, nativeState, recovery, maintainedOrdinal, fault));
+                assertEquals("Second Arena image was forced before its commit", failed.getMessage());
+                byte[] interrupted = Files.readAllBytes(journal);
+                assertEquals(old.length + 208, interrupted.length);
+                assertArrayEquals(old, Arrays.copyOf(interrupted, old.length));
+            }
+            var root = rotateManifestArena(layout, firstOpen, nativeState, recovery, ordinal, new SegmentFileIo());
+            assertEquals(physical + 1, root.generation());
+            assertEquals(SegmentControlRotation.FIRST_RECORD, Files.size(marker));
+            assertTrue(physical == 1 || !Files.exists(journal));
+            var after = manifestTreeDigests(layout);
+            for (Path expected : Set.of(marker, SegmentControlRotation.path(config, owner, root.generation()),
+                    SegmentControlCheckpoint.superblock(config, 0), SegmentControlCheckpoint.superblock(config, 1),
+                    SegmentControlCheckpoint.path(config, owner, 0), SegmentControlCheckpoint.path(config, owner, 1))) {
+                after.remove(expected);
+                before.remove(expected);
+            }
+            after.remove(journal);
+            before.remove(journal);
+            assertEquals(before, after);
+            for (var reference : List.of(root.first(), root.second())) {
+                var image = readManifestArenaImage(layout, ordinal, reference);
+                assertEquals(physical, image.arenaOrigin().generation());
+                assertEquals(physical == 1, image.arenaOrigin().root() == null);
+            }
+            if (ordinal == maintainedOrdinal) {
+                first = root;
+            } else if (ordinal == 2) {
+                assertManifestArenaRejectsMissingOriginalCheckpoint(fixture, layout, firstOpen, requirementsRoot,
+                        recovery, address, registry, ready, ordinal, root);
+            }
+        }
+        assertEquals(ready, nativeState.reservations().readManifestClosedReady(recovery.scope(),
+                System.nanoTime() + TimeUnit.SECONDS.toNanos(5)));
+        assertEquals(consumed, nativeState.reservations().readManifestWriterConsumption(ready,
+                System.nanoTime() + TimeUnit.SECONDS.toNanos(5)));
+        for (int i = 0; i < nativePaths.size(); i++) {
+            assertPublicProfileMetadataUnchanged(originalRows.get(i), readPublicProfileMetadata(fixture,
+                    nativePaths.get(i)));
+        }
+        assertNull(registry.readPeer(manifest.bookieId().toString()).peer());
+        return first;
+    }
+
+    private void assertManifestArenaRejectsMissingOriginalCheckpoint(Fixture fixture, ManifestWireLayout layout,
+            ManifestFirstOpenFixture firstOpen, String requirementsRoot,
+            ManifestSegmentStorage.RecoveryStartup recovery, InetSocketAddress address,
+            ZKProfileRegistrationStore registry, ProfileManifestClosedReady.Receipt ready, int ordinal,
+            SegmentControlRotation.Root root) throws Exception {
+        var manifest = layout.manifest();
+        var config = manifest.arenaConfig(layout.runtime(), ordinal);
+        var identity = SegmentFileHeader.forArena(manifest, ordinal);
+        var owner = SegmentControlFormat.Owner.ARENA;
+        var current = readManifestArenaImage(layout, ordinal, root.second());
+        long originalCut = ready.admitted().admission().arenas().get(ordinal).control().cut();
+        assertTrue(ready.admitted().admission().arenas().get(ordinal).sessionOpen());
+        assertNull(current.arenaOrigin().root());
+        var beforeCut = current.operations().stream().filter(operation -> operation.sequence() <= originalCut
+                && operation.record().getInt(16) == SegmentControlFormat.Type.CHECKPOINT_COMMIT.code).toList();
+        assertEquals(2, beforeCut.size());
+        var rows = current.operations().stream().filter(operation -> operation != beforeCut.get(0)).toList();
+        var altered = new SegmentControlCheckpoint.Snapshot(current.through(), current.logOffset(),
+                rows, true, null, current.arenaOrigin());
+        var reference = SegmentControlCheckpoint.reference(root.second().generation(),
+                root.second().slot(), altered, layout.limits().controlLogBytes());
+        var inconsistent = new SegmentControlRotation.Root(root.generation(), root.first(), root.firstId(),
+                reference, root.secondId());
+        Path image = SegmentControlCheckpoint.path(config, owner, reference.slot());
+        byte[] originalImage = Files.readAllBytes(image);
+        Path journal = SegmentControlRotation.path(config, owner, root.generation());
+        try {
+            var io = new SegmentFileIo();
+            SegmentControlCheckpoint.write(config, identity, owner, reference, altered, io);
+            SegmentControlCheckpoint.verify(config, identity, owner, reference, altered,
+                    layout.limits().controlLogBytes());
+            writeManifestSettlementFrame(journal, 4096, SegmentControlRotation.header(owner, inconsistent));
+            SegmentControlRotation.publish(config, owner, root.first(), inconsistent, io);
+            SegmentControlRotation.publish(config, owner, reference, inconsistent, io);
+            withArenaRotationImage(layout, ordinal, root, false, () -> {
+                var before = manifestTreeDigests(layout);
+                try (var refused = configuredManifestContinuation(fixture, layout, requirementsRoot,
+                        firstOpen.policy(), recovery, address, 4)) {
+                    var failure = assertThrows(IOException.class, refused::start);
+                    assertTrue(failure.toString(), failure.getMessage().contains("No recoverable Arena checkpoint"));
+                    assertTrue(Arrays.stream(failure.getSuppressed()).anyMatch(cause ->
+                            cause.getMessage().contains("lost its original Arena control predecessor")));
+                }
+                assertEquals(before, manifestTreeDigests(layout));
+                assertNull(registry.readPeer(manifest.bookieId().toString()).peer());
+                return null;
+            });
+        } finally {
+            Files.write(image, originalImage);
+            writeManifestSettlementFrame(journal, 4096, SegmentControlRotation.header(owner, root));
+            var io = new SegmentFileIo();
+            SegmentControlRotation.publish(config, owner, root.first(), root, io);
+            SegmentControlRotation.publish(config, owner, root.second(), root, io);
         }
     }
 

@@ -140,7 +140,7 @@ final class SegmentControlCheckpoint {
         }
         var origin = snapshot.arenaOrigin();
         if (origin != null && (owner != SegmentControlFormat.Owner.ARENA || !snapshot.compactedCheckpointHistory()
-                || identity.manifest() == null || snapshot.operations().isEmpty()
+                || identity.manifest() == null || identity.bookieScope() || snapshot.operations().isEmpty()
                 || origin.root() != null && origin.root().through() >= snapshot.through())) {
             throw new IOException("Arena OPEN origin is outside the current compacted manifest Arena image");
         }
