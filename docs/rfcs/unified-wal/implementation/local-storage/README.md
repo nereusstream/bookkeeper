@@ -1054,6 +1054,8 @@ macOS APFS 上的真实三 Arena 四 DATA 夹具包含两个参与者和一个�
 
 根据原 UWMA/UWMR 及其出生、原 Arena/epoch 和 action 派生确定的 UUIDv8，依 manifest 顺序单帧追加并 force。原无 grant 成员仅在原 4/5 谓词成立时先结算，随后进入真实 successor epoch。每个 writer 保持未交付，关闭时排空文件与额度并保留已经落盘的 OPEN。普通 startup、DATA reserve、allocator 和控制追加继续拒绝。完整重验后返回 Arena cuts，供复核本次持久前缀。服务接管、注册和业务准入须有后续合同。
 
+2026-11-28，macOS 14.8.9 arm64、启用文件所有权的 APFS/JNI 和真实 ZooKeeper。三 Arena 四 DATA 夹具在首笔 OPEN 的实际 force 返回点及第三个 Arena 的 action 4 force 返回点分别注入中断。原前缀保留，普通启动与控制写入拒绝，fresh owner 精确续接。另核对同形错误 UUID 的拒绝、备用轮转镜像单独冷读、原 grant 禁止续写、原生历史和全图文件身份及非活动日志内容。最终同一 reactor 通过 3 项 socket 与 46 项 Arena 控制测试，Spotless 和 Checkstyle 通过。证据位于 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-first-open-write-parent-5a4d5bc4`。本夹具直接覆盖 action 4 到首次 OPEN，action 5 到首次 OPEN 尚未在该入口做端到端验证。
+
 
 ### 单 DATA 文件的 CLOSED 重建准入
 
