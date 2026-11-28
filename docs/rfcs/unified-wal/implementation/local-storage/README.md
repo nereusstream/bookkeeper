@@ -1096,6 +1096,8 @@ Bookie 在原历史切点与当前末尾分别重放。Arena 在读到原健康 
 
 在新 epoch 内复用原 allocator、DATA force、Bookie 控制、正常 CLOSE 和关停排空。服务沿原 G1 catch-up、待发布 listener、readiness、ephemeral 对账和 follower 准备次序打开 owned admission，公开 SDK 可在全新 ledger 上走正常 3/3/3 写、关、读路径。容量按现有固定日志和预留有界消耗。对这类恢复图，Bookie/Arena 控制 checkpoint 和轮转在写镜像前拒绝，以保留两类认证前缀。retained-old 和 stage 继续保留。
 
+2026-11-28，macOS 14.8.9 arm64、启用文件所有权的 APFS/JNI、真实 ZooKeeper 和回环 mTLS。三 Arena 四 DATA 图包含两个已轮转的 Arena 与两种继承复用尾界。首个 owned service 用公开 SDK 写入并关闭 3/3/3 新 ledger，恢复目标自身的 Bookie 控制、ALLOC 和实际 DATA 均发生变化。正常关盘后，普通入口拒绝该图。新 owned service、新 ZooKeeper 会话和新 SDK 在同一 JVM 冷启。关闭两个 survivor 后仅从恢复目标读回两个原 ledger 和新 ledger 的 payload，并核对继承尾界。错同形 CLOSE UUID 在写入和注册前拒绝。注入第二个 Arena 写 OPEN 之前的故障后，首个 Arena 已 force 新 OPEN 并真实追加清理 CLOSE。后继拒绝该混合前缀，原文件无进一步改变。控制维护被实际拦在第一次镜像写入之前。最终同一 reactor 通过 5 项 socket、3 项 Bookie、46 项 Arena 和 4 项访问测试，Spotless 与 Checkstyle 通过。该次接续故障为注入，Linux、真实掉电和恢复后轮转未实测。回执位于 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-owned-continuation-parent-67acc422`。
+
 ### 单 DATA 文件的 CLOSED 重建准入
 
 基线 `e96bd97d6d`。原受控 publisher 的 PID、进程出生与注册 session 在其运行期间取得，等待进程实际退出。原三把锁下完整重放控制历史。仅支持一个已安装、fenced 且 normal-inactive 的 ledger，一个 DATA 文件和当前单 fragment `3/3/3` CLOSED。旧 target 仍是原成员，保留在原删除目标历史。原 Bookie 的唯一已应用 recovery grant 须与当前 native SELF intent、commit birth、完整 close scope 和本地 terminal 应用精确对应。旧准入要求 grant 列表为空的断言在真实非空 close 上失败，重放实际返回一条已关闭的 `[0,1]` SELF grant。其他已应用 grant、额外本地 context、MOVE、FREE、复用和删除状态拒绝。
