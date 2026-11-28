@@ -174,6 +174,18 @@ def inventory(scope_roots):
     return [entries[path] for path in sorted(entries)]
 
 
+def same_inventory(before, after, diagnostic_paths):
+    if len(before) != len(after):
+        return False
+    for old, current in zip(before, after):
+        if old == current:
+            continue
+        if (old["path"] not in diagnostic_paths or old["size"] > current["size"]
+                or dict(old, size=current["size"]) != current):
+            return False
+    return True
+
+
 class ProbeCleanupFailure(RuntimeError):
     pass
 
@@ -330,6 +342,11 @@ def probe(request, timeout, owned=None):
     observe_new = observed_manifest_roots if manifest else roots
     old_roots = roots(request["oldRoots"])
     new_roots = observe_new(request["newRoots"])
+    open_index_diagnostics = request.get("openIndexDiagnostics", False)
+    if not isinstance(open_index_diagnostics, bool) or open_index_diagnostics and not manifest:
+        raise ValueError("invalid manifest diagnostic scope")
+    diagnostic_paths = {os.path.join(root["path"], "LOG") for root in new_roots
+                        if open_index_diagnostics and root["kind"] == "INDEX"}
     for old in old_roots:
         for new in new_roots:
             shared = os.path.commonpath([old["path"], new["path"]])
@@ -404,7 +421,9 @@ def probe(request, timeout, owned=None):
                     if owned["cleanup_failure"] is None:
                         owned["cleanup_failure"] = str(failure)
     after = observe_new(request["newRoots"])
-    if after != new_roots or inventory(new_roots) != before_files or manifest and roots(request["oldRoots"]) != old_roots:
+    after_files = inventory(new_roots)
+    if (after != new_roots or not same_inventory(before_files, after_files, diagnostic_paths)
+            or manifest and roots(request["oldRoots"]) != old_roots):
         raise RuntimeError("scope root/file identity/mode/owner changed during the probe")
     new_ok = all(v[operation]["status"] == "ALLOWED" for v in new["roots"]
                  for operation in ("directoryRead", "createWriteSync"))
@@ -427,7 +446,7 @@ def probe(request, timeout, owned=None):
             "interpreter": sys.executable, "oldCommand": command, "oldChildExitCode": child.returncode,
             "oldChildElapsedNanos": time.monotonic_ns() - started,
             "newActor": new, "oldActor": old, "oldRoots": old_roots, "newRoots": new_roots,
-            "existingFiles": before_files, "maxExistingFiles": MAX_INVENTORY,
+            "existingFiles": after_files, "maxExistingFiles": MAX_INVENTORY,
             "oldCredentialAccessToNewScope": "NONE" if old_denied else "UNPROVEN",
             "newCredentialAccessToNewScope": "READ_WRITE" if new_ok else "UNPROVEN",
             "authority": "ACCESS_SNAPSHOT_ONLY",
@@ -435,6 +454,8 @@ def probe(request, timeout, owned=None):
     if manifest:
         receipt["scope"] = scope
         receipt["requiredWrites"] = required_writes
+        if open_index_diagnostics:
+            receipt["openIndexDiagnostics"] = True
     return receipt
 
 

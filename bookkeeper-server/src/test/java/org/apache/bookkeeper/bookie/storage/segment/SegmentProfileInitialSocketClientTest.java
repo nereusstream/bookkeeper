@@ -19770,12 +19770,35 @@ public class SegmentProfileInitialSocketClientTest {
         observeManifestNativeClosedCohort(ManifestClosedAudit.WRITER_BIND_PARTIAL);
     }
 
+    @Test
+    public void ownedManifestContinuesConsumedHistoryThroughPublicSdkAndHealthyRestart() throws Exception {
+        observeManifestNativeClosedCohort(ManifestClosedAudit.OWNED_CONTINUATION);
+    }
+
+    @Test
+    public void ownedManifestDoesNotReissueAPartialContinuationEpoch() throws Exception {
+        observeManifestNativeClosedCohort(ManifestClosedAudit.OWNED_CONTINUATION_PARTIAL);
+    }
+
     private enum ManifestClosedAudit {
         OPEN, NATIVE, DATA, SOURCES, ADMISSION, ADMISSION_DELETE, ADMISSION_SOURCE, PREPARATION, PREPARATION_FORCE,
         READY, READY_SOURCE, SWITCH_PREFIX, SWITCH_DATA, SWITCH_RACE, SETTLE, SETTLE_ROTATE, SETTLE_ROTATE_REUSE,
         FIRST_OPEN_FACTS, FIRST_OPEN_WRITE, FIRST_OPEN_READ_OWNER,
         WRITER_CONSUME, WRITER_CONSUME_DELETE, WRITER_CONSUME_UNKNOWN,
-        WRITER_BIND_REUSE, WRITER_BIND_RACE, WRITER_BIND_PARTIAL
+        WRITER_BIND_REUSE, WRITER_BIND_RACE, WRITER_BIND_PARTIAL, OWNED_CONTINUATION, OWNED_CONTINUATION_PARTIAL;
+
+        boolean continuesWriter() {
+            return this == OWNED_CONTINUATION || this == OWNED_CONTINUATION_PARTIAL;
+        }
+
+        boolean usesReusedTailFixtures() {
+            return this == SETTLE_ROTATE_REUSE || this == WRITER_BIND_REUSE || this == OWNED_CONTINUATION;
+        }
+
+        boolean bindsWriter() {
+            return this == WRITER_BIND_REUSE || this == WRITER_BIND_RACE || this == WRITER_BIND_PARTIAL
+                    || continuesWriter();
+        }
     }
 
     private record ManifestSwitchNative(ManifestRequirements required, ZKProfileReservationStore reservations,
@@ -19790,10 +19813,8 @@ public class SegmentProfileInitialSocketClientTest {
         boolean closeEmpty = audit != ManifestClosedAudit.OPEN;
         boolean preparation = audit == ManifestClosedAudit.PREPARATION
                 || audit == ManifestClosedAudit.PREPARATION_FORCE;
-        boolean reused = audit == ManifestClosedAudit.SETTLE_ROTATE_REUSE
-                || audit == ManifestClosedAudit.WRITER_BIND_REUSE;
-        boolean bind = audit == ManifestClosedAudit.WRITER_BIND_REUSE
-                || audit == ManifestClosedAudit.WRITER_BIND_RACE || audit == ManifestClosedAudit.WRITER_BIND_PARTIAL;
+        boolean reused = audit.usesReusedTailFixtures();
+        boolean bind = audit.bindsWriter();
         boolean firstOpen = audit == ManifestClosedAudit.FIRST_OPEN_FACTS;
         boolean writeFirstOpen = audit == ManifestClosedAudit.FIRST_OPEN_WRITE;
 
@@ -19831,8 +19852,11 @@ public class SegmentProfileInitialSocketClientTest {
                     2, 2, List.of(1, 2), 2);
             var source = required.source().sourceIdentity();
             int peerEntries = reused ? 1024 : 16;
-            try (var second = publicProfileSingleArenaPeer(fixture, 1, peerEntries);
-                    var third = publicProfileSingleArenaPeer(fixture, 2, peerEntries);
+            // Two full old allocations plus one new foreground allocation must leave the maintenance reserve.
+            long peerBytes = audit == ManifestClosedAudit.OWNED_CONTINUATION ? 5L * 1024 * 1024
+                    : reused ? 4L * 1024 * 1024 : 0;
+            try (var second = publicProfileSingleArenaPeer(fixture, 1, peerEntries, peerBytes);
+                    var third = publicProfileSingleArenaPeer(fixture, 2, peerEntries, peerBytes);
                     var sdk = sdk(fixture);
                     var mutationClient = admission ? new ManifestAdmissionZk(
                             fixture.cluster.getZooKeeperConnectString(), new ZooKeeperWatcherBase(10000, false),
@@ -19947,7 +19971,9 @@ public class SegmentProfileInitialSocketClientTest {
                             var receipt = assertManifestReady(fixture, layout, manager, third, imageBudget, rows,
                                     maximumEntries, timeout, transports, publisher, mutationClient, audit, before);
                             if (switching) {
-                                third.service.close();
+                                if (!audit.continuesWriter()) {
+                                    third.service.close();
+                                }
                                 if (settle) {
                                     var firstOpenFixture = firstOpen || writeFirstOpen || readOwner || consume || bind
                                             ? firstOpenFixture(fixture, layout, access, source, metadata, sdk,
@@ -19965,6 +19991,10 @@ public class SegmentProfileInitialSocketClientTest {
                                                     contexts.get(0), audit) : null;
                                     assertManifestSettlement(layout, rows, receipt, switchNative, publisher,
                                             rotate, reused, firstOpenFixture, writeFirstOpen, readFixture, consumption);
+                                    if (audit.continuesWriter()) {
+                                        assertOwnedManifestContinuation(fixture, layout, firstOpenFixture, root,
+                                                receipt, sdk, pool, registry, second, third, audit);
+                                    }
                                 } else {
                                     assertManifestDataSwitch(fixture, layout, rows, receipt, switchNative, publisher,
                                             plainPublisher, audit == ManifestClosedAudit.SWITCH_RACE, () -> {
@@ -20079,8 +20109,7 @@ public class SegmentProfileInitialSocketClientTest {
             var caller = new Thread(result, "manifest-image-ready");
             caller.start();
             try {
-                boolean reused = audit == ManifestClosedAudit.SETTLE_ROTATE_REUSE
-                        || audit == ManifestClosedAudit.WRITER_BIND_REUSE;
+                boolean reused = audit.usesReusedTailFixtures();
                 var submit = zk.readyBeforeServer.get(reused ? 45 : 10, TimeUnit.SECONDS);
                 var activeStat = new Stat();
                 byte[] active = fixture.zk.getData(holder, false, activeStat);
@@ -20420,9 +20449,7 @@ public class SegmentProfileInitialSocketClientTest {
                         target, reused);
             }
         }
-        if (consumption != null && (consumption.audit() == ManifestClosedAudit.WRITER_BIND_REUSE
-                || consumption.audit() == ManifestClosedAudit.WRITER_BIND_RACE
-                || consumption.audit() == ManifestClosedAudit.WRITER_BIND_PARTIAL)) {
+        if (consumption != null && consumption.audit().bindsWriter()) {
             assertBoundManifestWriters(layout, rows, ready, nativeState, publisher, stages, firstOpen, consumption);
         } else if (consumption != null) {
             assertManifestWriterConsumption(layout, rows, ready, nativeState, publisher, stages,
@@ -20449,7 +20476,7 @@ public class SegmentProfileInitialSocketClientTest {
         long bytes = ManifestSegmentStorage.manifestFirstOpenDataReadBytes(manifest);
         var budget = manifestFirstOpenBudget(layout, rows, true,
                 ManifestSegmentStorage.manifestWriterConsumptionControlBytes());
-        boolean reused = bound.audit() == ManifestClosedAudit.WRITER_BIND_REUSE;
+        boolean reused = bound.audit().usesReusedTailFixtures();
         boolean race = bound.audit() == ManifestClosedAudit.WRITER_BIND_RACE;
         boolean partial = bound.audit() == ManifestClosedAudit.WRITER_BIND_PARTIAL;
         try (var opener = layout.owner(budget)) {
@@ -20609,6 +20636,221 @@ public class SegmentProfileInitialSocketClientTest {
         assertNull(nativeState.registry().readPeer(manifest.bookieId().toString()).peer());
         assertEquals(1, bound.client().consumptionSubmissions.get());
         assertEquals(after, manifestPlacementSnapshot(layout, stages));
+    }
+
+    private void assertOwnedManifestContinuation(Fixture fixture, ManifestWireLayout layout,
+            ManifestFirstOpenFixture firstOpen, String requirementsRoot, ProfileManifestClosedReady.Receipt ready,
+            BookKeeper sdk, ProfileRecoveryPeerPool pool, ZKProfileRegistrationStore registry, ServiceEpisode second,
+            ServiceEpisode third, ManifestClosedAudit audit) throws Exception {
+        var admitted = ready.admitted().admission();
+        var manifest = layout.manifest();
+        int rows = 64;
+        long bytes = ManifestSegmentStorage.manifestFirstOpenDataReadBytes(manifest);
+        var recovery = new ManifestSegmentStorage.RecoveryStartup(admitted.scope(), admitted.operation(),
+                firstOpen.probe(), rows, bytes);
+        var cuts = new ArrayList<SegmentArenaControlLog.Inspection>();
+        var journals = new ArrayList<Path>();
+        var sizes = new ArrayList<Long>();
+        for (int ordinal = 0; ordinal < manifest.arenas().size(); ordinal++) {
+            var config = manifest.arenaConfig(layout.runtime(), ordinal);
+            var identity = SegmentFileHeader.forArena(manifest, ordinal);
+            var cut = SegmentArenaControlLog.inspect(config, identity, layout.limits().controlLogBytes());
+            cuts.add(cut);
+            Path journal = cut.physicalGeneration() == 1 ? config.directory().resolve("arena-control")
+                    : SegmentControlRotation.path(config, SegmentControlFormat.Owner.ARENA, cut.physicalGeneration());
+            journals.add(journal);
+            sizes.add(Files.size(journal));
+        }
+        var address = new InetSocketAddress("127.0.0.1", 0);
+        if (audit == ManifestClosedAudit.OWNED_CONTINUATION_PARTIAL) {
+            var io = new SegmentFileIo(Integer.MAX_VALUE, 2, -1, false);
+            var interrupted = new ManifestSegmentStorage.RecoveryStartup(admitted.scope(), admitted.operation(),
+                    firstOpen.probe(), rows, bytes, io);
+            try (var partial = configuredManifestContinuation(fixture, layout, requirementsRoot, firstOpen.policy(),
+                    interrupted, address, 3)) {
+                var failure = assertThrows(IOException.class, partial::start);
+                assertTrue(failure.toString(), failure.getMessage().contains("Injected"));
+            }
+            assertEquals(3, io.writes);
+            assertEquals(2, io.forces);
+            assertEquals(sizes.get(0).longValue() + 320, Files.size(journals.get(0)));
+            for (int i = 1; i < journals.size(); i++) {
+                assertEquals(sizes.get(i).longValue(), Files.size(journals.get(i)));
+            }
+            var frame = ByteBuffer.wrap(Files.readAllBytes(journals.get(0)),
+                    Math.toIntExact(sizes.get(0)), 160).slice();
+            var opened = SegmentControlParser.parse(frame, SegmentControlFormat.Owner.ARENA,
+                    new Generation(cuts.get(0).physicalGeneration()), cuts.get(0).appliedSequence() + 1);
+            assertEquals(2, opened.body().getInt(4));
+            assertEquals(8, opened.operationId().version());
+            assertEquals(cuts.get(0).sessionEpoch() + 1, opened.operationGeneration().value());
+            var after = manifestTreeDigests(layout);
+            try (var refused = configuredManifestContinuation(fixture, layout, requirementsRoot, firstOpen.policy(),
+                    recovery, address, 3)) {
+                var failure = assertThrows(IOException.class, refused::start);
+                assertTrue(failure.toString(), failure.getMessage().contains("mixed successor epoch"));
+            }
+            assertEquals(after, manifestTreeDigests(layout));
+            assertNull(registry.readPeer(manifest.bookieId().toString()).peer());
+            return;
+        }
+        assertManifestContinuationRefusesWrongClose(fixture, layout, firstOpen, requirementsRoot, recovery, registry,
+                address, journals.get(0), cuts.get(0));
+        // This fixed shard maps to the four-MiB Arena, with a full old extent and room for a new one.
+        byte[] payload = bytes(41, 49);
+        var request = publicCreateRequest(fixture, 49);
+        var context = publicProfileCreateContext(request);
+        var scoped = new HashSet<>(fixture.retainedReadContexts);
+        scoped.add(context);
+        fixture.retainedReadContexts = Set.copyOf(scoped);
+        var beforeData = manifestDataDigests(layout);
+        long session;
+        int shard = SegmentOwnerLoop.shardFor(context.ledgerId(), manifest.shardArenas().size());
+        int ordinal = manifest.arenaForShard(shard);
+        try (var active = configuredManifestContinuation(fixture, layout, requirementsRoot, firstOpen.policy(),
+                recovery, address, 3)) {
+            address = active.start();
+            session = manifestContinuationSession(active);
+            assertRegisteredManifest(registry, manifest.bookieId().toString(), address, 3, session);
+            var storage = manifestField(active, "storage", ManifestSegmentStorage.class);
+            var bookie = manifestField(storage, "bookie", SegmentBookieControlLog.class);
+            assertEquals(admitted.bookie().cut(), bookie.appliedThrough());
+            assertEquals(beforeData, manifestDataDigests(layout));
+            for (int i = 0; i < journals.size(); i++) {
+                var arena = manifestMember(storage, i, "arena", SegmentArenaControlLog.class);
+                assertEquals(cuts.get(i).appliedSequence() + 1, arena.appliedThrough());
+                assertEquals(cuts.get(i).sessionEpoch() + 1, arena.dataSessionEpoch());
+            }
+            var arena = manifestMember(storage, ordinal, "arena", SegmentArenaControlLog.class);
+            var logs = manifestTreeDigests(layout);
+            var destructiveIo = new SegmentFileIo();
+            assertThrows(IOException.class, () -> arena.checkpoint(destructiveIo));
+            assertThrows(IOException.class, () -> arena.rotate(destructiveIo));
+            assertThrows(IOException.class, () -> bookie.checkpoint(destructiveIo));
+            assertThrows(IOException.class, () -> bookie.rotate(destructiveIo));
+            assertEquals(0, destructiveIo.writes);
+            assertEquals(logs, manifestTreeDigests(layout));
+            writeClosedPublicProfileLedger(sdk, request, payload);
+            assertOwnedManifestRoute(storage, layout, context, shard);
+            assertTrue(bookie.appliedThrough() > admitted.bookie().cut());
+            assertTrue(arena.appliedThrough() > cuts.get(ordinal).appliedSequence() + 1);
+            assertFalse(arena.permitsAllocationAppend(admitted.arenas().get(ordinal).control().cut()));
+            var newGrant = arena.latestAllocationForShard(shard).orElseThrow();
+            var newAddress = new SegmentBatchFormat.Address(newGrant.file(), newGrant.ownerShard(),
+                    newGrant.allocationId(), new Generation(newGrant.generation()), newGrant.ownerGeneration(),
+                    newGrant.streamFirstSequence(), newGrant.offset());
+            assertTrue(arena.appliedAllocationOrder(newAddress) > cuts.get(ordinal).appliedSequence());
+            assertNotEquals(beforeData, manifestDataDigests(layout));
+            assertPublicProfilePayload(sdk, fixture, context.ledgerId(), payload);
+            assertPublicProfilePoolDrained(pool);
+        }
+        assertNull(registry.readPeer(manifest.bookieId().toString()).peer());
+        var closedFiles = manifestTreeDigests(layout);
+        try (var ordinary = layout.owner(manifestWireBudget(layout.capacity()))) {
+            assertThrows(IOException.class, ordinary::restart);
+        }
+        assertEquals(closedFiles, manifestTreeDigests(layout));
+        var watcher = new ZooKeeperWatcherBase(10000, false);
+        try (var client = new ZooKeeper(fixture.cluster.getZooKeeperConnectString(), 10000, watcher);
+                var coldSdk = sdk(fixture);
+                var active = configuredManifestContinuation(fixture, layout, requirementsRoot, firstOpen.policy(),
+                        recovery, address, 4)) {
+            watcher.waitForConnection();
+            long reopenedSession;
+            assertEquals(address, active.start());
+            reopenedSession = manifestContinuationSession(active);
+            assertNotEquals(session, reopenedSession);
+            var coldRegistry = new ZKProfileRegistrationStore(client, SOCKET_SERVICE_READINESS,
+                    ZooDefs.Ids.OPEN_ACL_UNSAFE, Duration.ofSeconds(5));
+            assertRegisteredManifest(coldRegistry, manifest.bookieId().toString(), address, 4, reopenedSession);
+            var coldMetadata = new ProfileLedgerMetadataStore(client, (AbstractZkLedgerManager) fixture.manager,
+                    ZooDefs.Ids.OPEN_ACL_UNSAFE, Duration.ofSeconds(5));
+            var coldReservations = new ZKProfileReservationStore(client, "/socket-initial", ZooDefs.Ids.OPEN_ACL_UNSAFE,
+                    Duration.ofSeconds(5));
+            var coldPool = publicProfilePeerPool(fixture, coldRegistry);
+            coldSdk.enableProfile(new ProfileInitialLifecycleCoordinator(coldReservations, coldMetadata,
+                    VALIDATOR, fixture.cold), new ProfileRecoveryCoordinator(coldReservations, coldMetadata,
+                    fixture.cold), VALIDATOR, coldPool, 4);
+            var storage = manifestField(active, "storage", ManifestSegmentStorage.class);
+            for (int i = 0; i < 2; i++) {
+                var arena = manifestMember(storage, i, "arena", SegmentArenaControlLog.class);
+                var inherited = arena.currentReusedAllocations().get(0);
+                var extent = arena.reusedExtent(inherited.file(), inherited.offset()).orElseThrow();
+                assertEquals(extent.usedEnd(), extent.end());
+                var mode = admitted.arenas().get(i).mode();
+                var expected = mode == ProfileClosedReconstruction.HistoryMode.FULLY_SEALED_REUSE
+                        ? SegmentArenaControlLog.TailSource.HEALTHY_CLOSE
+                        : SegmentArenaControlLog.TailSource.RECONSTRUCTION;
+                assertEquals(expected, extent.source());
+                assertEquals(cuts.get(i).sessionEpoch() + 2, arena.dataSessionEpoch());
+            }
+            second.service.close();
+            third.service.close();
+            for (int survivor = 1; survivor < 3; survivor++) {
+                assertNull(coldRegistry.readPeer(fixture.identities.get(survivor).bookieId().toString()).peer());
+            }
+            assertPublicProfilePayload(coldSdk, fixture, 44, bytes(900, 7));
+            assertPublicProfilePayload(coldSdk, fixture, 45, bytes(900, 7));
+            assertPublicProfilePayload(coldSdk, fixture, context.ledgerId(), payload);
+            assertPublicProfilePoolDrained(coldPool);
+        }
+        assertNull(registry.readPeer(manifest.bookieId().toString()).peer());
+    }
+
+    private static void assertManifestContinuationRefusesWrongClose(Fixture fixture, ManifestWireLayout layout,
+            ManifestFirstOpenFixture firstOpen, String requirementsRoot,
+            ManifestSegmentStorage.RecoveryStartup recovery, ZKProfileRegistrationStore registry,
+            InetSocketAddress address, Path journal, SegmentArenaControlLog.Inspection cut) throws Exception {
+        byte[] original = Files.readAllBytes(journal);
+        int offset = original.length - 192; // Existing reused-tail v2 CLOSE with one allocation.
+        var frame = ByteBuffer.wrap(original, offset, 192).slice();
+        var physical = new Generation(cut.physicalGeneration());
+        var close = SegmentControlParser.parse(frame, SegmentControlFormat.Owner.ARENA, physical,
+                cut.appliedSequence());
+        assertEquals(3, close.body().getInt(4));
+        var wrong = new UUID(close.operationId().getMostSignificantBits() ^ (1L << 48),
+                close.operationId().getLeastSignificantBits());
+        try {
+            writeManifestSettlementFrame(journal, offset, SegmentControlFormat.encode(close.type(), physical,
+                    cut.appliedSequence(), wrong, close.operationGeneration(), close.expectedGeneration(),
+                    close.body()));
+            var attempted = manifestTreeDigests(layout);
+            try (var owner = configuredManifestContinuation(fixture, layout, requirementsRoot, firstOpen.policy(),
+                    recovery, address, 3)) {
+                var refused = assertThrows(IOException.class, owner::start);
+                assertTrue(refused.toString(), refused.getMessage().contains("actual UWMC and OPEN predecessor"));
+            }
+            assertEquals(attempted, manifestTreeDigests(layout));
+            assertNull(registry.readPeer(layout.manifest().bookieId().toString()).peer());
+        } finally {
+            writeManifestSettlementFrame(journal, offset, ByteBuffer.wrap(original, offset, 192).slice());
+        }
+    }
+
+    private static long manifestContinuationSession(SegmentManifestResourceService service) throws Exception {
+        var resources = manifestField(service, "resources", SegmentProfileOwnedResources.class);
+        return manifestField(resources, "zk", ZooKeeper.class).getSessionId();
+    }
+
+    private static SegmentManifestResourceService configuredManifestContinuation(Fixture fixture,
+            ManifestWireLayout layout, String requirementsRoot, SegmentManifestStartupPolicy policy,
+            ManifestSegmentStorage.RecoveryStartup startup, InetSocketAddress address, long generation)
+            throws Exception {
+        var configuration = new ServerConfiguration();
+        configureOwnedProfileService(configuration, fixture.cluster.getZooKeeperConnectString());
+        applyManifestExecutionConfiguration(configuration, layout);
+        var options = new SegmentProfileOwnedResources.ResourceSettings(requirementsRoot, SOCKET_SERVICE_READINESS,
+                "/socket-initial", ZooDefs.Ids.OPEN_ACL_UNSAFE, "ledger-profile", 8, Duration.ofSeconds(40),
+                Duration.ofMillis(50), 2, 4, 64);
+        var budget = manifestWireBudget(ManifestSegmentStorage.manifestContinuationCapacity(
+                layout.capacity(), layout.manifest(), startup.maximumRows()));
+        var control = fixture.controlConfigs.get(0);
+        var read = new SegmentProfileReadConfig((caller, query) -> fixture.permitsReadContext(query.context()),
+                (caller, query) -> fixture.permitsReadContext(query.context()));
+        return SegmentManifestResourceService.fromRecoveryConfiguration(configuration,
+                new SecretKeySpec(bytes(32, 7), "AES"), VALIDATOR, policy, startup, options, budget,
+                new SegmentProfileListener.Settings(131072, 64, "socket-test", generation),
+                address, control.staticAuthorizer(), control.exactAuthorizer(), read, new Generation(1), List.of(1));
     }
 
     private static void consumeForManifestBinding(ManifestSegmentStorage owner, ManifestAdmissionZk client,
@@ -23687,9 +23929,14 @@ public class SegmentProfileInitialSocketClientTest {
 
     private ServiceEpisode publicProfileSingleArenaPeer(Fixture fixture, int target, int indexedEntries)
             throws Exception {
+        return publicProfileSingleArenaPeer(fixture, target, indexedEntries,
+                indexedEntries == 16 ? 0 : 4L * 1024 * 1024);
+    }
+
+    private ServiceEpisode publicProfileSingleArenaPeer(Fixture fixture, int target, int indexedEntries,
+            long minimumBytes) throws Exception {
         var original = files(fixture.nodes.get(target)).config();
-        long bytes = indexedEntries == 16 ? original.bytesPerFile()
-                : Math.max(original.bytesPerFile(), 4L * 1024 * 1024);
+        long bytes = Math.max(original.bytesPerFile(), minimumBytes);
         var config = new IsolatedSegmentConfig(temporary.newFolder().toPath().resolve("sdk-single-arena"),
                 1, 1, 1, bytes, 4096, 1024, 16, "FILE_CHANNEL", "OFF", "SYSTEM", "PARK");
         var policy = servicePolicy(config, fixture.identities.get(target), 1);

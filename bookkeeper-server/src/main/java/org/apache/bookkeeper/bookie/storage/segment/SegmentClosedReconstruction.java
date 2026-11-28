@@ -30,6 +30,7 @@ import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -1083,11 +1084,16 @@ public final class SegmentClosedReconstruction {
     }
 
     private static String hash(java.nio.channels.FileChannel file, long length, ByteBuffer buffer,
-            SegmentDataRecovery.AuditCheckpoint checkpoint) throws Exception {
+            SegmentDataRecovery.AuditCheckpoint checkpoint) throws IOException {
         if (file.size() != length) {
             throw new IOException("Reconstruction file length differs from its native binding");
         }
-        var digest = MessageDigest.getInstance("SHA-256");
+        MessageDigest digest;
+        try {
+            digest = MessageDigest.getInstance("SHA-256");
+        } catch (NoSuchAlgorithmException unsupported) {
+            throw new IllegalStateException(unsupported);
+        }
         for (long offset = 0; offset < length;) {
             checkpoint.check();
             int count = (int) Math.min(buffer.capacity(), length - offset);
@@ -1341,7 +1347,13 @@ public final class SegmentClosedReconstruction {
 
     static void verifyImage(SegmentOwnedFiles files, NativeIO nativeIo, IsolatedSegmentConfig config,
             SegmentFileHeader identity, Path path, ProfileClosedReconstruction.FileImage row, ByteBuffer buffer,
-            SegmentDataRecovery.AuditCheckpoint checkpoint) throws Exception {
+            SegmentDataRecovery.AuditCheckpoint checkpoint) throws IOException {
+        verifyImage(files, nativeIo, config, identity, path, row, buffer, checkpoint, true);
+    }
+
+    static void verifyImage(SegmentOwnedFiles files, NativeIO nativeIo, IsolatedSegmentConfig config,
+            SegmentFileHeader identity, Path path, ProfileClosedReconstruction.FileImage row, ByteBuffer buffer,
+            SegmentDataRecovery.AuditCheckpoint checkpoint, boolean exactBytes) throws IOException {
         checkpoint.check();
         var image = row.image();
         if (!requireOriginalFile(path, image.length()).equals(image.object())) {
@@ -1349,7 +1361,7 @@ public final class SegmentClosedReconstruction {
         }
         try (var file = SegmentOwnedFiles.openRegularReadOnly(files, path)) {
             if (!files.fileIdentity(file, nativeIo).equals(image.object())
-                    || !image.sha256().equals(hash(file, image.length(), buffer, checkpoint))) {
+                    || exactBytes && !image.sha256().equals(hash(file, image.length(), buffer, checkpoint))) {
                 throw new IOException("Reconstruction object does not match the exact READY image");
             }
             ByteBuffer header = ByteBuffer.allocate(config.alignment());

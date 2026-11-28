@@ -114,7 +114,7 @@ final class SegmentManifestAccessObservation {
 
     private record Request(SegmentArenaManifest manifest, IsolatedSegmentConfig runtime, OldScope old, long newUid,
             Set<Path> requiredWrites, List<Map<String, String>> expected, Map<String, String> scope, String nonce,
-            List<String> writable) { }
+            List<String> writable, boolean openIndexes) { }
 
     private final ManifestIdentity manifestIdentity;
     private final OldScope oldScope;
@@ -141,6 +141,12 @@ final class SegmentManifestAccessObservation {
     static Probe startProbe(SegmentArenaManifest manifest, IsolatedSegmentConfig runtime,
             OldScope old, long newUid, Path script, Set<Path> requiredWrites, Duration timeout)
             throws IOException {
+        return startProbe(manifest, runtime, old, newUid, script, requiredWrites, timeout, false);
+    }
+
+    static Probe startProbe(SegmentArenaManifest manifest, IsolatedSegmentConfig runtime,
+            OldScope old, long newUid, Path script, Set<Path> requiredWrites, Duration timeout, boolean openIndexes)
+            throws IOException {
         if (newUid < 0 || newUid > 0xffff_ffffL || old.uid() == newUid
                 || old.bookieId().equals(manifest.bookieId().toString())
                 || timeout.compareTo(Duration.ofSeconds(1)) < 0 || timeout.compareTo(Duration.ofMinutes(1)) > 0) {
@@ -152,13 +158,17 @@ final class SegmentManifestAccessObservation {
                 "manifestIdentity", HexFormat.of().formatHex(manifest.identity().value()));
         String nonce = UUID.randomUUID().toString().replace("-", "");
         var writable = requiredWrites.stream().map(Path::toString).sorted(PATH_ORDER).toList();
-        byte[] input = JSON.writeValueAsBytes(Map.of("schema", SCHEMA, "scope", scope, "nonce", nonce,
+        var fields = new HashMap<String, Object>(Map.of("schema", SCHEMA, "scope", scope, "nonce", nonce,
                 "oldUser", old.user(), "oldRoots", old.roots(), "newRoots", expected, "requiredWrites", writable));
+        if (openIndexes) {
+            fields.put("openIndexDiagnostics", true);
+        }
+        byte[] input = JSON.writeValueAsBytes(fields);
         if (input.length > MAX_INPUT) {
             throw new IOException("Manifest access request exceeds its bounded envelope");
         }
         var request = new Request(manifest, runtime, old, newUid, Set.copyOf(requiredWrites), expected,
-                scope, nonce, writable);
+                scope, nonce, writable, openIndexes);
         return new Probe(request, input, script, timeout);
     }
 
@@ -175,7 +185,9 @@ final class SegmentManifestAccessObservation {
                 || !"NOT_VERIFIED".equals(reply.path("oldServiceDisposition").asText())
                 || !nonce.equals(reply.path("nonce").asText()) || number(reply, "oldChildExitCode") != 0
                 || !JSON.valueToTree(request.scope()).equals(reply.path("scope"))
-                || !JSON.valueToTree(request.writable()).equals(reply.path("requiredWrites"))) {
+                || !JSON.valueToTree(request.writable()).equals(reply.path("requiredWrites"))
+                || (request.openIndexes() ? !reply.path("openIndexDiagnostics").equals(JSON.valueToTree(true))
+                        : reply.has("openIndexDiagnostics"))) {
             throw new IOException("Probe result does not bind the original manifest access request");
         }
         var roots = new HashMap<Path, Identity>();
@@ -206,7 +218,7 @@ final class SegmentManifestAccessObservation {
         }
         var result = new SegmentManifestAccessObservation(manifest.identity(), old, request.newUid(), expected,
                 roots, files, requiredWrites, JSON.writeValueAsBytes(reply));
-        result.requireCurrent(manifest, request.runtime(), requiredWrites);
+        result.requireCurrent(manifest, request.runtime(), requiredWrites, Map.of(), request.openIndexes());
         return result;
     }
 
@@ -485,6 +497,17 @@ final class SegmentManifestAccessObservation {
 
     void requireCurrentAfterJournalAppends(SegmentArenaManifest manifest, IsolatedSegmentConfig runtime,
             Set<Path> writes, Map<Path, Long> growth) throws IOException {
+        requireCurrent(manifest, runtime, writes, growth, false);
+    }
+
+    /** An open rebuildable index can append native diagnostics while owned DATA and controls are rechecked. */
+    void requireCurrentWithOpenIndexes(SegmentArenaManifest manifest, IsolatedSegmentConfig runtime,
+            Set<Path> writes) throws IOException {
+        requireCurrent(manifest, runtime, writes, Map.of(), true);
+    }
+
+    private void requireCurrent(SegmentArenaManifest manifest, IsolatedSegmentConfig runtime,
+            Set<Path> writes, Map<Path, Long> growth, boolean openIndexes) throws IOException {
         if (!manifestIdentity.equals(manifest.identity()) || !expectedRoots.equals(expectedRoots(manifest, runtime))
                 || !requiredWrites.equals(writes)) {
             throw new IOException("Access observation does not belong to this complete manifest and file use");
@@ -519,7 +542,13 @@ final class SegmentManifestAccessObservation {
                             expected = new Identity(expected.device(), expected.inode(), expected.uid(), expected.gid(),
                                     expected.mode(), Math.addExact(expected.size(), appended));
                         }
-                        if (expected == null || !expected.equals(Identity.current(path, false)) || !seen.add(path)) {
+                        var current = Identity.current(path, false);
+                        if (expected != null && openIndexes && current.size() > expected.size()
+                                && diagnosticLog(manifest, runtime, path)) {
+                            expected = new Identity(expected.device(), expected.inode(), expected.uid(), expected.gid(),
+                                    expected.mode(), current.size());
+                        }
+                        if (expected == null || !expected.equals(current) || !seen.add(path)) {
                             throw new IOException("Observed manifest file inventory changed: " + path);
                         }
                     }
@@ -587,6 +616,18 @@ final class SegmentManifestAccessObservation {
             result.put(path, HexFormat.of().formatHex(digest.digest()));
         }
         return result;
+    }
+
+    private static boolean diagnosticLog(SegmentArenaManifest manifest, IsolatedSegmentConfig runtime, Path path) {
+        if (!path.getFileName().toString().equals("LOG")) {
+            return false;
+        }
+        for (int i = 0; i < manifest.arenas().size(); i++) {
+            if (SegmentDerivedIndex.directory(manifest.arenaConfig(runtime, i)).resolve("LOG").equals(path)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static boolean nativeIndexFile(SegmentArenaManifest manifest, IsolatedSegmentConfig runtime, Path path) {

@@ -240,8 +240,8 @@ public final class SegmentProfileOwnedResources {
     }
 
     ManifestEnvironment openManifest(SegmentManifestStartupPolicy policy, IsolatedSegmentConfig runtime,
-            SegmentManifestAccessObservation access, Generation capabilities, List<Integer> hints)
-            throws IOException, InterruptedException {
+            SegmentManifestAccessObservation access, Generation capabilities, List<Integer> hints,
+            ManifestSegmentStorage.RecoveryStartup recovery) throws IOException, InterruptedException {
         if (settings != null) {
             throw new IllegalStateException("Manifest requires its own resource settings and owned TLS");
         }
@@ -254,7 +254,8 @@ public final class SegmentProfileOwnedResources {
         var preflight = policy.preflight(runtime, connected.requirements(), source, connected.source());
         var startup = new SegmentManifestOwnedService.Startup(preflight, access, connected.metadata(),
                 connected.persistent(), connected.publisher(), connected.watcher(), resources.domain(), scheduler,
-                cold, resources.maxEvents(), resources.timeout(), resources.pollInterval(), capabilities, hints);
+                cold, resources.maxEvents(), resources.timeout(), resources.pollInterval(), capabilities, hints,
+                recovery);
         return new ManifestEnvironment(startup, transport(connected, bookie, manifest.incarnation()));
     }
 

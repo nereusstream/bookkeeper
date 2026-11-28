@@ -131,11 +131,17 @@ record SegmentManifestStartupPolicy(ZKProfileStartupRequirementsStore.SourceIden
                 SegmentArenaManifest manifest, IsolatedSegmentConfig runtime,
                 SegmentManifestAccessObservation access, ProfileLedgerMetadataStore metadata, long deadline)
                 throws IOException {
+            access.requirePolicyScope(policy);
+            return requireCurrent(manifest, runtime, metadata, deadline);
+        }
+
+        ZKProfileReservationStore.RetainedG1DeleteReplay requireCurrent(
+                SegmentArenaManifest manifest, IsolatedSegmentConfig runtime,
+                ProfileLedgerMetadataStore metadata, long deadline) throws IOException {
             if (!policy.manifest().equals(manifest)
                     || !policy.roots().equals(SegmentManifestAccessObservation.expectedRoots(manifest, runtime))) {
                 throw new IOException("Preflight belongs to a different complete manifest");
             }
-            access.requirePolicyScope(policy);
             var target = new ProfileDeleteRecord.Target(manifest.bookieId().toString(), manifest.incarnation().value());
             if (!requirements.revalidateManifestSource(source, reservations, deadline)) {
                 throw new IOException("Original manifest requirements are no longer current");

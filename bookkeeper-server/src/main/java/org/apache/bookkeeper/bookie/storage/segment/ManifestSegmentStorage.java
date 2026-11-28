@@ -441,6 +441,40 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
 
     record StartupPreflightAttempt(RecoveryFactsAttempt recovery, CheckedStartup checked) { }
 
+    record RecoveryStartup(ProfileManifestClosedAdmission.Scope scope, UUID operation, Path probe,
+                           int maximumRows, long maximumDataReadBytes, SegmentFileIo arenaIo) {
+        RecoveryStartup(ProfileManifestClosedAdmission.Scope scope, UUID operation, Path probe,
+                int maximumRows, long maximumDataReadBytes) {
+            this(scope, operation, probe, maximumRows, maximumDataReadBytes, new SegmentFileIo());
+        }
+
+        RecoveryStartup {
+            Objects.requireNonNull(scope);
+            Objects.requireNonNull(operation);
+            Objects.requireNonNull(probe);
+            Objects.requireNonNull(arenaIo);
+        }
+    }
+
+    static final class ManifestRecovery {
+        private final ProfileManifestClosedReady.Receipt ready;
+        private final ProfileManifestWriterConsumption.Receipt consumed;
+
+        private ManifestRecovery(ProfileManifestClosedReady.Receipt ready,
+                ProfileManifestWriterConsumption.Receipt consumed) {
+            this.ready = ready;
+            this.consumed = consumed;
+        }
+
+        ProfileManifestClosedReady.Receipt ready() {
+            return ready;
+        }
+
+        ProfileManifestWriterConsumption.Receipt consumed() {
+            return consumed;
+        }
+    }
+
     private record RestartPlan(long bookieCut, List<SegmentArenaControlLog.ManifestRestart> arenas) { }
 
     record PreflightEpisode(SegmentManifestStartupPolicy.PreOpen preflight,
@@ -662,6 +696,22 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
         }
         var retained = preflight.requireCurrent(manifest, control, observed, metadata, deadline);
         start(true, observed, new PreflightEpisode(preflight, metadata, retained, deadline));
+    }
+
+    void restartConsumedManifest(SegmentManifestStartupPolicy.PreOpen preflight, RecoveryStartup startup,
+            ProfileLedgerMetadataStore metadata, ZKProfileRegistrationStore registry, long deadline)
+            throws IOException, InterruptedException {
+        requireSwitchScope(startup.scope());
+        long remaining = deadline - System.nanoTime();
+        if (remaining <= 0 || remaining > TimeUnit.MINUTES.toNanos(1)) {
+            throw new IOException("Manifest continuation requires a bounded remaining deadline");
+        }
+        if (startup.maximumDataReadBytes() < manifestFirstOpenDataReadBytes(manifest)) {
+            throw new IOException("Manifest continuation needs bounded full DATA verification");
+        }
+        preflight.reservations.requireManifestRecoveryClients(registry, metadata, preflight.requirements,
+                preflight.source, manifest.bookieId().toString());
+        start(true, null, new PreflightEpisode(preflight, metadata, null, deadline), startup, registry);
     }
 
     void requireOwnedTransport(SegmentProfileService.Transport transport, DiskChecker diskChecker) throws IOException {
@@ -1370,9 +1420,9 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
                 var rebuilt = prepareDormantReaders(ready, stages, placement, after, access, live,
                         readPreparation, deadline);
                 var writesAfter = manifestFirstOpenWrites(after);
-                var fresh = observeSettledAccess(policy, writesAfter, probe, deadline);
+                var fresh = observeSettledAccess(policy, writesAfter, probe, deadline, true);
                 fresh.requirePolicyScope(policy);
-                fresh.requireCurrent(manifest, control, writesAfter);
+                fresh.requireCurrentWithOpenIndexes(manifest, control, writesAfter);
                 var coverage = new HashSet<Path>();
                 for (int ordinal = 0; ordinal < members.size(); ordinal++) {
                     live.check();
@@ -1586,7 +1636,7 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
                     manifest.incarnation(), deadline);
             requirePreparedManifestRead(prepared, reader, deadline);
             var writes = manifestFirstOpenWrites(prepared.control());
-            var access = observeSettledAccess(prepared.policy(), writes, prepared.probe(), deadline);
+            var access = observeSettledAccess(prepared.policy(), writes, prepared.probe(), deadline, true);
             access.requirePolicyScope(prepared.policy());
             prepared.access().requireOnlyDerivedChanges(access, manifest, control, Set.of());
             String opens = verifyWriterConsumptionGraph(prepared, access, writes, maximumRows, deadline);
@@ -1594,7 +1644,7 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
             var receipt = prepared.publisher().consumeManifestWriter(attempt, prepared.metadata(), reservations);
             try {
                 requirePreparedManifestRead(prepared, reader, deadline);
-                var postAccess = observeSettledAccess(prepared.policy(), writes, prepared.probe(), deadline);
+                var postAccess = observeSettledAccess(prepared.policy(), writes, prepared.probe(), deadline, true);
                 postAccess.requirePolicyScope(prepared.policy());
                 access.requireOnlyDerivedChanges(postAccess, manifest, control, Set.of());
                 if (!opens.equals(verifyWriterConsumptionGraph(prepared, postAccess, writes, maximumRows, deadline))) {
@@ -1654,7 +1704,7 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
                     manifest.incarnation(), deadline);
             requirePreparedManifestRead(prepared, reader, deadline);
             var writes = manifestFirstOpenWrites(prepared.control());
-            var access = observeSettledAccess(prepared.policy(), writes, prepared.probe(), deadline);
+            var access = observeSettledAccess(prepared.policy(), writes, prepared.probe(), deadline, true);
             access.requirePolicyScope(prepared.policy());
             prepared.access().requireOnlyDerivedChanges(access, manifest, control, Set.of());
             if (!consumed.record().openVectorDigest().equals(
@@ -1778,7 +1828,7 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
         var buffer = ByteBuffer.allocate(SegmentClosedReconstruction.COPY_BYTES);
         SegmentDataRecovery.AuditCheckpoint live = () -> requireSwitchAuditLive(deadline);
         requireRecoveryPaths(prepared.paths(), deadline);
-        access.requireCurrent(manifest, control, writes);
+        access.requireCurrentWithOpenIndexes(manifest, control, writes);
         var placement = observeSwitchPlacements(ready, stages, new HashSet<>(prepared.paths()), nativeIo, buffer, live);
         requireInstalledSwitch(placement);
         var exact = inspectManifestSettlement(ready, prepared.paths(), stages, placement, maximumRows, deadline, true);
@@ -1802,7 +1852,7 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
             member.arena.writeManifestOpenCut(vector,
                     new ManifestFirstOpenPermit(ready, i, exact.arenas().get(i), access, live));
         }
-        access.requireCurrent(manifest, control, writes);
+        access.requireCurrentWithOpenIndexes(manifest, control, writes);
         requireRecoveryPaths(prepared.paths(), deadline);
         return manifestOpenDigest(vector);
     }
@@ -1914,6 +1964,11 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
 
     private SegmentManifestAccessObservation observeSettledAccess(SegmentManifestStartupPolicy policy,
             Set<Path> writes, Path probe, long deadline) throws IOException, InterruptedException {
+        return observeSettledAccess(policy, writes, probe, deadline, false);
+    }
+
+    private SegmentManifestAccessObservation observeSettledAccess(SegmentManifestStartupPolicy policy,
+            Set<Path> writes, Path probe, long deadline, boolean openIndexes) throws IOException, InterruptedException {
         SegmentManifestAccessObservation.Probe pending;
         synchronized (lifecycle) {
             requireRecoveryObservationLive(deadline);
@@ -1928,7 +1983,7 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
                 throw new IOException("Manifest first OPEN observation has no remaining access probe budget");
             }
             pending = SegmentManifestAccessObservation.startProbe(manifest, control, policy.oldScope(),
-                    policy.newUid(), probe, writes, Duration.ofNanos(remaining));
+                    policy.newUid(), probe, writes, Duration.ofNanos(remaining), openIndexes);
             accessProbe = pending;
         }
         requireRecoveryObservationLive(deadline);
@@ -2029,7 +2084,14 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
     private List<List<SegmentManifestSwitchPrefix.Phase>> observeSwitchPlacements(
             ProfileManifestClosedReady.Receipt ready, List<Path> stages, Set<FileIdentity> protectedObjects,
             NativeIOImpl nativeIo, ByteBuffer buffer, SegmentDataRecovery.AuditCheckpoint checkpoint)
-            throws Exception {
+            throws IOException {
+        return observeSwitchPlacements(ready, stages, protectedObjects, nativeIo, buffer, checkpoint, false);
+    }
+
+    private List<List<SegmentManifestSwitchPrefix.Phase>> observeSwitchPlacements(
+            ProfileManifestClosedReady.Receipt ready, List<Path> stages, Set<FileIdentity> protectedObjects,
+            NativeIOImpl nativeIo, ByteBuffer buffer, SegmentDataRecovery.AuditCheckpoint checkpoint,
+            boolean continued) throws IOException {
         var placements = new ArrayList<List<SegmentManifestSwitchPrefix.Phase>>(members.size());
         for (int i = 0; i < members.size(); i++) {
             var member = members.get(i);
@@ -2039,7 +2101,7 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
             var root = admitted.control().root();
             requireOriginalSwitchStage(member, nativeIo, stage, root, candidates.stage(), checkpoint);
             placements.add(SegmentManifestSwitchPrefix.inspectArena(member.config, member.identity, member.owned,
-                    nativeIo, stage, admitted, candidates, protectedObjects, buffer, checkpoint));
+                    nativeIo, stage, admitted, candidates, protectedObjects, buffer, checkpoint, continued));
             requireOriginalSwitchStage(member, nativeIo, stage, root, candidates.stage(), checkpoint);
         }
         SegmentManifestSwitchPrefix.requireGlobalOrder(placements);
@@ -2593,33 +2655,23 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
 
     private void start(boolean existing, SegmentManifestAccessObservation observed, PreflightEpisode preflight)
             throws IOException, InterruptedException {
+        start(existing, observed, preflight, null, null);
+    }
+
+    private void start(boolean existing, SegmentManifestAccessObservation observed, PreflightEpisode preflight,
+            RecoveryStartup recovery, ZKProfileRegistrationStore registry) throws IOException, InterruptedException {
         synchronized (lifecycle) {
             claimStartup();
             try {
-                reserveCapacity();
-                requireRoots(existing);
-                acquireGuards(existing);
-                RestartPlan restart = null;
-                if (existing) {
-                    Set<Path> writes = observed == null ? null : new HashSet<>();
-                    restart = preflightRestart(writes);
-                    if (observed != null) {
-                        observed.requireCurrent(manifest, control, writes);
-                    }
-                    requireRestartTime(preflight);
+                if (recovery == null) {
+                    prepareRegularStartup(existing, observed, preflight);
                 } else {
-                    SegmentBookieControlLog.formatManifestControl(control, bookieIdentity, bookieGuard, bookieFiles,
-                            new SegmentFileIo());
-                }
-                bookie = SegmentBookieControlLog.openManifestWhileLocked(control, bookieIdentity,
-                        limits.controlLogBytes(), key, validator, new SegmentFileIo(), bookieGuard, bookieFiles);
-                if (restart != null) {
-                    settleRestartSessions(restart, preflight);
+                    preflight = prepareContinuationStartup(preflight, recovery, registry);
                 }
                 for (Member member : members) {
-                    prepareMember(member, existing);
-                }
-                for (Member member : members) {
+                    if (recovery != null) {
+                        requireRestartTime(preflight);
+                    }
                     member.files.startSession(member.arena);
                 }
                 execution = SegmentExecutionGroup.prepareOff(control, settings);
@@ -2627,6 +2679,9 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
                 controls = new SegmentBookieControlDriver(execution.owner(0), execution.io(), bookie,
                         this::controlAdmission);
                 bootstrapShards();
+                if (recovery != null) {
+                    requireRestartTime(preflight);
+                }
                 synchronized (gate) {
                     if (stopping || !execution.accepting() || execution.hasFailedOwner()) {
                         throw new IOException("Manifest startup lost the complete local graph");
@@ -2650,6 +2705,203 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
                 }
                 throw failure;
             }
+        }
+    }
+
+    private void prepareRegularStartup(boolean existing, SegmentManifestAccessObservation observed,
+            PreflightEpisode preflight) throws IOException, InterruptedException {
+        reserveCapacity();
+        requireRoots(existing);
+        acquireGuards(existing);
+        RestartPlan restart = null;
+        if (existing) {
+            Set<Path> writes = observed == null ? null : new HashSet<>();
+            restart = preflightRestart(writes);
+            if (observed != null) {
+                observed.requireCurrent(manifest, control, writes);
+            }
+            requireRestartTime(preflight);
+        } else {
+            SegmentBookieControlLog.formatManifestControl(control, bookieIdentity, bookieGuard, bookieFiles,
+                    new SegmentFileIo());
+        }
+        bookie = SegmentBookieControlLog.openManifestWhileLocked(control, bookieIdentity,
+                limits.controlLogBytes(), key, validator, new SegmentFileIo(), bookieGuard, bookieFiles);
+        if (restart != null) {
+            settleRestartSessions(restart, preflight);
+        }
+        for (Member member : members) {
+            prepareMember(member, existing);
+        }
+    }
+
+    static Capacity manifestContinuationCapacity(Capacity base, SegmentArenaManifest manifest, int maximumRows)
+            throws IOException {
+        return base.withRecoveryDependencies(manifest.arenas().size(), maximumRows)
+                .withAdditionalData(manifestImageDataBytes())
+                .withAdditionalControl(SegmentControlCapacity.sum(manifestSwitchControlBytes(manifest),
+                        ZKProfileReservationStore.manifestAdmissionControlBytes(),
+                        SegmentManifestAccessObservation.observationControlBytes()));
+    }
+
+    private PreflightEpisode prepareContinuationStartup(PreflightEpisode episode, RecoveryStartup startup,
+            ZKProfileRegistrationStore registry) throws IOException, InterruptedException {
+        var preflight = episode.preflight();
+        var reservations = preflight.reservations;
+        long deadline = episode.deadline();
+        reserveCapacity(manifestContinuationCapacity(capacity(manifest, control, settings, limits),
+                manifest, startup.maximumRows()));
+        requireRoots(true);
+        acquireGuards(true);
+        var paths = recoveryPathIdentities();
+        requireRecoveryPaths(paths, deadline);
+        var retained = preflight.requireCurrent(manifest, control, episode.metadata(), deadline);
+        requireContinuationOffline(registry, deadline);
+        var ready = reservations.readManifestClosedReady(startup.scope(), deadline);
+        if (ready == null || !ready.ready().operation().equals(startup.operation())) {
+            throw new IOException("Manifest continuation requires its protected original READY");
+        }
+        var consumed = reservations.readManifestWriterConsumption(ready, deadline);
+        if (consumed == null) {
+            throw new IOException("Manifest continuation requires its protected writer consumption");
+        }
+        var recovery = new ManifestRecovery(ready, consumed);
+        var admitted = ready.admitted().admission();
+        var rows = new SegmentStorageInspector.RecoveryRows(startup.maximumRows());
+        var historical = SegmentBookieControlLog.inspectRecoveryDependencies(control, bookieIdentity,
+                limits.controlLogBytes(), key, validator, rows, bookieGuard, bookieFiles, List.of(),
+                admitted.bookie().cut());
+        requireOriginalSwitchBookie(admitted, paths, historical);
+        var current = SegmentBookieControlLog.inspectRecoveryDependencies(control, bookieIdentity,
+                limits.controlLogBytes(), key, validator, rows, bookieGuard, bookieFiles, List.of());
+        if (current.physicalGeneration() != historical.physicalGeneration()
+                || current.checkpointGeneration() != historical.checkpointGeneration()
+                || limits.controlLogBytes() - Files.size(current.activeJournal()) < 4096) {
+            throw new IOException("Manifest continuation requires the retained Bookie root with writable suffix space");
+        }
+        var writes = new HashSet<Path>();
+        collectBookieRestartWrites(writes, current.activeJournal());
+        addCheckpointPublicationWrites(writes, control, current.checkpointGeneration());
+        var coordinate = manifestOpenVector();
+        var arenas = new ArrayList<SegmentArenaControlLog.ManifestContinuationState>(members.size());
+        long rounds = -1;
+        for (int i = 0; i < members.size(); i++) {
+            requireRecoveryPaths(paths, deadline);
+            var member = members.get(i);
+            if (!paths.get(i + 1).equals(admitted.arenas().get(i).control().root())) {
+                throw new IOException("Manifest continuation lost its original Arena root");
+            }
+            try (var arena = openContinuationArena(member, startup, recovery, i, true)) {
+                var state = arena.manifestContinuationState(current.observedSequence(), coordinate, rows);
+                long round = state.restart().epoch() - admitted.scope().arenas().get(i).epoch() - 1;
+                if (round < 0 || state.continued() != (round > 0) || rounds >= 0 && rounds != round) {
+                    throw new IOException("Manifest continuation has a mixed successor epoch prefix");
+                }
+                rounds = round;
+                arenas.add(state);
+                collectArenaRestartWrites(member, writes, arena.manifestRestartJournal());
+                addCheckpointPublicationWrites(writes, member.config, state.checkpoint());
+            }
+        }
+        if (!consumed.record().openVectorDigest().equals(manifestOpenDigest(coordinate))
+                || rounds == 0 && !current.equals(historical)) {
+            throw new IOException("Manifest continuation differs from its native OPEN vector or original Bookie cut");
+        }
+        var stages = members.stream().map(member -> member.config.directory()
+                .resolve(".closed-manifest-image-" + startup.operation())).toList();
+        var live = (SegmentDataRecovery.AuditCheckpoint) () -> requireSwitchAuditLive(deadline);
+        var nativeIo = new NativeIOImpl();
+        var buffer = ByteBuffer.allocate(SegmentClosedReconstruction.COPY_BYTES);
+        requireInstalledSwitch(observeSwitchPlacements(ready, stages, new HashSet<>(paths), nativeIo, buffer,
+                live, rounds > 0));
+        var access = observeSettledAccess(preflight.policy, writes, startup.probe(), deadline);
+        access.requirePolicyScope(preflight.policy);
+        access.requireCurrent(manifest, control, writes);
+        requireContinuationCurrent(preflight, retained, recovery, registry, paths, deadline);
+        bookie = SegmentBookieControlLog.openManifestWhileLocked(control, bookieIdentity, limits.controlLogBytes(),
+                key, validator, new SegmentFileIo(), bookieGuard, bookieFiles);
+        bookie.preserveManifestRecoveryHistory();
+        bookie.requireObservedJournal(access);
+        if (bookie.appliedThrough() != current.observedSequence()) {
+            throw new IOException("Manifest continuation lost its current shared Bookie cut");
+        }
+        var reopened = manifestOpenVector();
+        for (int i = 0; i < members.size(); i++) {
+            requireRecoveryPaths(paths, deadline);
+            var member = members.get(i);
+            member.arena = openContinuationArena(member, startup, recovery, i, false);
+            member.arena.requireContinuationJournal(access);
+            var state = member.arena.manifestContinuationState(bookie.appliedThrough(), reopened, null);
+            if (!arenas.get(i).equals(state)) {
+                throw new IOException("Manifest continuation changed its Arena control cut after cold preflight");
+            }
+        }
+        if (!consumed.record().openVectorDigest().equals(manifestOpenDigest(reopened))) {
+            throw new IOException("Manifest continuation changed its historical OPEN vector after cold preflight");
+        }
+        var rebuilt = new ArrayList<SegmentDerivedIndex.Coverage>(members.size());
+        var coverageFiles = new HashSet<Path>();
+        for (var member : members) {
+            requireRecoveryPaths(paths, deadline);
+            member.arena.authorizeManifestContinuation(recovery);
+            member.index = SegmentDerivedIndex.open(member.config, member.identity, limits.indexedEntries(),
+                    member.owned);
+            member.files = IsolatedSegmentFiles.prepareManifestContinuation(member.config, member.identity,
+                    member.arena, bookie, new SegmentFileIo(), limits.indexedEntries(), this.writes.length,
+                    member.index, member.dataGuard, member.owned, access, live);
+            var coverage = member.index.coverage().orElseThrow(
+                    () -> new IOException("Manifest continuation did not publish recovered index coverage"));
+            if (coverage.arenaCut() != member.arena.appliedThrough()
+                    || coverage.bookieCut() != bookie.appliedThrough()) {
+                throw new IOException("Manifest continuation index coverage differs from its recovered cuts");
+            }
+            rebuilt.add(coverage);
+            int slot = (int) ((coverage.publication() - 1) % 2);
+            coverageFiles.add(SegmentDerivedIndex.publication(member.config, slot));
+            collectArenaRestartWrites(member, writes, member.arena.manifestRestartJournal());
+        }
+        var fresh = observeSettledAccess(preflight.policy, writes, startup.probe(), deadline, true);
+        fresh.requirePolicyScope(preflight.policy);
+        access.requireOnlyDerivedChanges(fresh, manifest, control, coverageFiles);
+        fresh.requireCurrentWithOpenIndexes(manifest, control, writes);
+        for (int i = 0; i < members.size(); i++) {
+            if (!rebuilt.get(i).equals(members.get(i).index.coverage().orElse(null))) {
+                throw new IOException("Manifest continuation index coverage changed during access observation");
+            }
+        }
+        requireInstalledSwitch(observeSwitchPlacements(ready, stages, new HashSet<>(paths), nativeIo, buffer,
+                live, rounds > 0));
+        requireContinuationCurrent(preflight, retained, recovery, registry, paths, deadline);
+        return new PreflightEpisode(preflight, episode.metadata(), retained, deadline);
+    }
+
+    private SegmentArenaControlLog openContinuationArena(Member member, RecoveryStartup startup,
+            ManifestRecovery recovery, int ordinal, boolean readOnly) throws IOException {
+        return SegmentArenaControlLog.openManifestContinuation(member.config, member.identity, limits.controlLogBytes(),
+                startup.arenaIo(), member.controlGuard, member.owned, readOnly, recovery, ordinal);
+    }
+
+    private void requireContinuationCurrent(SegmentManifestStartupPolicy.PreOpen preflight,
+            ZKProfileReservationStore.RetainedG1DeleteReplay retained, ManifestRecovery recovery,
+            ZKProfileRegistrationStore registry, List<FileIdentity> paths, long deadline)
+            throws IOException, InterruptedException {
+        requireRecoveryPaths(paths, deadline);
+        var next = retained.nextProbe(deadline).readHead();
+        if (!preflight.requirements.revalidateManifestSource(preflight.source, preflight.reservations, deadline)
+                || next.status() != ProfileControlStore.ReadStatus.FOUND || next.head().assignmentGeneration() != 1
+                || !recovery.consumed().equals(preflight.reservations.readManifestWriterConsumption(
+                        recovery.ready(), deadline))) {
+            throw new IOException("Manifest continuation lost the commissioned source, retained G1 or consumption");
+        }
+        requireContinuationOffline(registry, deadline);
+        requireRecoveryPaths(paths, deadline);
+    }
+
+    private void requireContinuationOffline(ZKProfileRegistrationStore registry, long deadline) throws IOException {
+        try {
+            ProfileClosedReconstructionSources.requireOffline(registry, manifest.bookieId(), deadline);
+        } catch (TimeoutException timeout) {
+            throw new IOException("Manifest continuation could not confirm the target is offline", timeout);
         }
     }
 

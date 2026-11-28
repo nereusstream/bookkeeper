@@ -48,6 +48,7 @@ public final class SegmentManifestResourceService implements AutoCloseable {
     private final SegmentManifestStartupPolicy policy;
     private final IsolatedSegmentConfig runtime;
     private final SegmentManifestAccessObservation access;
+    private final ManifestSegmentStorage.RecoveryStartup recovery;
     private final Generation capabilities;
     private final List<Integer> hints;
     private final SegmentProfileOwnedResources resources;
@@ -62,11 +63,13 @@ public final class SegmentManifestResourceService implements AutoCloseable {
 
     private SegmentManifestResourceService(ManifestSegmentStorage storage, SegmentManifestStartupPolicy policy,
             IsolatedSegmentConfig runtime, SegmentManifestAccessObservation access, Generation capabilities,
-            List<Integer> hints, SegmentProfileOwnedResources resources, DiskChecker diskChecker) {
+            List<Integer> hints, SegmentProfileOwnedResources resources, DiskChecker diskChecker,
+            ManifestSegmentStorage.RecoveryStartup recovery) {
         this.storage = Objects.requireNonNull(storage, "storage");
         this.policy = Objects.requireNonNull(policy, "policy");
         this.runtime = Objects.requireNonNull(runtime, "runtime");
-        this.access = Objects.requireNonNull(access, "access");
+        this.access = access;
+        this.recovery = recovery;
         this.capabilities = Objects.requireNonNull(capabilities, "capabilities");
         this.hints = List.copyOf(hints);
         this.resources = Objects.requireNonNull(resources, "resources");
@@ -80,6 +83,27 @@ public final class SegmentManifestResourceService implements AutoCloseable {
             ProfileReceiveBudget budget, SegmentProfileListener.Settings listener, InetSocketAddress address,
             ProfileStaticOperationAuthorizer staticAuthorizer, ProfileControlAuthorizer exactAuthorizer,
             SegmentProfileReadConfig read, Generation capabilities, List<Integer> hints) throws IOException {
+        return fromConfiguration(configuration, key, validator, policy, access, options, budget, listener, address,
+                staticAuthorizer, exactAuthorizer, read, capabilities, hints, null);
+    }
+
+    static SegmentManifestResourceService fromRecoveryConfiguration(ServerConfiguration configuration, SecretKey key,
+            ProfileDescriptorValidator validator, SegmentManifestStartupPolicy policy,
+            ManifestSegmentStorage.RecoveryStartup recovery, SegmentProfileOwnedResources.ResourceSettings options,
+            ProfileReceiveBudget budget, SegmentProfileListener.Settings listener, InetSocketAddress address,
+            ProfileStaticOperationAuthorizer staticAuthorizer, ProfileControlAuthorizer exactAuthorizer,
+            SegmentProfileReadConfig read, Generation capabilities, List<Integer> hints) throws IOException {
+        return fromConfiguration(configuration, key, validator, policy, null, options, budget, listener, address,
+                staticAuthorizer, exactAuthorizer, read, capabilities, hints, Objects.requireNonNull(recovery));
+    }
+
+    private static SegmentManifestResourceService fromConfiguration(ServerConfiguration configuration, SecretKey key,
+            ProfileDescriptorValidator validator, SegmentManifestStartupPolicy policy,
+            SegmentManifestAccessObservation access, SegmentProfileOwnedResources.ResourceSettings options,
+            ProfileReceiveBudget budget, SegmentProfileListener.Settings listener, InetSocketAddress address,
+            ProfileStaticOperationAuthorizer staticAuthorizer, ProfileControlAuthorizer exactAuthorizer,
+            SegmentProfileReadConfig read, Generation capabilities, List<Integer> hints,
+            ManifestSegmentStorage.RecoveryStartup recovery) throws IOException {
         var frozen = new ServerConfiguration(configuration);
         if (!SegmentProfileService.isolatedConfigurationEnabled(frozen)) {
             throw new IllegalArgumentException("Experimental Segment configuration is OFF");
@@ -98,14 +122,16 @@ public final class SegmentManifestResourceService implements AutoCloseable {
                 first.dataFiles(), first.bytesPerFile());
         var execution = SegmentProfileService.configuredExecution(frozen);
         var limits = SegmentProfileService.configuredLimits(frozen);
-        access.requirePolicyScope(policy);
+        if (recovery == null) {
+            Objects.requireNonNull(access, "access").requirePolicyScope(policy);
+        }
         var storage = new ManifestSegmentStorage(manifest, manifest.identity(), runtime, key, validator,
                 execution, limits, budget);
         var resources = new SegmentProfileOwnedResources(frozen, options, budget, listener, address,
                 staticAuthorizer, exactAuthorizer, read, validator);
         var disk = new DiskChecker(frozen.getDiskUsageThreshold(), frozen.getDiskUsageWarnThreshold());
         return new SegmentManifestResourceService(storage, policy, runtime, access, capabilities, hints,
-                resources, disk);
+                resources, disk, recovery);
     }
 
     InetSocketAddress start() throws IOException, InterruptedException {
@@ -118,7 +144,7 @@ public final class SegmentManifestResourceService implements AutoCloseable {
         }
         boolean started = false;
         try {
-            var environment = resources.openManifest(policy, runtime, access, capabilities, hints);
+            var environment = resources.openManifest(policy, runtime, access, capabilities, hints, recovery);
             synchronized (gate) {
                 requireLive();
                 service = new SegmentManifestOwnedService(storage, environment.startup(), environment.transport(),

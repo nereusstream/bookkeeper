@@ -1391,6 +1391,19 @@ public final class ZKProfileReservationStore {
         registry.requireManifestClosedClient(zk);
     }
 
+    /** Check the owned startup's actual shared client without requiring the raw admission mutation API. */
+    public void requireManifestRecoveryClients(ZKProfileRegistrationStore registry, ProfileLedgerMetadataStore metadata,
+            ZKProfileStartupRequirementsStore requirements, ZKProfileStartupRequirementsStore.Observation source,
+            String bookie) throws IOException {
+        registry.requireManifestClosedClient(zk);
+        try {
+            requireRecoveryClient(metadata);
+            requirements.requireManifestPublisherClient(zk, source, bookie, this);
+        } catch (IllegalArgumentException mismatch) {
+            throw new IOException("Owned manifest recovery uses different native clients or sources", mismatch);
+        }
+    }
+
     private ManifestAdmissionClient manifestAdmissionClient() throws IOException {
         if (!(zk instanceof ManifestAdmissionClient client)) {
             throw new IOException("Manifest CLOSED admission requires the controlled raw ZooKeeper session");

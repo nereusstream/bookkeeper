@@ -202,6 +202,10 @@ action 6 只接受原发布 owner 验证全组 active 并清理完成后构造�
 
 整数大端。原继承尾的 allocation id、generation、排序及大小须等于实际旧 read boundary。重放保存原来源和旧 grant 禁止续写边界。结构读先接受精确 OPEN 后相邻唯一的同 epoch CLOSE 候选。原生 UWMR/UWMC 和实际 OPEN 向量通过认证后，才确认各 Arena 的健康后继。普通 reader 的健康 CLOSE 与已消费恢复语义各自保留。此阶段后缀仍在物理日志，原轮转根先恢复 action 8 与受保护前驱。已消费或有合法 CLOSE 的历史不授予原 epoch 或下一 epoch。
 
+完成全组健康 CLOSE 后，显式 owned recovery 启动在旧 CLOSE 后相邻写入新 epoch 的首个 `DEVICE_STATE` v1 action 2。原 body 仍为 16 字节。`expectedGeneration` 为已消费 epoch，`operationGeneration` 和 body epoch 为其后继。operation UUID 取 SHA-256 前 16 字节，设置 UUID version 8 和 RFC variant。输入按顺序拼接 ASCII `UW-MANIFEST-CONTINUATION-OPEN-V1`（无终止符）、实际 UWMC birth zxid u64、完整 UWMC 96 字节、Arena UUID、准确健康 CLOSE UUID、CLOSE sequence u64 和新 epoch u64。UUID 均为 16 字节，整数大端。冷读在已有精确 CLOSE 的实际物理边界核对该 action 2，再按普通控制语义处理后继。后来的普通 OPEN 和 CLOSE 使用 UUIDv4。
+
+原 Bookie 控制按 UWMA cut 从实际保留的 journal 和既有 checkpoint 重新取证，当前控制从独立的末尾重放。Arena 原 UWMC OPEN 坐标在读到 tagged CLOSE 时记录。后续控制不得把旧复用尾的端点或来源改成新会话的结果。恢复图不发布新的控制 checkpoint 或 rotation，防止覆盖原镜像及物理前缀。普通未采用该历史的图维持原 checkpoint/rotation 合同。
+
 文件隔离后续 ALLOC 条件失败，原 grant 和 stream 起点仍保留。实际故障可先设置易失准入 gate，只有日志中的 DEVICE_STATE 改变重放状态。持久隔离和无法解析的 OPEN 在控制重放后阻止物理重开。缺少隔离记录或后续 DATA sync 成功均无法解除该限制。实际 driver 和生命周期验证见[本地状态](README.md)。
 
 实际绑定的DATA合批路径在I/O前为该记录共享预留每文件160字节逻辑控制日志容量（128-byte header、16-byte body、16-byte footer）及原owner通知完成槽。普通控制追加不能占用这份容量，未知结果不释放实际I/O资源；成功DATA不写故障记录，只在I/O/owner终结后归还预留。控制忙时每文件保留一条通知并按原序执行，停收仍使用原ticket排空；预留不足先背压，Arena关闭/物理重开拒绝未终结通知。这不预分配实际文件系统空间，也不证明记录落盘前退出、实际控制I/O或owner失败已可跨重启解析。

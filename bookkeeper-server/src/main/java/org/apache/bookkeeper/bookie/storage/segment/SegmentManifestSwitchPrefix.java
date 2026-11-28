@@ -41,7 +41,7 @@ final class SegmentManifestSwitchPrefix {
     static List<Phase> inspectArena(IsolatedSegmentConfig config, SegmentFileHeader identity, SegmentOwnedFiles files,
             NativeIO nativeIo, Path stage, ProfileManifestClosedAdmission.Arena original,
             ProfileManifestClosedReady.Arena ready, Set<FileIdentity> protectedObjects, ByteBuffer buffer,
-            SegmentDataRecovery.AuditCheckpoint checkpoint) throws Exception {
+            SegmentDataRecovery.AuditCheckpoint checkpoint, boolean continued) throws IOException {
         if (protectedObjects.contains(ready.stage()) || original.files().size() != config.dataFiles()
                 || ready.files().size() != config.dataFiles()) {
             throw new IOException("Manifest READY stage aliases its graph or has the wrong DATA geometry");
@@ -71,6 +71,9 @@ final class SegmentManifestSwitchPrefix {
             } else {
                 throw new IOException("Manifest READY has an unrecognized DATA placement at " + active);
             }
+            if (continued && phase != Phase.INSTALLED) {
+                throw new IOException("Continued manifest must retain its complete installed DATA placement");
+            }
             if (haveImage) {
                 stageNames.add(image);
             }
@@ -80,7 +83,7 @@ final class SegmentManifestSwitchPrefix {
             SegmentClosedReconstruction.verifyImage(files, nativeIo, config, identity,
                     phase == Phase.ORIGINAL ? active : retained, before, buffer, checkpoint);
             SegmentClosedReconstruction.verifyImage(files, nativeIo, config, identity,
-                    phase == Phase.INSTALLED ? active : image, after, buffer, checkpoint);
+                    phase == Phase.INSTALLED ? active : image, after, buffer, checkpoint, !continued);
             phases.add(phase);
         }
         try (var entries = files.openDirectory(stage)) {

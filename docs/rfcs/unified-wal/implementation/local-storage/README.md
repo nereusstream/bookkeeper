@@ -1086,6 +1086,16 @@ macOS APFS 上的真实三 Arena 四 DATA 夹具包含两个参与者和一个�
 
 2026-11-28，macOS 14.8.9 arm64、启用文件所有权的 APFS/JNI 和真实 ZooKeeper。三 Arena 四 DATA 正例通过同一 owner 消费、绑定和关闭，检查原 DATA 描述符与执行 owner、CLOSE reserve、实际日志的相邻后继及旧 grant 拒绝续写。带轮转的两个 Arena 分别保留健康和重建复用尾界，两份恢复镜像分别冷读。close 在绑定闸门前获胜时，原七锁和额度在尝试退场前保留，日志仅有 OPEN。部分用例让中间 Arena 的 CLOSE 在实际写入前失败，第一和第三个 Arena 的 CLOSE 各自 force 并通过冷读认证。重编码同形错误 UUID 后认证拒绝，恢复原字节后通过。最终同一 reactor 5 项 socket 加 46 项 Arena 通过，Spotless 和 Checkstyle 通过。实际失败窗口在写入前。Linux、CLOSE force 后丢确认与公开服务不在本次实测范围。父 reader 的后缀拒绝来自源码核对。回执位于 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-bind-close-parent-00710d88`。
 
+### 完整健康 CLOSE 后的受控 owned 重启
+
+以 `67acc422c3` 为基线。`SegmentManifestResourceService.fromRecoveryConfiguration` 明确指定原 manifest recovery scope、operation 和访问探针。使用正常 owned 资源与同一启动 deadline，持有原图全部 guard。先验证原 UWMA、SEALED UWMP、UWMR、UWMC、按 manifest 排列的精确历史 OPEN 向量和全部健康 CLOSE。无 CLOSE、部分 CLOSE、错误记录和撕裂均拒绝。随后用当前 commissioned schema 2、实际同源 G1、目标注册缺席和真实 fresh Unix 访问核对本次启动。原 Process 退出证据已用于原切换及原生消费，后继启动使用当前启动证据。
+
+Bookie 在原历史切点与当前末尾分别重放。Arena 在读到原健康 CLOSE 时核对实际前驱和原物理/镜像坐标。首次启动仍核对全 I 和 READY 原 DATA 完整字节，按原 manifest 次序为各 Arena 写入准确的新 epoch OPEN。后继健康启动要求全组同一轮次，核对相同历史锚、实际控制后缀、active 原 inode、原 retained/stage、实际 DATA 与当前索引。权威 scanner 从当前 DATA 重建并验证索引。普通恢复无此历史授权，混合或仍活动的接续会话保持拒绝。原旧 grant 禁续写和被继承的复用尾界继续生效。
+
+已打开的索引可能异步追加 RocksDB 诊断 `LOG`。这段窗口使用专门的库存复验，只在实际索引根的这个已知文件放行同 inode、owner、group、mode 的大小增长。控制日志、DATA、锁、覆盖页和其余文件仍走各自的精确检查。
+
+在新 epoch 内复用原 allocator、DATA force、Bookie 控制、正常 CLOSE 和关停排空。服务沿原 G1 catch-up、待发布 listener、readiness、ephemeral 对账和 follower 准备次序打开 owned admission，公开 SDK 可在全新 ledger 上走正常 3/3/3 写、关、读路径。容量按现有固定日志和预留有界消耗。对这类恢复图，Bookie/Arena 控制 checkpoint 和轮转在写镜像前拒绝，以保留两类认证前缀。retained-old 和 stage 继续保留。
+
 ### 单 DATA 文件的 CLOSED 重建准入
 
 基线 `e96bd97d6d`。原受控 publisher 的 PID、进程出生与注册 session 在其运行期间取得，等待进程实际退出。原三把锁下完整重放控制历史。仅支持一个已安装、fenced 且 normal-inactive 的 ledger，一个 DATA 文件和当前单 fragment `3/3/3` CLOSED。旧 target 仍是原成员，保留在原删除目标历史。原 Bookie 的唯一已应用 recovery grant 须与当前 native SELF intent、commit birth、完整 close scope 和本地 terminal 应用精确对应。旧准入要求 grant 列表为空的断言在真实非空 close 上失败，重放实际返回一条已关闭的 `[0,1]` SELF grant。其他已应用 grant、额外本地 context、MOVE、FREE、复用和删除状态拒绝。

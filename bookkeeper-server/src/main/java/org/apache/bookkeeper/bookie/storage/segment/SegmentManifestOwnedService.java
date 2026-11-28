@@ -44,10 +44,22 @@ final class SegmentManifestOwnedService implements AutoCloseable {
             ProfileLedgerMetadataStore metadata, ZKProfileRegistrationStore persistent,
             ZKProfileEphemeralRegistrationStore publisher, ZooKeeperWatcherBase watcher, String domain,
             ScheduledExecutorService scheduler, ThreadPoolExecutor cold, int maxEvents, Duration timeout,
-            Duration pollInterval, Generation capabilities, List<Integer> hints) {
+            Duration pollInterval, Generation capabilities, List<Integer> hints,
+            ManifestSegmentStorage.RecoveryStartup recovery) {
+        Startup(SegmentManifestStartupPolicy.PreOpen preflight, SegmentManifestAccessObservation access,
+                ProfileLedgerMetadataStore metadata, ZKProfileRegistrationStore persistent,
+                ZKProfileEphemeralRegistrationStore publisher, ZooKeeperWatcherBase watcher, String domain,
+                ScheduledExecutorService scheduler, ThreadPoolExecutor cold, int maxEvents, Duration timeout,
+                Duration pollInterval, Generation capabilities, List<Integer> hints) {
+            this(preflight, access, metadata, persistent, publisher, watcher, domain, scheduler, cold, maxEvents,
+                    timeout, pollInterval, capabilities, hints, null);
+        }
+
         Startup {
             Objects.requireNonNull(preflight, "preflight");
-            Objects.requireNonNull(access, "access");
+            if ((access == null) == (recovery == null)) {
+                throw new IllegalArgumentException("Owned startup needs an access observation or explicit recovery");
+            }
             Objects.requireNonNull(metadata, "metadata");
             Objects.requireNonNull(persistent, "persistent");
             Objects.requireNonNull(publisher, "publisher");
@@ -107,7 +119,12 @@ final class SegmentManifestOwnedService implements AutoCloseable {
         Throwable failed = null;
         try {
             storage.requireOwnedTransport(transport, diskChecker);
-            storage.restartForStartupPreflight(startup.preflight(), startup.access(), startup.metadata(), deadline);
+            if (startup.recovery() == null) {
+                storage.restartForStartupPreflight(startup.preflight(), startup.access(), startup.metadata(), deadline);
+            } else {
+                storage.restartConsumedManifest(startup.preflight(), startup.recovery(), startup.metadata(),
+                        startup.persistent(), deadline);
+            }
             requireLive();
             var recovered = storage.checkRecoveredStartup(startup.domain(), startup.maxEvents());
             recoveryTerminal = recovered.recovery().completion();
