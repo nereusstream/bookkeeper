@@ -13244,6 +13244,51 @@ public class SegmentBookieControlLogTest {
         assertInspectionImage(before, config.directory());
     }
 
+    @Test
+    public void retainedBookiePrefixReplaysIndependentlyOfItsNewSuffix() throws Exception {
+        var config = config();
+        long bound = 1024 * 1024;
+        var secret = key((byte) 3);
+        try (var storage = storage(config, 1, 6, 4)) {
+            storage.startNew();
+            installStorage(storage, install(1, (byte) 5), activate(2));
+        }
+        SegmentControlRotation.Root root;
+        try (var bookie = SegmentBookieControlLog.open(config, identity(), bound, secret, VALIDATOR)) {
+            root = bookie.rotate();
+        }
+        var lock = config.directory().resolve("bookie-control.lock");
+        SegmentBookieControlLog.RecoveryDependencies original;
+        try (var held = SegmentDataFileLock.openExistingControl(lock)) {
+            original = SegmentBookieControlLog.inspectRecoveryDependencies(config, identity(), bound, secret,
+                    VALIDATOR, new SegmentStorageInspector.RecoveryRows(16), held, null, List.of());
+        }
+        try (var bookie = SegmentBookieControlLog.open(config, identity(), bound, secret, VALIDATOR)) {
+            bookie.preserveManifestRecoveryHistory();
+            assertEquals(SegmentBookieControlLog.Status.APPLIED_DURABLE,
+                    bookie.submitBatch(List.of(install(48, 21, (byte) 5))).get(0).status());
+            var io = new SegmentFileIo();
+            assertThrows(IOException.class, () -> bookie.checkpoint(io));
+            assertThrows(IOException.class, () -> bookie.rotate(io));
+            assertEquals(0, io.writes);
+        }
+        var before = inspectionImage(config.directory());
+        try (var held = SegmentDataFileLock.openExistingControl(lock)) {
+            var rows = new SegmentStorageInspector.RecoveryRows(16);
+            var replay = SegmentBookieControlLog.inspectRecoveryDependencies(config, identity(), bound, secret,
+                    VALIDATOR, rows, held, null, List.of(), original.observedSequence());
+            var current = SegmentBookieControlLog.inspectRecoveryDependencies(config, identity(), bound, secret,
+                    VALIDATOR, rows, held, null, List.of());
+            assertEquals(original, replay);
+            assertEquals(root.through() + 1, current.observedSequence());
+            assertEquals(List.of(context(), context(48)), current.ledgers().stream()
+                    .map(SegmentBookieControlLog.ObservedLedger::context).toList());
+            assertThrows(IOException.class, () -> SegmentBookieControlLog.inspectRecoveryDependencies(config,
+                    identity(), bound, secret, VALIDATOR, rows, held, null, List.of(), root.through() - 1));
+        }
+        assertInspectionImage(before, config.directory());
+    }
+
     private static Void failUnexpectedObservation() {
         throw new AssertionError("Incomplete control scope reached the dependency observer");
     }
