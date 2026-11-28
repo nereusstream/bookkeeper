@@ -1018,9 +1018,19 @@ Arena 的完整 replay 确定 grant、allocation generation、物理 stream 起�
 
 通过完整前缀和原控制核验后，按 Arena 和文件索引执行 JNI no-replace 改名。对 O，先将旧 active 移到 `retained-old-N`。对 R，将 `image-N` 移到 active。每次移动后同步 DATA 根和暂存目录。原生读取与系统调用之间仍有竞态，前后复核一旦失败，当前调用报告未确认。改名或同步失败时保留实际布局。相同父 JVM 可用同一原进程见证让新的 storage owner 重取原图锁，检查完整前缀，为已经移动的成员补同步，再继续执行。
 
-只有全 I、全部原对象和候选字节、原控制、原生条件和实际锁复核通过，才返回物理完成。DATA 读取沿用每文件两轮完整哈希与六次身份页读取的上限。所有 `retained-old-N` 与暂存目录保留。控制结算、清理、首次后继 OPEN 和生产持续隔离待独立验收。
+只有全 I、全部原对象和候选字节、原控制、原生条件和实际锁复核通过，才返回物理完成。DATA 读取沿用每文件两轮完整哈希与六次身份页读取的上限。所有 `retained-old-N` 与暂存目录保留。原 epoch 结算使用下文的独立持锁入口。
 
 macOS APFS 上的真实三 Arena 四 DATA 夹具启动第二个服务 JVM，证实其在原 Bookie 文件锁处被拒。首次真实改名后、目录同步前注入失败，新 owner 识别 R 并以同一见证完成全 I，再次重试通过。另一用例在首次改名后用同字节重建原生 G1，确认本次调用停止于 R。该 G1 替换和随后同字节重建的 schema 2 来源均阻止续接。两个用例均核对原控制与 READY，并确认普通启动仍拒绝。8 项定向测试、Spotless 和 Checkstyle 通过。证据位于 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-switch-parent-5c7a1155`。
+
+### 固定 manifest 的原 Arena epoch 结算
+
+以 `411074a2ae` 为基线。离线入口重新取得全部原图锁，核验全 I 的完整 DATA 向量、原 Bookie 控制与路由、原生 READY、原进程退出与注册、原 schema 2 requirements 和 G1。首笔追加前确认每个 Arena 对应 UWMA 的原切点。只有原 OPEN 且保有 grant 的 Arena 参与结算。其余成员必须已健康关闭，或满足原无 grant OPEN 规则。参与成员需为本记录和原控制日志轮转保留空间。
+
+结算采用 manifest 专用的 `DEVICE_STATE` schema 2 action 8。记录绑定原 Arena、epoch、控制切点、前驱历史摘要与模式、共同 Bookie cut，以及同一 UWMA 和 UWMR 的出生和摘要。冷读从实际控制日志计算前驱摘要，核对原切点和切点后的唯一结算记录。沿 manifest 顺序接受已结算前缀，同一见证下可以补齐待结算成员。重读完整记录后同步对应日志，撕裂记录、错误前驱或额外后继会使整组拒绝。
+
+全组重验后返回已结算 Arena 向量。各 Arena 分别追加并 force。控制结算截断旧 grant 的续写权限，保留完整健康复用尾界，其余尾界依原重建模式核定。部分及完整的待重开图均拒绝普通启动。全部 retained DATA 和暂存目录保留，清理、首次后继 OPEN 和生产隔离待独立验收。
+
+macOS APFS 上的真实三 Arena 四 DATA 夹具包含两个参与者和一个无需结算的成员。第一个参与者的记录实际 force 后、第二笔写入前注入失败。普通启动拒绝且文件快照一致。CRC 有效但前驱摘要错误的记录也被拒；恢复原记录后，新 owner 仅追加第二笔。全组再重试零追加。8 项定向测试、Spotless 和 Checkstyle 通过，既有标量 action 6/7 路径纳入回归。证据位于 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-settlement-parent-411074a2`。
 
 ### 单 DATA 文件的 CLOSED 重建准入
 

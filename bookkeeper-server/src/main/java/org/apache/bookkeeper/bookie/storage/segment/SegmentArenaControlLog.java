@@ -43,6 +43,8 @@ import org.apache.bookkeeper.common.profile.startup.Generation;
 import org.apache.bookkeeper.common.profile.wire.ProfileLedgerContext;
 import org.apache.bookkeeper.common.util.nativeio.NativeIO.FileIdentity;
 import org.apache.bookkeeper.discover.profile.ProfileClosedReconstruction;
+import org.apache.bookkeeper.discover.profile.ProfileManifestClosedAdmission;
+import org.apache.bookkeeper.discover.profile.ProfileManifestClosedReady;
 
 /** Isolated single-Arena allocation and MOVE authority; no production Bookie access. */
 final class SegmentArenaControlLog implements AutoCloseable {
@@ -52,7 +54,8 @@ final class SegmentArenaControlLog implements AutoCloseable {
     private static final int QUARANTINE_RECORD_BYTES = 128 + 16 + 16;
 
     sealed interface Command permits Allocation, Free, FileQuarantine, DataSession, ResolveNeverAllocatedSession,
-            ResolveGrantFreeSession, ResolveClosedReconstruction, CheckpointCommit, SegmentArenaMove {
+            ResolveGrantFreeSession, ResolveClosedReconstruction, ResolveManifestReconstruction,
+            CheckpointCommit, SegmentArenaMove {
         SegmentControlFormat.Type type();
         UUID operationId();
         Generation operationGeneration();
@@ -139,6 +142,73 @@ final class SegmentArenaControlLog implements AutoCloseable {
     }
 
     record PendingReconstruction(UUID operation, long epoch, ReconstructionBinding binding) { }
+
+    private record ResolveManifestReconstruction(UUID operationId, Generation operationGeneration,
+            UUID arena, long arenaCut, long bookieCut, long admissionBirth, long readyBirth,
+            ProfileClosedReconstruction.HistoryMode mode, String history, String admissionDigest, String readyDigest)
+            implements Command {
+        private static final int ACTION = 8;
+        private static final int BYTES = 160;
+        private static final List<ProfileClosedReconstruction.HistoryMode> MODES = List.of(
+                ProfileClosedReconstruction.HistoryMode.ORIGINAL,
+                ProfileClosedReconstruction.HistoryMode.COMMITTED_MOVE,
+                ProfileClosedReconstruction.HistoryMode.RETIRED,
+                ProfileClosedReconstruction.HistoryMode.FULLY_SEALED_REUSE,
+                ProfileClosedReconstruction.HistoryMode.RECONSTRUCTED_FULL_REUSE);
+
+        ResolveManifestReconstruction {
+            var zero = new UUID(0, 0);
+            if (zero.equals(operationId) || zero.equals(arena) || operationGeneration.value() <= 0
+                    || arenaCut < 0 || bookieCut < 0 || admissionBirth <= 0 || readyBirth <= admissionBirth
+                    || !history.matches("[0-9a-f]{64}") || !admissionDigest.matches("[0-9a-f]{64}")
+                    || !readyDigest.matches("[0-9a-f]{64}") || !MODES.contains(mode)) {
+                throw new IllegalArgumentException("Invalid manifest reconstruction resolution");
+            }
+        }
+
+        @Override
+        public SegmentControlFormat.Type type() {
+            return SegmentControlFormat.Type.DEVICE_STATE;
+        }
+
+        @Override
+        public long expectedGeneration() {
+            return operationGeneration.value();
+        }
+
+        @Override
+        public ByteBuffer body() {
+            var hex = HexFormat.of();
+            return ByteBuffer.allocate(BYTES).putInt(2).putInt(ACTION)
+                    .putLong(arena.getMostSignificantBits()).putLong(arena.getLeastSignificantBits())
+                    .putLong(arenaCut).putLong(bookieCut).putLong(admissionBirth).putLong(readyBirth)
+                    .putInt(MODES.indexOf(mode)).putInt(0)
+                    .put(hex.parseHex(history)).put(hex.parseHex(admissionDigest)).put(hex.parseHex(readyDigest))
+                    .flip();
+        }
+
+        static ResolveManifestReconstruction decode(SegmentControlParser.Command parsed, ByteBuffer body)
+                throws IOException {
+            var arena = new UUID(body.getLong(), body.getLong());
+            long arenaCut = body.getLong();
+            long bookieCut = body.getLong();
+            long admissionBirth = body.getLong();
+            long readyBirth = body.getLong();
+            int mode = body.getInt();
+            if (parsed.expectedGeneration() != parsed.operationGeneration().value()
+                    || mode < 0 || mode >= MODES.size() || body.getInt() != 0) {
+                throw new IOException("Invalid manifest reconstruction epoch, mode or extension");
+            }
+            try {
+                return new ResolveManifestReconstruction(parsed.operationId(), parsed.operationGeneration(),
+                        arena, arenaCut, bookieCut, admissionBirth, readyBirth, MODES.get(mode),
+                        ResolveClosedReconstruction.readDigest(body), ResolveClosedReconstruction.readDigest(body),
+                        ResolveClosedReconstruction.readDigest(body));
+            } catch (IllegalArgumentException invalid) {
+                throw new IOException("Invalid manifest reconstruction binding", invalid);
+            }
+        }
+    }
 
     private record CheckpointCommit(UUID operationId, SegmentControlCheckpoint.Reference reference) implements Command {
         @Override
@@ -558,6 +628,7 @@ final class SegmentArenaControlLog implements AutoCloseable {
     private boolean grantFreeSession;
     private long reconstructionNoAppendThrough = -1;
     private PendingReconstruction pendingReconstruction;
+    private ResolveManifestReconstruction pendingManifestReconstruction;
     private boolean verifiedReconstruction;
     private boolean sessionCloseReserved;
     private final boolean[] spacePressure;
@@ -875,23 +946,14 @@ final class SegmentArenaControlLog implements AutoCloseable {
                 original, null, true, files);
         observed.validateStorageFiles(identity, readyDataPaths);
         observed.recover(identity);
-        long copyRows = observed.committedCopies.values().stream().mapToLong(Map::size).sum();
-        long tailRows = observed.currentAllocations.values().stream()
-                .filter(grant -> grant.command().expectedGeneration() > 0).count();
-        rowBudget.charge((long) observed.currentAllocations.size() + observed.streamStarts.size()
-                + observed.selectedMoves.size() + observed.retiredSlots.size() + observed.retiredRanges.size()
-                + copyRows + tailRows, "Arena");
+        long tailRows = observed.chargeRecoveryRows(rowBudget);
         var copies = new HashMap<Long, Map<CopyKey, String>>();
         observed.committedCopies.forEach((allocation, rows) -> copies.put(allocation, Map.copyOf(rows)));
-        var history = new SegmentControlCheckpoint.Snapshot(observed.appliedThrough, observed.appliedOffset,
-                observed.appliedOperations.values().stream()
-                        .sorted(Comparator.comparingLong(AppliedOperation::sequence))
-                        .map(CheckpointOperation::new).toList());
         var result = new RecoveryDependencies(observed.inspection(), observed.allocationHighWatermark,
                 observed.retiredBookieCut, observed.reconstructionHistory(),
                 maxLogBytes - observed.nextOffset - observed.rotationReserveBytes()
                         >= 144 + ResolveClosedReconstruction.BYTES,
-                SegmentControlCheckpoint.reference(1, 0, history, maxLogBytes).digest(),
+                observed.recoveryHistoryDigest(observed.appliedThrough),
                 observed.currentAllocations.values().stream()
                         .map(grant -> new ObservedGrant(grant.command(), grant.allocationOrder()))
                         .sorted(Comparator.comparingLong(ObservedGrant::controlSequence)).toList(),
@@ -908,6 +970,23 @@ final class SegmentArenaControlLog implements AutoCloseable {
         }
         original.close();
         return result;
+    }
+
+    private String recoveryHistoryDigest(long through) throws IOException {
+        var history = new SegmentControlCheckpoint.Snapshot(through, appliedOffset,
+                appliedOperations.values().stream()
+                        .sorted(Comparator.comparingLong(AppliedOperation::sequence))
+                        .map(CheckpointOperation::new).toList());
+        return SegmentControlCheckpoint.reference(1, 0, history, maxLogBytes).digest();
+    }
+
+    private long chargeRecoveryRows(SegmentStorageInspector.RecoveryRows budget) throws IOException {
+        long copyRows = committedCopies.values().stream().mapToLong(Map::size).sum();
+        long tailRows = currentAllocations.values().stream()
+                .filter(grant -> grant.command().expectedGeneration() > 0).count();
+        budget.charge((long) currentAllocations.size() + streamStarts.size() + selectedMoves.size()
+                + retiredSlots.size() + retiredRanges.size() + copyRows + tailRows, "Arena");
+        return tailRows;
     }
 
     /** The bootstrap child already holds both existing guards and owns every reader, including failed opens. */
@@ -1027,6 +1106,9 @@ final class SegmentArenaControlLog implements AutoCloseable {
         long start;
         synchronized (this) {
             requireControlWritable();
+            if (pendingManifestReconstruction != null) {
+                throw new IOException("Pending manifest reconstruction prevents subsequent Arena writes");
+            }
             if (writing || pending != null || batch.isEmpty() || batch.size() > config.maxPendingEntries()) {
                 throw new IllegalArgumentException("Invalid or unresolved control batch");
             }
@@ -1050,7 +1132,8 @@ final class SegmentArenaControlLog implements AutoCloseable {
                     throw new IOException("First OPEN requires the verified original reconstruction and writer");
                 }
                 if ((command instanceof ResolveNeverAllocatedSession || command instanceof ResolveGrantFreeSession
-                        || command instanceof ResolveClosedReconstruction)
+                        || command instanceof ResolveClosedReconstruction
+                        || command instanceof ResolveManifestReconstruction)
                         && command != preparedSessionEnd) {
                     throw new IOException("DATA session resolution requires the original DATA lock");
                 }
@@ -1127,6 +1210,7 @@ final class SegmentArenaControlLog implements AutoCloseable {
                                 : command instanceof SegmentArenaMove || command instanceof ResolveNeverAllocatedSession
                                         || command instanceof ResolveGrantFreeSession
                                         || command instanceof ResolveClosedReconstruction
+                                        || command instanceof ResolveManifestReconstruction
                                         ? command.operationGeneration().value()
                                         : command.expectedGeneration() + 1 : 0;
                 results.add(new Result(status, command.operationId(), sequence, generation,
@@ -1970,9 +2054,105 @@ final class SegmentArenaControlLog implements AutoCloseable {
         }
     }
 
+    enum ManifestSettlementState { UNCHANGED, PENDING, SETTLED }
+
+    static ManifestSettlementState inspectManifestSettlement(IsolatedSegmentConfig config, SegmentFileHeader identity,
+            long maxLogBytes, SegmentDataFileLock guard, SegmentOwnedFiles files, List<Path> originals,
+            ProfileManifestClosedReady.Receipt ready, int ordinal, SegmentStorageInspector.RecoveryRows rows)
+            throws IOException {
+        try (var arena = reconstructionReplay(config, identity, maxLogBytes, new SegmentFileIo(), guard, files,
+                true, originals)) {
+            arena.chargeRecoveryRows(rows);
+            return arena.manifestSettlementState(ready, ordinal);
+        }
+    }
+
+    static void settleManifestReconstruction(IsolatedSegmentConfig config, SegmentFileHeader identity,
+            long maxLogBytes, SegmentFileIo io, SegmentDataFileLock dataGuard, SegmentDataFileLock controlGuard,
+            SegmentOwnedFiles files, List<Path> originals, ManifestSegmentStorage.ManifestSettlementPermit permit)
+            throws IOException {
+        dataGuard.requireHeld(config.directory().resolve("isolated.lock"));
+        try (var arena = reconstructionReplay(config, identity, maxLogBytes, io, controlGuard, files,
+                false, originals)) {
+            var ready = permit.ready();
+            int ordinal = permit.ordinal();
+            if (arena.manifestSettlementState(ready, ordinal) != permit.state()) {
+                throw new IOException("Manifest settlement state changed after its complete preflight");
+            }
+            permit.checkpoint().check();
+            if (permit.state() == ManifestSettlementState.PENDING) {
+                var command = manifestReconstructionCommand(ready, ordinal);
+                arena.preparedSessionEnd = command;
+                if (arena.submitBatch(List.of(command)).get(0).status() != Status.APPLIED_DURABLE) {
+                    throw new IOException("Original manifest epoch resolution did not apply");
+                }
+            }
+        }
+    }
+
+    private ManifestSettlementState manifestSettlementState(ProfileManifestClosedReady.Receipt ready, int ordinal)
+            throws IOException {
+        var admitted = ready.admitted().admission();
+        ProfileManifestClosedAdmission.Arena original = admitted.arenas().get(ordinal);
+        var epoch = admitted.scope().arenas().get(ordinal);
+        var point = original.control();
+        requireQuiescentState();
+        if (identity.manifest() == null || !identity.manifest().identity().equals(admitted.scope().manifest())
+                || !identity.arenaId().equals(epoch.id()) || sessionEpoch == 0 || sessionEpoch != epoch.epoch()
+                || physicalGeneration.value() != point.physical() || checkpointGeneration != point.checkpoint()
+                || !inspection().recordedQuarantineFiles().isEmpty()) {
+            throw new IOException("Manifest settlement lost its original Arena identity or control generation");
+        }
+        if (pendingManifestReconstruction != null) {
+            if (!pendingManifestReconstruction.equals(manifestReconstructionCommand(ready, ordinal))
+                    || !original.sessionOpen()
+                    || appliedThrough - 1 != point.cut() || sessionOpen || durableThrough != appliedThrough) {
+                throw new IOException("Manifest settlement does not match the exact original resolution");
+            }
+            return ManifestSettlementState.SETTLED;
+        }
+        if (appliedThrough != point.cut() || sessionOpen != original.sessionOpen()
+                || !point.history().equals(recoveryHistoryDigest(appliedThrough))) {
+            throw new IOException("Manifest settlement lost its original Arena control cut");
+        }
+        requireReconstructionMode(original.mode(), admitted.bookie().cut());
+        if (!sessionOpen) {
+            if (requireDurableSessionEnd() != SessionEnd.HEALTHY_CLOSE) {
+                throw new IOException("Manifest settlement requires a healthy closed nonparticipant");
+            }
+            return ManifestSettlementState.UNCHANGED;
+        }
+        if (currentAllocations.isEmpty()) {
+            requireUnclosedResolution();
+            return ManifestSettlementState.UNCHANGED;
+        }
+        if (!canResolveSession() || durableThrough != appliedThrough || sessionCloseReserved
+                || maxLogBytes - nextOffset - rotationReserveBytes()
+                        < recordBytes(manifestReconstructionCommand(ready, ordinal))) {
+            throw new IOException("Original manifest epoch cannot fit its resolution and rotation reserve");
+        }
+        return ManifestSettlementState.PENDING;
+    }
+
+    private static ResolveManifestReconstruction manifestReconstructionCommand(ProfileManifestClosedReady.Receipt ready,
+            int ordinal) {
+        var admitted = ready.admitted().admission();
+        var epoch = admitted.scope().arenas().get(ordinal);
+        var original = admitted.arenas().get(ordinal);
+        return new ResolveManifestReconstruction(admitted.operation(), new Generation(epoch.epoch()), epoch.id(),
+                original.control().cut(), admitted.bookie().cut(), ready.admitted().birth(), ready.birth(),
+                original.mode(), original.control().history(), ready.admitted().digest(), ready.digest());
+    }
+
     private static SegmentArenaControlLog reconstructionReplay(IsolatedSegmentConfig config, SegmentFileHeader identity,
             long maxLogBytes, SegmentFileIo io, SegmentDataFileLock guard, SegmentOwnedFiles files,
             boolean inspection) throws IOException {
+        return reconstructionReplay(config, identity, maxLogBytes, io, guard, files, inspection, List.of());
+    }
+
+    private static SegmentArenaControlLog reconstructionReplay(IsolatedSegmentConfig config, SegmentFileHeader identity,
+            long maxLogBytes, SegmentFileIo io, SegmentDataFileLock guard, SegmentOwnedFiles files,
+            boolean inspection, List<Path> originals) throws IOException {
         guard.requireHeld(config.directory().toRealPath().resolve("arena-control.lock"));
         Path path = config.directory().resolve("arena-control");
         FileChannel original = inspection ? SegmentOwnedFiles.openRegularReadOnly(files, path)
@@ -1980,7 +2160,7 @@ final class SegmentArenaControlLog implements AutoCloseable {
                         LinkOption.NOFOLLOW_LINKS);
         var log = new SegmentArenaControlLog(config, identity, maxLogBytes, io, original, null, inspection, files);
         try {
-            log.validateStorageFiles(identity);
+            log.validateStorageFiles(identity, originals);
             log.recover(identity);
             return log;
         } catch (IOException | RuntimeException | Error failure) {
@@ -2377,7 +2557,7 @@ final class SegmentArenaControlLog implements AutoCloseable {
     synchronized void requireQuiescentRecovery(IsolatedSegmentConfig otherConfig,
                                                SegmentFileHeader otherIdentity) throws IOException {
         requireQuiescentControl(otherConfig, otherIdentity);
-        if (sessionOpen || sessionOwner != null) {
+        if (sessionOpen || sessionOwner != null || pendingManifestReconstruction != null) {
             throw new IOException("Unclosed DATA writer session prevents physical reopen");
         }
     }
@@ -2391,7 +2571,8 @@ final class SegmentArenaControlLog implements AutoCloseable {
         requireQuiescentState();
         if (identity.manifest() == null || sessionEpoch == 0 || sessionOwner != null
                 || checkpointing || durableThrough != appliedThrough
-                || pendingReconstruction != null || bookieCut < requiredMoveBookieCut()
+                || pendingReconstruction != null || pendingManifestReconstruction != null
+                || bookieCut < requiredMoveBookieCut()
                 || bookieCut < requiredRetiredBookieCut() || !inspection().recordedQuarantineFiles().isEmpty()) {
             throw new IOException("Manifest Arena requires a recoverable session and its original Bookie cut");
         }
@@ -2617,6 +2798,9 @@ final class SegmentArenaControlLog implements AutoCloseable {
                 reference, maxLogBytes, (operation, compactedHistory) -> {
             Command command = decodeCommand(operation.record(), operation.sequence());
             validateCommand(command);
+            if (command instanceof ResolveManifestReconstruction) {
+                throw new IOException("Pending manifest reconstruction requires its physical predecessor");
+            }
             if (appliedOperations.containsKey(command.operationId())) {
                 throw new IOException("Repeated operation in Arena checkpoint");
             }
@@ -2753,6 +2937,7 @@ final class SegmentArenaControlLog implements AutoCloseable {
         grantFreeSession = false;
         reconstructionNoAppendThrough = -1;
         pendingReconstruction = null;
+        pendingManifestReconstruction = null;
         verifiedReconstruction = false;
         checkpointGeneration = 0;
         publishedCheckpoint = null;
@@ -2852,6 +3037,10 @@ final class SegmentArenaControlLog implements AutoCloseable {
             }
             int version = body.getInt();
             int action = body.getInt();
+            if (version == 2 && action == ResolveManifestReconstruction.ACTION
+                    && body.remaining() == ResolveManifestReconstruction.BYTES - 8) {
+                return ResolveManifestReconstruction.decode(parsed, body);
+            }
             if (version == 2 && body.remaining() == ResolveClosedReconstruction.BYTES - 8
                     && (action == ResolveClosedReconstruction.LEGACY_ACTION
                         || action == ResolveClosedReconstruction.RECONSTRUCT_TAILS_ACTION)) {
@@ -3044,6 +3233,9 @@ final class SegmentArenaControlLog implements AutoCloseable {
     }
 
     private Status apply(Command command) throws IOException {
+        if (pendingManifestReconstruction != null) {
+            throw new IOException("Unexpected control suffix after pending manifest reconstruction");
+        }
         AppliedOperation prior = appliedOperations.get(command.operationId());
         if (prior != null) {
             if (!prior.command().equals(command)) {
@@ -3120,6 +3312,34 @@ final class SegmentArenaControlLog implements AutoCloseable {
             pendingReconstruction = new PendingReconstruction(resolution.operationId(), sessionEpoch, binding);
             appliedOperations.put(command.operationId(), new AppliedOperation(command, Status.APPLIED_DURABLE,
                     appliedThrough));
+            return Status.APPLIED_DURABLE;
+        }
+        if (command instanceof ResolveManifestReconstruction resolution) {
+            if (identity.manifest() == null || !identity.arenaId().equals(resolution.arena())
+                    || sessionEpoch != resolution.expectedGeneration() || !canResolveSession()
+                    || currentAllocations.isEmpty() || resolution.arenaCut() != appliedThrough - 1
+                    || resolution.arenaCut() <= reconstructionNoAppendThrough
+                    || !resolution.history().equals(recoveryHistoryDigest(resolution.arenaCut()))) {
+                throw new IOException("Invalid original manifest reconstruction predecessor");
+            }
+            requireReconstructionMode(resolution.mode(), resolution.bookieCut());
+            if (resolution.mode() == ProfileClosedReconstruction.HistoryMode.RECONSTRUCTED_FULL_REUSE) {
+                var healthy = observeReconstructionTails();
+                for (var allocation : currentReusedAllocations()) {
+                    long end = allocation.offset() + allocation.blocks() * BLOCK_BYTES;
+                    var tail = healthy.get(allocation.allocationId());
+                    if (tail == null || tail.end() != end) {
+                        allocationTails.put(allocation.allocationId(), new AllocationTail(allocation.allocationId(),
+                                allocation.generation(), end, TailSource.RECONSTRUCTION));
+                    }
+                }
+            }
+            sessionOpen = false;
+            grantFreeSession = false;
+            reconstructionNoAppendThrough = resolution.arenaCut();
+            pendingManifestReconstruction = resolution;
+            appliedOperations.put(command.operationId(),
+                    new AppliedOperation(command, Status.APPLIED_DURABLE, appliedThrough));
             return Status.APPLIED_DURABLE;
         }
         if (command instanceof DataSession session) {

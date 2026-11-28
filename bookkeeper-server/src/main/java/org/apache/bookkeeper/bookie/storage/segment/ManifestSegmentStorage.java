@@ -146,6 +146,39 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
     record SwitchPrefixObservation(ProfileManifestClosedReady.Receipt ready,
             List<List<SegmentManifestSwitchPrefix.Phase>> arenas) { }
 
+    record ManifestSettlementObservation(ProfileManifestClosedReady.Receipt ready, List<UUID> settledArenas) { }
+
+    static final class ManifestSettlementPermit {
+        private final ProfileManifestClosedReady.Receipt ready;
+        private final int ordinal;
+        private final SegmentArenaControlLog.ManifestSettlementState state;
+        private final SegmentDataRecovery.AuditCheckpoint checkpoint;
+
+        private ManifestSettlementPermit(ProfileManifestClosedReady.Receipt ready, int ordinal,
+                SegmentArenaControlLog.ManifestSettlementState state, SegmentDataRecovery.AuditCheckpoint checkpoint) {
+            this.ready = ready;
+            this.ordinal = ordinal;
+            this.state = state;
+            this.checkpoint = checkpoint;
+        }
+
+        ProfileManifestClosedReady.Receipt ready() {
+            return ready;
+        }
+
+        int ordinal() {
+            return ordinal;
+        }
+
+        SegmentArenaControlLog.ManifestSettlementState state() {
+            return state;
+        }
+
+        SegmentDataRecovery.AuditCheckpoint checkpoint() {
+            return checkpoint;
+        }
+    }
+
     static final class LockedManifestImages {
         final SegmentClosedReconstruction.PreparedManifestAdmission admission;
         final ProfileManifestPreparation.Receipt attempt;
@@ -818,6 +851,128 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
         requireSwitchAuditLive(deadline);
     }
 
+    /** Resolve only the original granted Arena epochs. Ordinary startup still rejects this pending graph. */
+    ManifestSettlementObservation settleClosedManifest(ProfileManifestClosedAdmission.Scope scope, UUID operation,
+            int maximumRows, long maximumDataReadBytes, Duration timeout, ZKProfileReservationStore reservations,
+            SegmentClosedReconstruction.OldPublisher publisher, SegmentFileIo io) throws Exception {
+        requireSwitchScope(scope);
+        Objects.requireNonNull(operation);
+        Objects.requireNonNull(publisher);
+        Objects.requireNonNull(io);
+        if (maximumDataReadBytes < manifestSettlementDataReadBytes(manifest)) {
+            throw new IOException("Manifest settlement exceeds its full DATA read bound");
+        }
+        long deadline = reservations.manifestReadyReadDeadline(
+                SegmentClosedReconstruction.manifestClosedDeadline(timeout));
+        return withRecoveryGuardsUntil(maximumRows, deadline, manifestImageDataBytes(),
+                manifestSwitchControlBytes(manifest), paths -> {
+                    var ready = reservations.readManifestClosedReady(scope, deadline);
+                    if (ready == null || !operation.equals(ready.ready().operation())) {
+                        throw new IOException("Manifest settlement requires its original native READY");
+                    }
+                    var stages = members.stream().map(member -> member.config.directory()
+                            .resolve(".closed-manifest-image-" + operation)).toList();
+                    var nativeIo = new NativeIOImpl();
+                    var buffer = ByteBuffer.allocate(SegmentClosedReconstruction.COPY_BYTES);
+                    var protectedObjects = new HashSet<>(paths);
+                    SegmentDataRecovery.AuditCheckpoint live = () -> requireSwitchAuditLive(deadline);
+                    SegmentDataRecovery.AuditCheckpoint authority =
+                            () -> requireSwitchAuthority(ready, reservations, publisher, deadline);
+                    var placement = observeSwitchPlacements(ready, stages, protectedObjects, nativeIo, buffer, live);
+                    requireInstalledSwitch(placement);
+                    requireRecoveryPaths(paths, deadline);
+                    var states = inspectManifestSettlement(ready, paths, stages, placement, maximumRows, deadline);
+                    authority.check();
+                    for (int i = 0; i < members.size(); i++) {
+                        live.check();
+                        var member = members.get(i);
+                        SegmentClosedReconstruction.syncPublicationDirectories(member.owned, member.config.directory(),
+                                stages.get(i));
+                    }
+                    for (int i = 0; i < members.size(); i++) {
+                        var state = states.get(i);
+                        if (state == SegmentArenaControlLog.ManifestSettlementState.UNCHANGED) {
+                            continue;
+                        }
+                        authority.check();
+                        var member = members.get(i);
+                        List<Path> originals = SegmentManifestSwitchPrefix.originalPaths(member.config.directory(),
+                                stages.get(i), placement.get(i));
+                        SegmentArenaControlLog.settleManifestReconstruction(member.config, member.identity,
+                                limits.controlLogBytes(), io, member.dataGuard, member.controlGuard, member.owned,
+                                originals, new ManifestSettlementPermit(ready, i, state, authority));
+                        authority.check();
+                    }
+                    requireInstalledSwitch(observeSwitchPlacements(ready, stages, protectedObjects,
+                            nativeIo, buffer, live));
+                    requireRecoveryPaths(paths, deadline);
+                    var after = inspectManifestSettlement(ready, paths, stages, placement, maximumRows, deadline);
+                    var settled = new ArrayList<UUID>();
+                    for (int i = 0; i < members.size(); i++) {
+                        var expected = states.get(i) == SegmentArenaControlLog.ManifestSettlementState.UNCHANGED
+                                ? SegmentArenaControlLog.ManifestSettlementState.UNCHANGED
+                                : SegmentArenaControlLog.ManifestSettlementState.SETTLED;
+                        if (after.get(i) != expected) {
+                            throw new IOException("Manifest settlement did not confirm the complete original vector");
+                        }
+                        if (expected == SegmentArenaControlLog.ManifestSettlementState.SETTLED) {
+                            settled.add(members.get(i).identity.arenaId());
+                        }
+                    }
+                    authority.check();
+                    return new ManifestSettlementObservation(ready, List.copyOf(settled));
+                });
+    }
+
+    private List<SegmentArenaControlLog.ManifestSettlementState> inspectManifestSettlement(
+            ProfileManifestClosedReady.Receipt ready, List<FileIdentity> paths, List<Path> stages,
+            List<List<SegmentManifestSwitchPrefix.Phase>> placement, int maximumRows, long deadline) throws Exception {
+        var rows = new SegmentStorageInspector.RecoveryRows(maximumRows);
+        var admitted = ready.admitted().admission();
+        var bookie = SegmentBookieControlLog.inspectRecoveryDependencies(control, bookieIdentity,
+                limits.controlLogBytes(), key, validator, rows, bookieGuard, bookieFiles, List.of());
+        requireOriginalSwitchBookie(admitted, paths, bookie);
+        var states = new ArrayList<SegmentArenaControlLog.ManifestSettlementState>(members.size());
+        boolean unfinished = false;
+        boolean participating = false;
+        for (int i = 0; i < members.size(); i++) {
+            requireRecoveryObservationLive(deadline);
+            var member = members.get(i);
+            var root = member.config.directory();
+            if (!admitted.arenas().get(i).control().root().equals(paths.get(i + 1))) {
+                throw new IOException("Manifest settlement lost the original Arena root");
+            }
+            member.dataGuard.requireHeld(root.resolve("isolated.lock"));
+            member.identity.requireStoredManifest(member.config, -4, member.owned);
+            var state = SegmentArenaControlLog.inspectManifestSettlement(member.config, member.identity,
+                    limits.controlLogBytes(), member.controlGuard, member.owned,
+                    SegmentManifestSwitchPrefix.originalPaths(root, stages.get(i), placement.get(i)), ready, i, rows);
+            if (unfinished && state == SegmentArenaControlLog.ManifestSettlementState.SETTLED) {
+                throw new IOException("Manifest settlement skips an earlier unresolved Arena");
+            }
+            unfinished |= state == SegmentArenaControlLog.ManifestSettlementState.PENDING;
+            participating |= state != SegmentArenaControlLog.ManifestSettlementState.UNCHANGED;
+            states.add(state);
+        }
+        if (!participating) {
+            throw new IOException("Manifest settlement requires at least one original granted epoch");
+        }
+        return states;
+    }
+
+    static long manifestSettlementDataReadBytes(SegmentArenaManifest manifest) throws IOException {
+        long files = manifest.arenas().stream().mapToLong(SegmentArenaManifest.Arena::dataFiles).sum();
+        return Math.addExact(manifestSwitchDataReadBytes(manifest), Math.multiplyExact(files, 4096L));
+    }
+
+    private static void requireInstalledSwitch(List<List<SegmentManifestSwitchPrefix.Phase>> placement)
+            throws IOException {
+        if (placement.stream().flatMap(List::stream)
+                .anyMatch(phase -> phase != SegmentManifestSwitchPrefix.Phase.INSTALLED)) {
+            throw new IOException("Manifest settlement requires its complete installed DATA vector");
+        }
+    }
+
     private void installSwitchData(List<Path> stages, List<List<SegmentManifestSwitchPrefix.Phase>> placements,
             NativeIOImpl nativeIo, SegmentDataRecovery.AuditCheckpoint authority) throws IOException {
         for (int arena = 0; arena < members.size(); arena++) {
@@ -926,12 +1081,7 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
 
     private void requireOriginalSwitchCut(ProfileManifestClosedAdmission admitted, List<FileIdentity> paths,
             RecoveryDependencies actual) throws IOException {
-        var bookie = actual.bookie();
-        var point = new ProfileManifestClosedAdmission.ControlPoint(paths.get(0), bookie.observedSequence(),
-                bookie.physicalGeneration(), bookie.checkpointGeneration(), bookie.historyDigest());
-        if (!point.equals(admitted.bookie()) || bookie.ledgers().size() != admitted.ledgers().size()) {
-            throw new IOException("Manifest READY switch lost its original Bookie control cut");
-        }
+        requireOriginalSwitchBookie(admitted, paths, actual.bookie());
         for (int i = 0; i < members.size(); i++) {
             var original = admitted.arenas().get(i);
             var current = actual.arenas().get(i).control();
@@ -944,11 +1094,21 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
                 throw new IOException("Manifest READY switch lost its original Arena control cut");
             }
         }
+    }
+
+    private void requireOriginalSwitchBookie(ProfileManifestClosedAdmission admitted, List<FileIdentity> paths,
+            SegmentBookieControlLog.RecoveryDependencies bookie) throws IOException {
+        var point = new ProfileManifestClosedAdmission.ControlPoint(paths.get(0), bookie.observedSequence(),
+                bookie.physicalGeneration(), bookie.checkpointGeneration(), bookie.historyDigest());
+        if (!point.equals(admitted.bookie()) || bookie.ledgers().size() != admitted.ledgers().size()) {
+            throw new IOException("Manifest READY switch lost its original Bookie control cut");
+        }
         for (int i = 0; i < admitted.ledgers().size(); i++) {
             var member = admitted.ledgers().get(i);
             var context = bookie.ledgers().get(i).context();
+            int shard = shard(context);
             if (!context.equals(member.member().context())
-                    || !new LedgerRoute(member.shard(), member.arena()).equals(actual.ledgerRoutes().get(context))) {
+                    || member.shard() != shard || member.arena() != manifest.arenaForShard(shard)) {
                 throw new IOException("Manifest READY switch lost its original local ledger route");
             }
         }

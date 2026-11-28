@@ -94,7 +94,9 @@
 
 步骤 7→14 增加 [固定 manifest 的 READY 切换前缀观察](local-storage/README.md#固定-manifest-的-ready-切换前缀观察)。active 名部分缺失时，重新取得原图锁并按全局顺序核对完整原对象和候选向量。原控制切点可用已验证的 retained 路径只读回放。
 
-步骤 7→14 接通 [固定 manifest 的受控物理 DATA 切换](local-storage/README.md#固定-manifest-的受控物理-data-切换)。原进程见证、原 schema 2 requirements 与未前进的原 G1 在整组原锁内通过重验后，按顺序改名并同步两个目录。相同父 JVM 可持原见证重验未确认的布局并续接，全部旧 inode 保留。控制结算、清理、后继 OPEN 和生产持续隔离待独立验收。
+步骤 7→14 接通 [固定 manifest 的受控物理 DATA 切换](local-storage/README.md#固定-manifest-的受控物理-data-切换)。原进程见证、原 schema 2 requirements 与未前进的原 G1 在整组原锁内通过重验后，按顺序改名并同步两个目录。相同父 JVM 可持原见证重验未确认的布局并续接，全部旧 inode 保留。
+
+步骤 7→14 增加 [固定 manifest 的原 Arena epoch 结算](local-storage/README.md#固定-manifest-的原-arena-epoch-结算)。重新核验全 I 和原切点，只按序结算原先有 grant 的未关闭 Arena。新 owner 从实际日志重放精确的结算前缀再续接。部分及完整待重开图均拒绝普通启动。清理、后继 OPEN 和生产持续隔离待独立验收。
 
 步骤 14/16 补充公开 writer JVM 异常退出后的 OPEN 恢复验证。子进程经公开 SDK 确认 3/3/3 两条 DATA 后直接 `halt(23)`。三个原 Bookie 继续运行。新 ZK session、SDK、协调器与实际注册池从原 OPEN 状态恢复到 `CLOSED(1, 35)`，独立只读池通过公开 SDK 读回原字节并完成资源排空。最终五项定向回归通过。此证据限定于客户端进程退出，详见 [profile-wire](profile-wire/README.md#公开-writer-jvm-退出后的-open-账本恢复)。
 
