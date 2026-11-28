@@ -1334,6 +1334,15 @@ final class SegmentDataRecovery {
             IsolatedSegmentConfig config, SegmentFileHeader identity, SegmentArenaControlLog authority,
             SegmentBookieControlLog bookie, SegmentFileIo syncIo, int maxEntries, int maxStreams,
             FileLock writerLock, SegmentDerivedIndex index, ProfileReceiveBudget recoveryBudget) throws IOException {
+        return recoverIndexedLocallyReadableInventoryWhileLocked(config, identity, authority, bookie, syncIo,
+                maxEntries, maxStreams, writerLock, index, recoveryBudget, null);
+    }
+
+    static PhysicalInventory recoverIndexedLocallyReadableInventoryWhileLocked(
+            IsolatedSegmentConfig config, SegmentFileHeader identity, SegmentArenaControlLog authority,
+            SegmentBookieControlLog bookie, SegmentFileIo syncIo, int maxEntries, int maxStreams,
+            FileLock writerLock, SegmentDerivedIndex index, ProfileReceiveBudget recoveryBudget,
+            AuditCheckpoint checkpoint) throws IOException {
         synchronized (authority) {
             try (var scanCredit = recoveryBudget == null ? null
                     : recoveryBudget.reserveDataWorkingSet(scanCapacity(config, authority,
@@ -1341,7 +1350,7 @@ final class SegmentDataRecovery {
                 SegmentDerivedIndex.RecoveryCoverage seed = index == null ? null
                         : index.recoveryCoverage(authority, bookie, maxEntries).orElse(null);
                 return scanLocallyReadableInventory(config, identity, authority, bookie, syncIo,
-                        maxEntries, maxStreams, writerLock, seed, recoveryBudget);
+                        maxEntries, maxStreams, writerLock, seed, recoveryBudget, checkpoint);
             }
         }
     }
@@ -1351,13 +1360,22 @@ final class SegmentDataRecovery {
             SegmentBookieControlLog bookie, SegmentFileIo syncIo, int maxEntries, int maxStreams,
             FileLock writerLock, SegmentDerivedIndex.RecoveryCoverage seed, ProfileReceiveBudget recoveryBudget)
             throws IOException {
+        return scanLocallyReadableInventory(config, identity, authority, bookie, syncIo, maxEntries, maxStreams,
+                writerLock, seed, recoveryBudget, null);
+    }
+
+    private static PhysicalInventory scanLocallyReadableInventory(
+            IsolatedSegmentConfig config, SegmentFileHeader identity, SegmentArenaControlLog authority,
+            SegmentBookieControlLog bookie, SegmentFileIo syncIo, int maxEntries, int maxStreams, FileLock writerLock,
+            SegmentDerivedIndex.RecoveryCoverage seed, ProfileReceiveBudget recoveryBudget,
+            AuditCheckpoint checkpoint) throws IOException {
         if (syncIo == null || maxEntries < 1 || maxStreams < 1 || writerLock == null) {
             throw new IllegalArgumentException("Bounded DATA inventory, sync and writer lock required");
         }
         long readCut = bookie.recoveryReadCut(config, identity);
         long arenaCut = authority.appliedThrough();
         PhysicalInventory inventory = scanWhileLocked(config, identity, authority, syncIo,
-                maxEntries, maxStreams, null, bookie, writerLock, seed, recoveryBudget);
+                maxEntries, maxStreams, null, bookie, writerLock, seed, recoveryBudget, checkpoint);
         if (readCut != bookie.recoveryReadCut(config, identity) || arenaCut != authority.appliedThrough()) {
             throw new IOException("Recovery control cut changed before locator publication");
         }
@@ -1477,6 +1495,15 @@ final class SegmentDataRecovery {
                                                     SegmentBookieControlLog bookie, FileLock writerLock,
                                                     SegmentDerivedIndex.RecoveryCoverage seed,
                                                     ProfileReceiveBudget recoveryBudget) throws IOException {
+        return scanWhileLocked(config, identity, authority, syncIo, maxEntries, maxStreams, stream, bookie,
+                writerLock, seed, recoveryBudget, null);
+    }
+
+    private static PhysicalInventory scanWhileLocked(IsolatedSegmentConfig config, SegmentFileHeader identity,
+            SegmentArenaControlLog authority, SegmentFileIo syncIo, int maxEntries, int maxStreams,
+            StreamProbe stream, SegmentBookieControlLog bookie, FileLock writerLock,
+            SegmentDerivedIndex.RecoveryCoverage seed, ProfileReceiveBudget recoveryBudget,
+            AuditCheckpoint checkpoint) throws IOException {
         if (!writerLock.isValid() || !authority.matchesScope(config, identity)) {
             throw new IOException("Arena authority does not match the DATA scope");
         }
@@ -1546,6 +1573,9 @@ final class SegmentDataRecovery {
             }
         }
         for (int file = 0; file < config.dataFiles(); file++) {
+            if (checkpoint != null) {
+                checkpoint.check();
+            }
             try (FileChannel data = syncIo == null
                     ? SegmentOwnedFiles.open(authority.ownedFiles(), IsolatedSegmentFiles.dataPath(config, file),
                             StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)
@@ -1565,6 +1595,9 @@ final class SegmentDataRecovery {
                     throw new IOException("Invalid recovery allocation high watermark");
                 }
                 for (long offset = 4096; offset < end;) {
+                    if (checkpoint != null) {
+                        checkpoint.check();
+                    }
                     long retiredEnd = authority.retiredExtentEnd(file, offset);
                     if (retiredEnd > offset) {
                         offset = retiredEnd;
@@ -1702,7 +1735,13 @@ final class SegmentDataRecovery {
                     }
                 }
                 if (syncIo != null) {
+                    if (checkpoint != null) {
+                        checkpoint.check();
+                    }
                     syncIo.force(data, false);
+                    if (checkpoint != null) {
+                        checkpoint.check();
+                    }
                 }
             }
         }

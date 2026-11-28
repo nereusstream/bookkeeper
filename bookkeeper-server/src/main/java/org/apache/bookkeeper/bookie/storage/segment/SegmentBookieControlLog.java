@@ -59,6 +59,7 @@ import org.apache.bookkeeper.common.profile.startup.ManifestIdentity;
 import org.apache.bookkeeper.common.profile.startup.RollbackSafetyFacts;
 import org.apache.bookkeeper.common.profile.wire.ProfileLedgerContext;
 import org.apache.bookkeeper.common.profile.wire.ProfileOperationCodec;
+import org.apache.bookkeeper.common.util.nativeio.NativeIOImpl;
 import org.apache.bookkeeper.discover.BookieRouteBinding;
 import org.apache.bookkeeper.discover.profile.ProfileDeleteDelivery;
 import org.apache.bookkeeper.discover.profile.ProfileDeleteHandoff;
@@ -1227,6 +1228,10 @@ final class SegmentBookieControlLog implements AutoCloseable {
     private Path activeJournal() {
         return rotationRoot == null ? config.directory().resolve("bookie-control")
                 : SegmentControlRotation.path(config, SegmentControlFormat.Owner.BOOKIE, rotationRoot.generation());
+    }
+
+    synchronized void requireObservedJournal(SegmentManifestAccessObservation access) throws IOException {
+        access.requireObservedFile(activeJournal(), ownedFiles.fileIdentity(channel, new NativeIOImpl()));
     }
 
     static SegmentBookieControlLog openManifestWhileLocked(IsolatedSegmentConfig config, SegmentFileHeader identity,

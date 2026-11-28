@@ -46,6 +46,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import org.apache.bookkeeper.common.profile.startup.ManifestIdentity;
+import org.apache.bookkeeper.common.util.nativeio.NativeIO.FileIdentity;
 import org.apache.bookkeeper.common.util.nativeio.NativeIOImpl;
 
 /** Point-in-time access observation of one offline Profile manifest, with no publication authority. */
@@ -467,11 +468,27 @@ final class SegmentManifestAccessObservation {
         return value.longValue();
     }
 
+    void requireObservedFile(Path path, FileIdentity descriptor)
+            throws IOException {
+        var original = files.get(path);
+        if (original == null || original.device() != descriptor.device() || original.inode() != descriptor.inode()) {
+            throw new IOException("Opened file differs from the observed manifest object: " + path);
+        }
+    }
+
     void requireCurrent(SegmentArenaManifest manifest, IsolatedSegmentConfig runtime, Set<Path> writes)
             throws IOException {
+        requireCurrentAfterJournalAppends(manifest, runtime, writes, Map.of());
+    }
+
+    void requireCurrentAfterJournalAppends(SegmentArenaManifest manifest, IsolatedSegmentConfig runtime,
+            Set<Path> writes, Map<Path, Long> growth) throws IOException {
         if (!manifestIdentity.equals(manifest.identity()) || !expectedRoots.equals(expectedRoots(manifest, runtime))
                 || !requiredWrites.equals(writes)) {
             throw new IOException("Access observation does not belong to this complete manifest and file use");
+        }
+        if (!requiredWrites.containsAll(growth.keySet()) || growth.values().stream().anyMatch(bytes -> bytes <= 0)) {
+            throw new IOException("Unexpected manifest journal growth");
         }
         for (var entry : roots.entrySet()) {
             if (!entry.getValue().equals(Identity.current(entry.getKey(), true))) {
@@ -495,6 +512,11 @@ final class SegmentManifestAccessObservation {
                         }
                     } else {
                         var expected = files.get(path);
+                        long appended = growth.getOrDefault(path, 0L);
+                        if (expected != null && appended != 0) {
+                            expected = new Identity(expected.device(), expected.inode(), expected.uid(), expected.gid(),
+                                    expected.mode(), Math.addExact(expected.size(), appended));
+                        }
                         if (expected == null || !expected.equals(Identity.current(path, false)) || !seen.add(path)) {
                             throw new IOException("Observed manifest file inventory changed: " + path);
                         }

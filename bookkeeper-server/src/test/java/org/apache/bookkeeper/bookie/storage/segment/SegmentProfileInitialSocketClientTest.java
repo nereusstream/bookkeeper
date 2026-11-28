@@ -19727,10 +19727,15 @@ public class SegmentProfileInitialSocketClientTest {
         observeManifestNativeClosedCohort(ManifestClosedAudit.FIRST_OPEN_FACTS);
     }
 
+    @Test
+    public void durablyOpensAndResumesManifestSuccessorsWithoutAdmission() throws Exception {
+        observeManifestNativeClosedCohort(ManifestClosedAudit.FIRST_OPEN_WRITE);
+    }
+
     private enum ManifestClosedAudit {
         OPEN, NATIVE, DATA, SOURCES, ADMISSION, ADMISSION_DELETE, ADMISSION_SOURCE, PREPARATION, PREPARATION_FORCE,
         READY, READY_SOURCE, SWITCH_PREFIX, SWITCH_DATA, SWITCH_RACE, SETTLE, SETTLE_ROTATE, SETTLE_ROTATE_REUSE,
-        FIRST_OPEN_FACTS
+        FIRST_OPEN_FACTS, FIRST_OPEN_WRITE
     }
 
     private record ManifestSwitchNative(ManifestRequirements required, ZKProfileReservationStore reservations,
@@ -19747,7 +19752,8 @@ public class SegmentProfileInitialSocketClientTest {
                 || audit == ManifestClosedAudit.PREPARATION_FORCE;
         boolean reused = audit == ManifestClosedAudit.SETTLE_ROTATE_REUSE;
         boolean firstOpen = audit == ManifestClosedAudit.FIRST_OPEN_FACTS;
-        boolean rotate = audit == ManifestClosedAudit.SETTLE_ROTATE || reused || firstOpen;
+        boolean writeFirstOpen = audit == ManifestClosedAudit.FIRST_OPEN_WRITE;
+        boolean rotate = audit == ManifestClosedAudit.SETTLE_ROTATE || reused || firstOpen || writeFirstOpen;
         boolean settle = audit == ManifestClosedAudit.SETTLE || rotate;
         boolean switching = audit == ManifestClosedAudit.SWITCH_DATA || audit == ManifestClosedAudit.SWITCH_RACE
                 || settle;
@@ -19894,12 +19900,12 @@ public class SegmentProfileInitialSocketClientTest {
                             if (switching) {
                                 third.service.close();
                                 if (settle) {
-                                    var firstOpenFixture = firstOpen
+                                    var firstOpenFixture = firstOpen || writeFirstOpen
                                             ? firstOpenFixture(fixture, layout, access, source, metadata, sdk,
                                                     contexts.get(2).ledgerId())
                                             : null;
                                     assertManifestSettlement(layout, rows, receipt, switchNative, publisher,
-                                            rotate, reused, firstOpenFixture);
+                                            rotate, reused, firstOpenFixture, writeFirstOpen);
                                 } else {
                                     assertManifestDataSwitch(fixture, layout, rows, receipt, switchNative, publisher,
                                             plainPublisher, audit == ManifestClosedAudit.SWITCH_RACE, () -> {
@@ -20226,7 +20232,7 @@ public class SegmentProfileInitialSocketClientTest {
     private static void assertManifestSettlement(ManifestWireLayout layout, int rows,
             ProfileManifestClosedReady.Receipt ready, ManifestSwitchNative nativeState,
             SegmentClosedReconstruction.OldPublisher publisher, boolean rotate, boolean reused,
-            ManifestFirstOpenFixture firstOpen) throws Exception {
+            ManifestFirstOpenFixture firstOpen, boolean writeFirstOpen) throws Exception {
         var manifest = layout.manifest();
         var admitted = ready.admitted().admission();
         var scope = admitted.scope();
@@ -20352,10 +20358,246 @@ public class SegmentProfileInitialSocketClientTest {
                         target, reused);
             }
         }
-        if (firstOpen != null) {
+        if (writeFirstOpen) {
+            assertDurableManifestFirstOpen(layout, rows, ready, nativeState, publisher, stages, firstOpen, first);
+        } else if (firstOpen != null) {
             assertManifestFirstOpenObservation(layout, rows, ready, nativeState, publisher, stages, first,
                     firstOpen);
         }
+    }
+
+    private static void assertDurableManifestFirstOpen(ManifestWireLayout layout, int rows,
+            ProfileManifestClosedReady.Receipt ready, ManifestSwitchNative nativeState,
+            SegmentClosedReconstruction.OldPublisher publisher, List<Path> stages, ManifestFirstOpenFixture fixture,
+            int rotated) throws Exception {
+        var manifest = layout.manifest();
+        var scope = ready.admitted().admission().scope();
+        UUID operation = ready.ready().operation();
+        var budget = manifestFirstOpenBudget(layout, rows);
+        var timeout = Duration.ofSeconds(35);
+        long bytes = ManifestSegmentStorage.manifestFirstOpenDataReadBytes(manifest);
+        var journals = new ArrayList<Path>();
+        var cuts = new ArrayList<SegmentArenaControlLog.Inspection>();
+        for (int i = 0; i < manifest.arenas().size(); i++) {
+            var config = manifest.arenaConfig(layout.runtime(), i);
+            cuts.add(SegmentArenaControlLog.inspect(config, SegmentFileHeader.forArena(manifest, i),
+                    layout.limits().controlLogBytes()));
+            journals.add(i == rotated ? SegmentControlRotation.path(config, SegmentControlFormat.Owner.ARENA, 2)
+                    : config.directory().resolve("arena-control"));
+        }
+        assertEquals(0, rotated);
+        assertFalse(cuts.get(0).sessionOpen());
+        assertFalse(cuts.get(1).sessionOpen());
+        assertTrue(cuts.get(2).sessionOpen());
+        assertEquals(0, cuts.get(2).currentAllocations());
+        var before = manifestPlacementSnapshot(layout, stages);
+        var length = new ArrayList<Long>();
+        for (Path path : journals) {
+            length.add(Files.size(path));
+        }
+
+        assertInterruptedManifestFirstOpen(layout, rows, ready, nativeState, publisher, fixture, budget,
+                bytes, 1, "after first successor OPEN force");
+        var partial = manifestPlacementSnapshot(layout, stages);
+        assertManifestSettlementStartupRefused(layout, stages, partial);
+        assertEquals(length.get(1).longValue(), Files.size(journals.get(1)));
+        assertEquals(length.get(2).longValue(), Files.size(journals.get(2)));
+        var first = readManifestFirstOpenFrame(journals.get(0), length.get(0), cuts.get(0), 1, 2);
+        assertEquals(first.offset() + first.length(), Files.size(journals.get(0)));
+        assertDormantManifestArenaRejectsAllocator(layout, 0, cuts.get(0).sessionEpoch() + 1);
+        assertEquals(partial, manifestPlacementSnapshot(layout, stages));
+
+        Path journal = journals.get(0);
+        byte[] saved = Arrays.copyOfRange(Files.readAllBytes(journal), Math.toIntExact(first.offset()),
+                Math.toIntExact(first.offset() + first.length()));
+        var record = first.parsed();
+        var wrong = new UUID(record.operationId().getMostSignificantBits() ^ (1L << 48),
+                record.operationId().getLeastSignificantBits());
+        var physical = new Generation(cuts.get(0).physicalGeneration());
+        var wrongOperation = SegmentControlFormat.encode(record.type(), physical, cuts.get(0).appliedSequence() + 1,
+                wrong, record.operationGeneration(), record.expectedGeneration(), record.body());
+        try {
+            writeManifestSettlementFrame(journal, first.offset(), wrongOperation);
+            var counterfeit = manifestPlacementSnapshot(layout, stages);
+            var io = new SegmentFileIo();
+            try (var owner = layout.owner(budget)) {
+                var refused = assertThrows(IOException.class, () -> owner.openSettledManifest(scope, operation, rows,
+                        bytes, timeout, nativeState.reservations(), nativeState.metadata(), publisher,
+                        fixture.policy(), fixture.probe(), io));
+                assertTrue(refused.toString(), refused.getMessage().contains("exact original READY operation"));
+                assertManifestObservationReleased(budget);
+            }
+            assertEquals(0, io.writes);
+            assertEquals(counterfeit, manifestPlacementSnapshot(layout, stages));
+        } finally {
+            writeManifestSettlementFrame(journal, first.offset(), ByteBuffer.wrap(saved));
+        }
+
+        assertInterruptedManifestFirstOpen(layout, rows, ready, nativeState, publisher, fixture, budget,
+                bytes, 2, "after original grant-free resolution force");
+        var gap = manifestPlacementSnapshot(layout, stages);
+        assertManifestSettlementStartupRefused(layout, stages, gap);
+        var second = readManifestFirstOpenFrame(journals.get(1), length.get(1), cuts.get(1), 1, 2);
+        assertEquals(second.offset() + second.length(), Files.size(journals.get(1)));
+        var resolution = readManifestFirstOpenFrame(journals.get(2), length.get(2), cuts.get(2), 1, 4);
+        assertEquals(resolution.offset() + resolution.length(), Files.size(journals.get(2)));
+        assertDormantManifestArenaRejectsAllocator(layout, 2, cuts.get(2).sessionEpoch());
+        assertEquals(gap, manifestPlacementSnapshot(layout, stages));
+        ManifestPlacementSnapshot complete = null;
+        for (int attempt = 0; attempt < 2; attempt++) {
+            var io = new SegmentFileIo();
+            try (var owner = layout.owner(budget)) {
+                var result = owner.openSettledManifest(scope, operation, rows, bytes, timeout,
+                        nativeState.reservations(), nativeState.metadata(), publisher, fixture.policy(),
+                        fixture.probe(), io);
+                assertEquals(ready, result.ready());
+                assertEquals(List.of(
+                        new ManifestSegmentStorage.ArenaCut(scope.arenas().get(0).id(),
+                                cuts.get(0).appliedSequence() + 1),
+                        new ManifestSegmentStorage.ArenaCut(scope.arenas().get(1).id(),
+                                cuts.get(1).appliedSequence() + 1),
+                        new ManifestSegmentStorage.ArenaCut(scope.arenas().get(2).id(),
+                                cuts.get(2).appliedSequence() + 2)), result.arenas());
+                assertManifestObservationReleased(budget);
+            }
+            assertEquals(attempt == 0 ? 1 : 0, io.writes);
+            assertEquals(io.writes, io.forces);
+            if (attempt == 0) {
+                complete = manifestPlacementSnapshot(layout, stages);
+                var completed = complete;
+                gap.digests().forEach((path, digest) -> {
+                    if (!path.equals(journals.get(2))) {
+                        assertEquals(digest, completed.digests().get(path));
+                    }
+                });
+            } else {
+                assertEquals(complete, manifestPlacementSnapshot(layout, stages));
+            }
+        }
+        var third = readManifestFirstOpenFrame(journals.get(2), resolution.offset() + resolution.length(),
+                cuts.get(2), 2, 2);
+        assertEquals(third.offset() + third.length(), Files.size(journals.get(2)));
+        assertNotEquals(resolution.parsed().operationId(), third.parsed().operationId());
+        assertEquals(before.objects(), complete.objects());
+        var unchanged = new HashMap<>(before.digests());
+        journals.forEach(unchanged::remove);
+        var after = new HashMap<>(complete.digests());
+        journals.forEach(after::remove);
+        assertEquals(unchanged, after);
+        assertManifestSettlementStartupRefused(layout, stages, complete);
+        assertManifestFirstOpenOnBackupImage(layout, ready, stages, rotated);
+        assertEquals(complete, manifestPlacementSnapshot(layout, stages));
+        assertEquals(ready, nativeState.reservations().readManifestClosedReady(scope));
+        assertNull(nativeState.registry().readPeer(manifest.bookieId().toString()).peer());
+    }
+
+    private static void assertManifestFirstOpenOnBackupImage(ManifestWireLayout layout,
+            ProfileManifestClosedReady.Receipt ready, List<Path> stages, int ordinal) throws Exception {
+        var manifest = layout.manifest();
+        var config = manifest.arenaConfig(layout.runtime(), ordinal);
+        var identity = SegmentFileHeader.forArena(manifest, ordinal);
+        var owner = SegmentControlFormat.Owner.ARENA;
+        SegmentControlRotation.Root root;
+        try (var input = java.nio.channels.FileChannel.open(config.directory().resolve("arena-control"))) {
+            root = SegmentControlRotation.readHeader(input, owner);
+            assertEquals(SegmentControlRotation.FIRST_RECORD, input.size());
+        }
+        var latest = SegmentControlCheckpoint.path(config, owner, root.second().slot());
+        var aside = stages.get(ordinal).resolveSibling(".test-displaced-latest-image");
+        Files.move(latest, aside);
+        try (var data = SegmentDataFileLock.open(config.directory());
+                var guard = SegmentDataFileLock.openExistingControl(config.directory().resolve("arena-control.lock"))) {
+            data.requireHeld(config.directory().resolve("isolated.lock"));
+            var retained = java.util.stream.IntStream.range(0, config.dataFiles())
+                    .mapToObj(i -> SegmentManifestSwitchPrefix.retained(stages.get(ordinal), i)).toList();
+            var inspected = SegmentArenaControlLog.inspectManifestSettlement(config, identity,
+                    layout.limits().controlLogBytes(), guard, new SegmentOwnedFiles(), retained, ready, ordinal,
+                    new SegmentStorageInspector.RecoveryRows(64), true);
+            assertEquals(SegmentArenaControlLog.ManifestSettlementState.SETTLED, inspected.state());
+            assertEquals(SegmentArenaControlLog.ManifestFirstOpenState.OPEN, inspected.firstOpen());
+            try (var arena = SegmentArenaControlLog.openManifestFirstOpenWhileLocked(config, identity,
+                    layout.limits().controlLogBytes(), new SegmentFileIo(), guard, new SegmentOwnedFiles(), retained)) {
+                assertFalse(arena.permitsAllocationAppend(ready.admitted().admission().arenas().get(ordinal)
+                        .control().cut()));
+            }
+        } finally {
+            Files.move(aside, latest);
+        }
+    }
+
+    private static void assertInterruptedManifestFirstOpen(ManifestWireLayout layout, int rows,
+            ProfileManifestClosedReady.Receipt ready, ManifestSwitchNative nativeState,
+            SegmentClosedReconstruction.OldPublisher publisher, ManifestFirstOpenFixture fixture,
+            ProfileReceiveBudget budget, long bytes, int count, String message) throws Exception {
+        var forces = new AtomicInteger();
+        var fault = new SegmentFileIo(Integer.MAX_VALUE, -1, -1, false, null, null, () -> {
+            if (forces.incrementAndGet() == count) {
+                throw new IllegalStateException(message);
+            }
+        });
+        try (var owner = layout.owner(budget)) {
+            var failure = assertThrows(IllegalStateException.class,
+                    () -> owner.openSettledManifest(ready.admitted().admission().scope(), ready.ready().operation(),
+                            rows, bytes, Duration.ofSeconds(35), nativeState.reservations(), nativeState.metadata(),
+                            publisher, fixture.policy(), fixture.probe(), fault));
+            assertEquals(message, failure.getMessage());
+            assertEquals(count, fault.forces);
+            assertEquals(count, fault.writes);
+            assertManifestObservationReleased(budget);
+        }
+    }
+
+    private record ManifestFirstOpenFrame(long offset, int length, SegmentControlParser.Command parsed) { }
+
+    private static ManifestFirstOpenFrame readManifestFirstOpenFrame(Path path, long offset,
+            SegmentArenaControlLog.Inspection original, int suffix, int action) throws IOException {
+        byte[] all = Files.readAllBytes(path);
+        var header = ByteBuffer.wrap(all, Math.toIntExact(offset), all.length - Math.toIntExact(offset)).slice();
+        long sequence = original.appliedSequence() + suffix;
+        int length = 160;
+        var parsed = SegmentControlParser.parse(header.limit(length), SegmentControlFormat.Owner.ARENA,
+                new Generation(original.physicalGeneration()), sequence);
+        assertEquals(1, parsed.body().getInt(0));
+        assertEquals(action, parsed.body().getInt(4));
+        assertEquals(8, parsed.operationId().version());
+        assertEquals(2, parsed.operationId().variant());
+        assertEquals(original.sessionEpoch(), parsed.expectedGeneration());
+        assertEquals(original.sessionEpoch() + (action == 2 ? 1 : 0), parsed.operationGeneration().value());
+        return new ManifestFirstOpenFrame(offset, length, parsed);
+    }
+
+    private static void assertDormantManifestArenaRejectsAllocator(ManifestWireLayout layout, int ordinal, long epoch)
+            throws Exception {
+        var config = layout.manifest().arenaConfig(layout.runtime(), ordinal);
+        var identity = SegmentFileHeader.forArena(layout.manifest(), ordinal);
+        var io = new SegmentFileIo();
+        try (var data = SegmentDataFileLock.open(config.directory());
+                var guard = SegmentDataFileLock.openExistingControl(config.directory().resolve("arena-control.lock"))) {
+            data.requireHeld(config.directory().resolve("isolated.lock"));
+            var owned = new SegmentOwnedFiles();
+            try (var arena = SegmentArenaControlLog.openManifestWhileLocked(config, identity,
+                    layout.limits().controlLogBytes(), io, guard, owned, false)) {
+                assertEquals(epoch, arena.dataSessionEpoch());
+                assertFalse(arena.manifestAccepting());
+                var request = new SegmentArenaControlLog.PoolRequest(0, new Generation(1), 0, 1);
+                assertThrows(IOException.class, () -> arena.planPools(List.of(request)));
+                assertThrows(IOException.class, arena::checkpoint);
+                var close = new SegmentArenaControlLog.DataSession(UUID.randomUUID(), new Generation(epoch),
+                        epoch, false);
+                assertThrows(IOException.class, () -> arena.submitBatch(List.of(close)));
+            }
+        }
+        assertEquals(0, io.writes);
+    }
+
+    private static ProfileReceiveBudget manifestFirstOpenBudget(ManifestWireLayout layout, int rows)
+            throws IOException {
+        var manifest = layout.manifest();
+        return manifestWireBudget(layout.capacity().withRecoveryDependencies(manifest.arenas().size(), rows)
+                .withAdditionalData(ManifestSegmentStorage.manifestImageDataBytes())
+                .withAdditionalControl(ManifestSegmentStorage.manifestSwitchControlBytes(manifest))
+                .withAdditionalControl(SegmentClosedReconstruction.manifestClosedControlBytes())
+                .withAdditionalControl(SegmentManifestAccessObservation.observationControlBytes()));
     }
 
     private static ManifestSegmentStorage.ManifestFirstOpenObservation assertFirstOpenObservable(
@@ -20363,11 +20605,7 @@ public class SegmentProfileInitialSocketClientTest {
             ManifestSwitchNative nativeState, SegmentClosedReconstruction.OldPublisher publisher, List<Path> stages,
             ManifestFirstOpenFixture fixture, String refusal) throws Exception {
         var manifest = layout.manifest();
-        var budget = manifestWireBudget(layout.capacity().withRecoveryDependencies(manifest.arenas().size(), rows)
-                .withAdditionalData(ManifestSegmentStorage.manifestImageDataBytes())
-                .withAdditionalControl(ManifestSegmentStorage.manifestSwitchControlBytes(manifest))
-                .withAdditionalControl(SegmentClosedReconstruction.manifestClosedControlBytes())
-                .withAdditionalControl(SegmentManifestAccessObservation.observationControlBytes()));
+        var budget = manifestFirstOpenBudget(layout, rows);
         var scope = ready.admitted().admission().scope();
         var operation = ready.ready().operation();
         long bytes = ManifestSegmentStorage.manifestSwitchDataReadBytes(manifest);

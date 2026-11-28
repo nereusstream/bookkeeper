@@ -162,7 +162,21 @@ action 6 只接受原发布 owner 验证全组 active 并清理完成后构造�
 
 历史模式 0～4 依次是 ORIGINAL、COMMITTED_MOVE、RETIRED、FULLY_SEALED_REUSE 和 RECONSTRUCTED_FULL_REUSE。重放从实际规范 operation、sequence 和结果重算原前驱摘要，并验证原 OPEN、epoch、历史模式及数据隔离状态。完整健康 tail 保留原来源与端点，重建模式为缺少完整健康封口的复用 grant 采用此前经 DATA 审计的完整 extent 端点。action 8 结束原 epoch，记录旧 grant 禁止续写的上界，进入待首次重开状态。
 
-该状态只接受受控轮转生成的 checkpoint 后缀。两个镜像保留原 action 8 前驱摘要覆盖的成功 checkpoint 操作。原序号、原 checkpoint generation、待重开状态和尾界由保护的镜像重放验证，当前物理 generation 来自实际轮转根。snapshot reference 的摘要覆盖规范操作、sequence、结果和长度，`through` 与 `logOffset` 由 reference 单独绑定。父版 `411074a2ae` 的 decoder 源码会拒绝 action 8，`63c15aa121` 能读原日志后缀并拒绝包含 action 8 的 checkpoint。action 6/7 的外层和 body 保持原编码。详见[固定 manifest 的原 Arena epoch 结算](README.md#固定-manifest-的原-arena-epoch-结算)。
+待重开状态接受受控轮转生成的 checkpoint 后缀，以及下文定义的首次后继 OPEN。两个镜像保留原 action 8 前驱摘要覆盖的成功 checkpoint 操作。原序号、原 checkpoint generation、待重开状态和尾界由保护的镜像重放验证，当前物理 generation 来自实际轮转根。snapshot reference 的摘要覆盖规范操作、sequence、结果和长度，`through` 与 `logOffset` 由 reference 单独绑定。父版 `411074a2ae` 的 decoder 源码会拒绝 action 8，`63c15aa121` 能读原日志后缀并拒绝包含 action 8 的 checkpoint。action 6/7 的外层和 body 保持原编码。详见[固定 manifest 的原 Arena epoch 结算](README.md#固定-manifest-的原-arena-epoch-结算)。
+
+固定 manifest 的受控首次后继 OPEN 沿用 `DEVICE_STATE` v1 action 2。原 Arena 为可按原规则结算的无 grant OPEN 时，先追加 v1 action 4 或 5。每帧完整长度 160 字节，body 仍是原 16 字节。action 4/5 的两个 generation 字段均为原 epoch，action 2 的 expected generation 为原 epoch，operation generation 为其后继。原 UWMA、UWMR 和 action 8 字节保持。
+
+这三种受控 action 的外层 operation UUID 取以下顺序拼接后 SHA-256 的前 16 字节，再设置 UUID version 8 和 RFC variant。整数大端，摘要为原始字节，域字符串为 ASCII 且无终止符。
+
+| 顺序 | 字段 |
+|---|---|
+| 1 | `UW-MANIFEST-FIRST-OPEN-V1` |
+| 2 | 原 manifest identity 32 字节，原 Arena UUID 16 字节 |
+| 3 | UWMA birth zxid u64 与 SHA-256 32 字节 |
+| 4 | UWMR birth zxid u64 与 SHA-256 32 字节 |
+| 5 | 原 DATA epoch u64 与 action u8（2、4 或 5） |
+
+当前 reader 在 manifest Arena 将这些 UUID 标为待接管物理后缀。受控 owner 从当前原生 READY 与原控制前驱重算完整命令和顺序。部分或完整前缀均拒绝普通重开、allocator 和后续控制追加。原 action 8 与其保护的前驱仍在轮转镜像中重放，后继 OPEN 保留其旧 grant 禁止续写边界。普通生成的 UUIDv4 和标量 reader 维持既有行为。父版 `5a4d5bc42b` 的源码会拒绝 action 8 后的这个后缀。单独检查未结算成员时，父版没有 UUIDv8 待接管语义。此处的父 reader 边界来自源码检查。
 
 文件隔离后续 ALLOC 条件失败，原 grant 和 stream 起点仍保留。实际故障可先设置易失准入 gate，只有日志中的 DEVICE_STATE 改变重放状态。持久隔离和无法解析的 OPEN 在控制重放后阻止物理重开。缺少隔离记录或后续 DATA sync 成功均无法解除该限制。实际 driver 和生命周期验证见[本地状态](README.md)。
 

@@ -1046,6 +1046,15 @@ macOS APFS 上的真实三 Arena 四 DATA 夹具包含两个参与者和一个�
 
 真实三 Arena 四 DATA 夹具在轮转后的结算图上验证新的 active inode、实际活动日志及 retained 库存。部分结算、旧访问快照和同字节替换的 active 对象均被拒。实际探针已启动并持有全部 guard 时，使用原生逻辑删除把一个 EMPTY 成员推进到 DELETE，末次 CLOSED 复核拒绝交付观察，历史 READY 仍可读。正反例核对持久文件内容和对象身份保持，普通启动继续拒绝。5 项定向测试、Spotless 和 Checkstyle 通过。证据位于 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-first-open-facts-parent-3b565527`。
 
+### 固定 manifest 的待接管首次 OPEN
+
+以 `5a4d5bc42b` 为基线。包内 `openSettledManifest` 在共同 Bookie guard 与每个 Arena 的 DATA 和控制 guard 全部持有期间，重新取得同一 native READY、原进程退出与注册离线、原 requirements/G1、完整 CLOSED 成员，以及全 I 的 active、retained 和 stage。用本次实际活动日志与文件库存运行 UWNS2。重放须证明 manifest 顺序上的精确首次 OPEN 前缀，其后至多一个只完成原 action 4/5 的成员，余项均在原结算或可解释的原状态。首笔追加前检查全图余量，包括必要的 4/5、OPEN、原 CLOSE reserve 和轮转 reserve。需要轮转时，在产生任何首次 OPEN 前缀前独立执行。
+
+为每个 Arena 打开受原锁约束的真实 DATA writer，使用有界恢复扫描与 `force(false)`，沿用原位置和 stream 核验。扫描以空 index seed 执行，不打开派生索引 writer。每文件读取预算覆盖第三次完整 active/retained 检查、一次无 seed 扫描与相关 DATA identity page，扫描工作区使用原图恢复额度。每次追加前重验原 native、完整 CLOSED、stage、原 guard、文件和精确控制前缀。访问快照支持已确认帧引起的准确日志尺寸增长，其余身份和文件库存仍逐项相等。新 owner 重新采集访问快照。
+
+根据原 UWMA/UWMR 及其出生、原 Arena/epoch 和 action 派生确定的 UUIDv8，依 manifest 顺序单帧追加并 force。原无 grant 成员仅在原 4/5 谓词成立时先结算，随后进入真实 successor epoch。每个 writer 保持未交付，关闭时排空文件与额度并保留已经落盘的 OPEN。普通 startup、DATA reserve、allocator 和控制追加继续拒绝。完整重验后返回 Arena cuts，供复核本次持久前缀。服务接管、注册和业务准入须有后续合同。
+
+
 ### 单 DATA 文件的 CLOSED 重建准入
 
 基线 `e96bd97d6d`。原受控 publisher 的 PID、进程出生与注册 session 在其运行期间取得，等待进程实际退出。原三把锁下完整重放控制历史。仅支持一个已安装、fenced 且 normal-inactive 的 ledger，一个 DATA 文件和当前单 fragment `3/3/3` CLOSED。旧 target 仍是原成员，保留在原删除目标历史。原 Bookie 的唯一已应用 recovery grant 须与当前 native SELF intent、commit birth、完整 close scope 和本地 terminal 应用精确对应。旧准入要求 grant 列表为空的断言在真实非空 close 上失败，重放实际返回一条已关闭的 `[0,1]` SELF grant。其他已应用 grant、额外本地 context、MOVE、FREE、复用和删除状态拒绝。

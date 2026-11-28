@@ -31,6 +31,7 @@ import java.util.Map;
 import java.util.Objects;
 import org.apache.bookkeeper.common.profile.startup.Generation;
 import org.apache.bookkeeper.common.profile.wire.ProfileLedgerContext;
+import org.apache.bookkeeper.common.util.nativeio.NativeIOImpl;
 import org.apache.bookkeeper.proto.profile.ProfileReceiveBudget;
 
 /** Disposable fixed-capacity files only. Physical batch durability is not local entry success. */
@@ -501,6 +502,22 @@ final class IsolatedSegmentFiles implements AutoCloseable {
                 index, guard, null, Objects.requireNonNull(files));
     }
 
+    static IsolatedSegmentFiles prepareManifestFirstOpen(IsolatedSegmentConfig config, SegmentFileHeader identity,
+            SegmentArenaControlLog arena, SegmentBookieControlLog bookie, int maxEntries, int maxStreams,
+            SegmentDataFileLock guard, SegmentOwnedFiles files, ManifestSegmentStorage.ManifestFirstOpenPermit permit)
+            throws IOException {
+        guard.requireHeld(config.directory().resolve("isolated.lock"));
+        var writer = openAppendOnly(config, identity, arena, bookie, new SegmentFileIo(), maxEntries,
+                maxStreams, null, guard, null, files, permit);
+        writer.sessionAuthority = arena;
+        return writer;
+    }
+
+    synchronized SegmentArenaControlLog.ManifestSettlementInspection advanceManifestFirstOpen(
+            ManifestSegmentStorage.ManifestFirstOpenPermit permit) throws IOException {
+        return sessionAuthority.advanceManifestFirstOpen(this, permit);
+    }
+
     private static IsolatedSegmentFiles openLocalResultsWhileExcluded(
             IsolatedSegmentConfig config, SegmentFileHeader identity, SegmentArenaControlLog authority,
             SegmentBookieControlLog bookie, SegmentFileIo recoveryIo, int maxEntries, int maxStreams,
@@ -587,12 +604,25 @@ final class IsolatedSegmentFiles implements AutoCloseable {
             SegmentArenaControlLog authority, SegmentBookieControlLog bookie, SegmentFileIo recoveryIo,
             int maxEntries, int maxStreams, SegmentDerivedIndex index, SegmentDataFileLock startupLock,
             ProfileReceiveBudget recoveryBudget, SegmentOwnedFiles ownedFiles) throws IOException {
+        return openAppendOnly(config, identity, authority, bookie, recoveryIo, maxEntries, maxStreams,
+                index, startupLock, recoveryBudget, ownedFiles, null);
+    }
+
+    private static IsolatedSegmentFiles openAppendOnly(IsolatedSegmentConfig config, SegmentFileHeader identity,
+            SegmentArenaControlLog authority, SegmentBookieControlLog bookie, SegmentFileIo recoveryIo,
+            int maxEntries, int maxStreams, SegmentDerivedIndex index, SegmentDataFileLock startupLock,
+            ProfileReceiveBudget recoveryBudget, SegmentOwnedFiles ownedFiles,
+            ManifestSegmentStorage.ManifestFirstOpenPermit firstOpen) throws IOException {
         Objects.requireNonNull(config, "config");
         Objects.requireNonNull(identity, "identity");
         Objects.requireNonNull(authority, "authority");
         Objects.requireNonNull(recoveryIo, "recoveryIo");
         synchronized (authority) {
-            authority.requireQuiescentRecovery(config, identity);
+            if (firstOpen == null) {
+                authority.requireQuiescentRecovery(config, identity);
+            } else {
+                authority.requireManifestFirstOpenPreparation(config, identity, firstOpen);
+            }
             SegmentDataFileLock guard = startupLock == null
                     ? SegmentDataFileLock.open(config.directory()) : startupLock;
             IsolatedSegmentFiles result = null;
@@ -608,14 +638,21 @@ final class IsolatedSegmentFiles implements AutoCloseable {
                 } else {
                     inventory = SegmentDataRecovery.recoverIndexedLocallyReadableInventoryWhileLocked(config,
                             identity, authority, bookie, recoveryIo, maxEntries, maxStreams,
-                            guard.lock(), index, recoveryBudget);
+                            guard.lock(), index, recoveryBudget, firstOpen == null ? null : firstOpen.live());
                 }
                 result = new IsolatedSegmentFiles(config, identity, guard, true, inventory, ownedFiles);
                 for (int file = 0; file < config.dataFiles(); file++) {
+                    if (firstOpen != null) {
+                        firstOpen.live().check();
+                    }
                     FileChannel data = SegmentOwnedFiles.open(ownedFiles, dataPath(config, file),
                             StandardOpenOption.READ,
                             StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS);
                     result.data.add(data);
+                    if (firstOpen != null) {
+                        firstOpen.access().requireObservedFile(dataPath(config, file),
+                                ownedFiles.fileIdentity(data, new NativeIOImpl()));
+                    }
                     if (data.size() != config.bytesPerFile()) {
                         throw new IOException("DATA file size changed during restart");
                     }
