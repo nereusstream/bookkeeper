@@ -3534,15 +3534,18 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
 
     private static final class CompactionSweep {
         long arenaCut;
+        final long throughOrder;
         final long bookieCut;
         int shard;
         long afterOrder = -1;
         boolean retried;
+        boolean skippedPartial;
         long partialDestination = -1;
         long[] rowRefusalCuts;
 
         CompactionSweep(long arenaCut, long bookieCut) {
             this.arenaCut = arenaCut;
+            this.throughOrder = arenaCut;
             this.bookieCut = bookieCut;
         }
     }
@@ -3570,7 +3573,7 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
                 }
                 var sweep = member.compactionSweeps[file];
                 if (sweep == null || sweep.arenaCut != arenaCut || sweep.bookieCut != bookieCut
-                        || sweep.shard == hot.length && compactionRowCutsChanged(sweep)) {
+                        || sweep.shard == hot.length && compactionRowCutsChanged(member, sweep)) {
                     sweep = new CompactionSweep(arenaCut, bookieCut);
                     member.compactionSweeps[file] = sweep;
                 }
@@ -3582,7 +3585,7 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
                     continue;
                 }
                 try {
-                    var window = member.arena.compactionCandidates(sweep.shard, sweep.afterOrder, arenaCut);
+                    var window = member.arena.compactionCandidates(sweep.shard, sweep.afterOrder, sweep.throughOrder);
                     if (window.allocations().isEmpty()) {
                         sweep.shard++;
                         sweep.afterOrder = -1;
@@ -3600,10 +3603,11 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
         return null;
     }
 
-    private boolean compactionRowCutsChanged(CompactionSweep sweep) {
+    private boolean compactionRowCutsChanged(Member target, CompactionSweep sweep) {
         if (sweep.rowRefusalCuts != null) {
             for (int i = 0; i < members.size(); i++) {
-                if (sweep.rowRefusalCuts[i] != members.get(i).arena.appliedThrough()) {
+                var member = members.get(i);
+                if (member != target && sweep.rowRefusalCuts[i] != member.arena.appliedThrough()) {
                     return true;
                 }
             }
@@ -3635,7 +3639,7 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
                 clearMaintenanceDrain();
                 return null;
             }
-            var window = member.arena.compactionCandidates(sweep.shard, sweep.afterOrder, sweep.arenaCut);
+            var window = member.arena.compactionCandidates(sweep.shard, sweep.afterOrder, sweep.throughOrder);
             if (candidate.window().equals(window) && System.nanoTime() - drain.deadline < 0) {
                 var admitted = prepareCompaction(owner, publication, member, UUID.randomUUID(),
                         window.allocations(), null, new SegmentFileIo(), candidate);
@@ -3669,23 +3673,25 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
             LOG.warn("Cannot check foreground capacity after compaction for Arena {} DATA {}",
                     member.identity.arenaId(), file, unavailable);
         }
-        if (result.status() == IsolatedSegmentStorage.CompactionStatus.RECLAIMED) {
+        if (result.status() == IsolatedSegmentStorage.CompactionStatus.RECLAIMED && !sweep.skippedPartial) {
             // Known progress may still leave the foreground width short. Replan at the new cut.
             member.compactionSweeps[file] = null;
-            return;
-        }
-        if (result.status() == IsolatedSegmentStorage.CompactionStatus.PARTIAL || arenaCut != sweep.arenaCut) {
-            // Do not retry merely because this attempt allocated its own destination.
-            var blocked = new CompactionSweep(arenaCut, bookieCut);
-            blocked.shard = hot.length;
-            blocked.partialDestination = result.destinationAllocation();
-            member.compactionSweeps[file] = blocked;
             return;
         }
         if (bookieCut != sweep.bookieCut) {
             return; // Only already admitted Bookie work can change this cut.
         }
-        if (failure instanceof SegmentStorageInspector.RecoveryRowLimitException) {
+        boolean partial = result.status() == IsolatedSegmentStorage.CompactionStatus.PARTIAL;
+        if (partial || result.status() == IsolatedSegmentStorage.CompactionStatus.RECLAIMED) {
+            // Compaction drained and excluded other Arena writes. Recheck at its new cut but seek
+            // only through the original allocation order, so the new destination cannot become a source.
+            sweep.arenaCut = arenaCut;
+            sweep.skippedPartial |= partial;
+            sweep.partialDestination = partial && result.destinationBytes() != 0 && result.movedEntries() == 0
+                    ? result.destinationAllocation() : -1;
+        } else if (arenaCut != sweep.arenaCut) {
+            return;
+        } else if (failure instanceof SegmentStorageInspector.RecoveryRowLimitException) {
             if (sweep.rowRefusalCuts == null) {
                 sweep.rowRefusalCuts = new long[members.size()];
                 for (int i = 0; i < members.size(); i++) {
@@ -3805,11 +3811,13 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
             } else if (result.status() == IsolatedSegmentStorage.FreeStatus.APPLIED_DURABLE) {
                 sweep.afterOffset = candidate.offset();
                 var compaction = member.compactionSweeps[candidate.file()];
+                long arenaCut = member.arena.appliedThrough();
                 if (compaction != null && compaction.partialDestination == candidate.allocationId()
                         && compaction.bookieCut == bookie.appliedThrough()
-                        && compaction.arenaCut == member.arena.appliedThrough() - 1) {
+                        && compaction.arenaCut == arenaCut - 1 && result.control().sequence() == arenaCut) {
                     // Retiring this attempt's orphan must not restart the same failed group.
-                    compaction.arenaCut = member.arena.appliedThrough();
+                    compaction.arenaCut = arenaCut;
+                    compaction.partialDestination = -1;
                 }
                 try {
                     if (member.arena.restoreForegroundCapacity(candidate.file(), limits.poolBlocks(),

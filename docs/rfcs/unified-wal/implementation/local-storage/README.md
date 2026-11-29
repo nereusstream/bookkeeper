@@ -1246,7 +1246,7 @@ Arena 身份查询回归、原 Bookie 身份查询回归和显式 Arena 轮转�
 
 按原 shard→Arena 映射和 DATA 文件固定规则，每次选择一个同 stream 窗口，最多 16 个已应用的当前 grant。单一有界排空窗口内复查原候选、额度、期限及实际 owner。交接后在 storage gate 外启动原共用搬迁执行器。真实全量证明、正净收益、整图恢复行数和持久顺序沿用显式搬迁。成功后按所需宽度和维护预留再次判断前台是否可取得 grant，由正常 SDK refill 实际复用。
 
-明确的无净收益推进窗口。确定的恢复行数拒绝同时绑定所有成员的控制切点，共同 Bookie 和目标切点变化也可重新计量。同一稳定状态完成扫描后恢复邻居服务，普通维护节拍不会重复运行已判定窗口。未写入的暂忙或证明失败只留有限重试。持久部分结果按返回时的实际切点结算，本轮分配目的 grant 或随后回收这笔孤立目的地时不重启同一失败搬迁。真实不确定的 I/O 仍由原 owner 退休和排空。
+明确的无净收益推进窗口。确定的恢复行数拒绝同时绑定所有成员的控制切点，共同 Bookie 和目标切点变化也可重新计量。同一稳定状态完成扫描后恢复邻居服务，普通维护节拍不会重复运行已判定窗口。未写入的暂忙或证明失败只留有限重试。已知部分结果只跳过本轮失败窗口，同一活 owner 在最新切点的整块 FREE 完整扫尾后可以检查原上界内的后续窗口。已确认的搬迁进度以及仅推进一笔的准确孤立目的 FREE 可以携带该游标。新目的 grant 仍在原扫描上界之外，其他切点变化按原规则重验。已被 MOVE 选中的目的仍须经原存活性证明。真实不确定的 I/O 仍由原 owner 退休和排空。
 
 原 4 MiB 夹具在真实 refill 暂拒后释放 DATA pin，保留 G1 调度，无额外业务唤醒。父版在 15 秒观察窗口内没有自动搬迁。修复版整块扫描正常走完后只运行一次自动搬迁，实测 257 条、86 批 COPY、净回收 1 MiB。前台容量标记由维护流程清除，同一 writer 用尽目的尾部后在偏移 4096 取得 allocation 5、generation 3。健康关盘后下线两台 survivor，仅从冷启目标读回原、新 payload。
 
@@ -1255,6 +1255,10 @@ Arena 身份查询回归、原 Bookie 身份查询回归和显式 Arena 轮转�
 最终源码的三项定向 socket 用例在 macOS APFS/JNI 同一 reactor 通过，零失败、错误、跳过及重试。Spotless 与 Checkstyle 通过。源码与回执位于 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-auto-compaction-parent-b894d705`。
 
 同一 Java 源码另跑近邻 reactor。原显式搬迁、邻居读排空后的整块 FREE、同 cut 证明重试、终态索引排空和共同 Bookie 自动轮转共五项真实 socket 用例通过。原单 Arena 全活扫描回归同时通过，近邻零失败、错误、跳过及重试。
+
+后续定向夹具在同一 DATA 文件的五个 1 MiB 块中为 shard 0 和 2 各占两块，留下一个维护块。两笔 filler 的 G1 DELETE 已在本机持久应用。首组 COPY 实际 force 后，在首次 MOVE 证明的 I/O 执行器入口注入一次失败。父版与修复版均在 Arena cut 22 留下目的 ALLOC 和孤立目的 FREE，共同 Bookie 保持 cut 59。此时一块可用于搬迁，前台仍需两块。父版经过原调度节拍仍未选中第二组。
+
+修复版无需新 SDK 或 G1 调用，在同一 writer epoch 6 继续到 shard 2。第二组以 allocation 7、generation 2 使用原孤立目的位置，实际搬迁两条活记录并释放两块源，净回收 1 MiB。真实 SDK 随后在原 Arena 和文件的偏移 2101248 取得 allocation 8、generation 2，同会话注册保持，目标读回两组活数据和新 payload。该 macOS APFS/JNI 定向用例通过，零失败、错误、跳过和重试。源码与回执位于 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-compaction-advance-parent-e9161725`。
 
 ### 已接续 manifest 的终态索引坐标回收
 
