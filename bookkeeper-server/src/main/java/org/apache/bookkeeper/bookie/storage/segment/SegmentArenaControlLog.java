@@ -1883,15 +1883,20 @@ final class SegmentArenaControlLog implements AutoCloseable {
                         .map(CheckpointOperation::new).toList(), true, null, continuation ? manifestOpenOrigin : null);
     }
 
-    private void requireManifestRotationImageSpace(boolean continuation, int missing) throws IOException {
-        long bytes = SegmentControlCheckpoint.reference(1, 0, checkpointSnapshot(continuation),
+    private long requireManifestRotationImageSpace(boolean continuation, int missing, boolean republishFirst)
+            throws IOException {
+        int bytes = missing == 0 ? 0 : SegmentControlCheckpoint.reference(1, 0, checkpointSnapshot(continuation),
                 maxLogBytes).payloadBytes();
         // A fresh pair can add its first 208-byte checkpoint frame and its 16-byte image record prefix.
-        long next = bytes + (missing == 2 ? 224 : 0);
+        long next = (long) bytes + (missing == 2 ? SegmentControlRotation.CHECKPOINT_IMAGE_COMMIT_BYTES : 0);
         if (next > Integer.MAX_VALUE || next - maxLogBytes > maxLogBytes) {
             throw new IOException("Manifest rotation images exceed the control-state budget");
         }
+        return SegmentControlRotation.manifestWriteBytes(missing, bytes, republishFirst);
     }
+
+    private record OpenRotationPredecessor(RotationCut cut, long offset, long epoch, long closeBytes,
+                                           IsolatedSegmentFiles writer) { }
 
     /** Offline maintenance: two cuts differ only by the first checkpoint's own commit. */
     SegmentControlRotation.Root rotate() throws IOException {
@@ -1941,6 +1946,10 @@ final class SegmentArenaControlLog implements AutoCloseable {
             protectedWriter.requireHeld(writer, this);
         }
         SegmentControlRotation.InterruptedPrefix resume;
+        boolean republishFirst;
+        long plannedBytes;
+        OpenRotationPredecessor predecessor;
+        boolean onlineContinuation = protectedWriter != null && continuation != null;
         synchronized (this) {
             requireControlWritable();
             long closeBytes = sessionCloseReserved ? sessionCloseBytes(0) : 0;
@@ -1961,6 +1970,7 @@ final class SegmentArenaControlLog implements AutoCloseable {
                                         && operation.status() == Status.APPLIED_DURABLE))
                     : null;
             int missing = resume == null ? 2 : resume.missingCommits();
+            republishFirst = missing == 1 && !resume.first().reference().equals(publishedCheckpoint);
             if (checkpointGeneration > Long.MAX_VALUE - missing || appliedThrough > Long.MAX_VALUE - missing - 1
                     || nextOffset > maxLogBytes - SegmentControlRotation.CHECKPOINT_COMMIT_BYTES * missing
                         - closeBytes) {
@@ -1971,21 +1981,22 @@ final class SegmentArenaControlLog implements AutoCloseable {
                     throw new IOException("Arena quarantine notification is still in flight");
                 }
             }
-            boolean onlineContinuation = protectedWriter != null && continuation != null;
             try {
                 if (onlineContinuation) {
                     // The paused writer can outgrow its startup row bound. Reject before any checkpoint I/O.
                     chargeRecoveryRows(new SegmentStorageInspector.RecoveryRows(continuation.maximumRows()));
                 }
-                if (authority != null && missing > 0) {
-                    requireManifestRotationImageSpace(continuation != null, missing);
-                }
+                plannedBytes = authority == null ? 0
+                        : requireManifestRotationImageSpace(continuation != null, missing, republishFirst);
             } catch (IOException capacity) {
                 if (!onlineContinuation) {
                     throw capacity;
                 }
                 throw new RotationCapacityRefusal(capacity);
             }
+            predecessor = onlineContinuation
+                    ? new OpenRotationPredecessor(rotationCut(), nextOffset, sessionEpoch, closeBytes, sessionOwner)
+                    : null;
             rotating = Thread.currentThread();
         }
         FileChannel candidate = null;
@@ -1995,6 +2006,11 @@ final class SegmentArenaControlLog implements AutoCloseable {
         try {
             if (authority != null) {
                 authority.check();
+            }
+            if (predecessor != null) {
+                SegmentControlRotation.requireManifestWriteSpace(config, SegmentControlFormat.Owner.ARENA,
+                        predecessor.cut().physicalGeneration(), plannedBytes, continuation.spaceReader(), authority,
+                        () -> requireManifestRotationPredecessor(continuation, predecessor, protectedWriter));
             }
             SegmentControlCheckpoint.Reference first;
             if (resume == null) {
@@ -2009,7 +2025,7 @@ final class SegmentArenaControlLog implements AutoCloseable {
                 if (resume.second() == null) {
                     verifyManifestRotationImage(null, first, continuation);
                     authority.check();
-                    if (!first.equals(publishedCheckpoint)) {
+                    if (republishFirst) {
                         publishCheckpoint(first, rotationIo);
                     }
                 }
@@ -2100,8 +2116,10 @@ final class SegmentArenaControlLog implements AutoCloseable {
             }
             return root;
         } catch (IOException | RuntimeException | Error failure) {
-            synchronized (this) {
-                failed = true;
+            if (!(failure instanceof SegmentControlRotation.SpaceRefusal)) {
+                synchronized (this) {
+                    failed = true;
+                }
             }
             if (created && !publicationAttempted) {
                 try {
@@ -2123,6 +2141,19 @@ final class SegmentArenaControlLog implements AutoCloseable {
                 synchronized (this) {
                     rotating = null;
                 }
+            }
+        }
+    }
+
+    private void requireManifestRotationPredecessor(ManifestSegmentStorage.ArenaHistoryRotation continuation,
+            OpenRotationPredecessor predecessor, IsolatedSegmentFiles.ReclamationGuard protection) throws IOException {
+        continuation.requireLiveBeforeWrite().check();
+        requireOpenManifestRotation(predecessor.writer(), protection);
+        synchronized (this) {
+            if (rotating != Thread.currentThread() || !predecessor.cut().equals(rotationCut())
+                    || nextOffset != predecessor.offset() || sessionEpoch != predecessor.epoch()
+                    || sessionCloseBytes(0) != predecessor.closeBytes()) {
+                throw new IOException("Manifest Arena rotation lost its paused predecessor during the space check");
             }
         }
     }

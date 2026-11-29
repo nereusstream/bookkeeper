@@ -20,17 +20,104 @@ package org.apache.bookkeeper.bookie.storage.segment;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
+import java.nio.file.Files;
 import java.nio.file.LinkOption;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.UUID;
 import java.util.zip.CRC32C;
+import org.apache.bookkeeper.bookie.storage.segment.SegmentControlFormat.Owner;
 import org.apache.bookkeeper.common.profile.startup.Generation;
+import org.apache.bookkeeper.common.util.nativeio.NativeIO.FileIdentity;
 
 /** Owner-specific physical generation and its two independently recoverable applied roots. */
 final class SegmentControlRotation {
     static final long FIRST_RECORD = 8192;
     static final int CHECKPOINT_COMMIT_BYTES = 208;
+    static final int CHECKPOINT_IMAGE_COMMIT_BYTES = CHECKPOINT_COMMIT_BYTES + 16;
+
+    static long manifestWriteBytes(int missing, int payload, boolean republishFirst) {
+        long images = missing * (SegmentControlCheckpoint.IMAGE_PREFIX_BYTES + (long) payload);
+        if (missing == 2) {
+            images += CHECKPOINT_IMAGE_COMMIT_BYTES;
+        }
+        long commits = missing * (long) CHECKPOINT_COMMIT_BYTES;
+        long page = FIRST_RECORD / 2;
+        long publications = (missing + 2L + (republishFirst ? 1 : 0)) * page;
+        return images + commits + publications + FIRST_RECORD + page;
+    }
+
+    static void requireManifestWriteSpace(IsolatedSegmentConfig config, Owner owner, long generation,
+            long plannedBytes, ManifestFilesystemPressure.SpaceReader reader,
+            SegmentDataRecovery.AuditCheckpoint authority, SegmentDataRecovery.AuditCheckpoint predecessor)
+            throws IOException {
+        var directory = config.directory();
+        var filesystem = SegmentOwnedFiles.pathIdentity(directory, true);
+        var original = directory.resolve(owner == Owner.ARENA ? "arena-control" : "bookie-control");
+        var active = generation == 1 ? original : path(config, owner, generation);
+        var required = List.of(original, active, SegmentControlCheckpoint.superblock(config, 0),
+                SegmentControlCheckpoint.superblock(config, 1));
+        var optional = List.of(SegmentControlCheckpoint.path(config, owner, 0),
+                SegmentControlCheckpoint.path(config, owner, 1), path(config, owner, generation + 1));
+        var identities = rotationFileIdentities(required, optional, filesystem.device());
+        long usable = reader.usableBytes(Files.getFileStore(directory));
+        long observedAt = System.nanoTime();
+        if (usable < 0) {
+            throw new IOException("Invalid usable bytes for the manifest control filesystem");
+        }
+        authority.check();
+        if (!filesystem.equals(SegmentOwnedFiles.pathIdentity(directory, true))
+                || !identities.equals(rotationFileIdentities(required, optional, filesystem.device()))) {
+            throw new IOException("Manifest control rotation filesystem paths changed during the space check");
+        }
+        predecessor.check();
+        if (usable < plannedBytes) {
+            throw new SpaceRefusal(owner, filesystem.device(), usable, plannedBytes, observedAt);
+        }
+    }
+
+    private static List<FileIdentity> rotationFileIdentities(List<Path> required, List<Path> optional, long device)
+            throws IOException {
+        var identities = new ArrayList<FileIdentity>(required.size() + optional.size());
+        for (Path path : required) {
+            identities.add(requireRotationDevice(path, device));
+        }
+        for (Path path : optional) {
+            try {
+                identities.add(requireRotationDevice(path, device));
+            } catch (NoSuchFileException absent) {
+                identities.add(null);
+            }
+        }
+        return identities;
+    }
+
+    private static FileIdentity requireRotationDevice(Path path, long device) throws IOException {
+        var identity = SegmentOwnedFiles.pathIdentity(path, false);
+        if (identity.device() != device) {
+            throw new IOException("Manifest control rotation path uses another filesystem: " + path);
+        }
+        return identity;
+    }
+
+    /** Known refusal before any image, commit, journal or publication write. */
+    static final class SpaceRefusal extends IOException {
+        final long device;
+        final long plannedBytes;
+        final long observedAt;
+
+        private SpaceRefusal(Owner owner, long device, long usable, long plannedBytes, long observedAt) {
+            super("Manifest " + (owner == Owner.BOOKIE ? "Bookie" : "Arena")
+                    + " rotation filesystem usable bytes " + usable
+                    + " are below planned bytes " + plannedBytes + " on device " + device);
+            this.device = device;
+            this.plannedBytes = plannedBytes;
+            this.observedAt = observedAt;
+        }
+    }
 
     record Commit(SegmentControlCheckpoint.Reference reference, UUID id) { }
 

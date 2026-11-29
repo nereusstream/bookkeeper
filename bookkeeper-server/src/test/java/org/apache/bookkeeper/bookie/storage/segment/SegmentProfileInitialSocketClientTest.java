@@ -4541,6 +4541,11 @@ public class SegmentProfileInitialSocketClientTest {
 
     private ManifestWireLayout replaceWithManifest(Fixture fixture, int target, int secondFiles, long secondFileBytes,
             boolean unusedArena, List<Integer> shardArenas) throws Exception {
+        return replaceWithManifest(fixture, target, secondFiles, secondFileBytes, unusedArena, shardArenas, null);
+    }
+
+    private ManifestWireLayout replaceWithManifest(Fixture fixture, int target, int secondFiles, long secondFileBytes,
+            boolean unusedArena, List<Integer> shardArenas, Path secondArenaDirectory) throws Exception {
         fixture.listeners.get(target).close().sync();
         fixture.nodes.get(target).close();
         var identity = fixture.identities.get(target);
@@ -4548,7 +4553,8 @@ public class SegmentProfileInitialSocketClientTest {
         long fileBytes = 4L * 1024 * 1024;
         var arenas = new ArrayList<>(List.of(
                 new SegmentArenaManifest.Arena(new UUID(0, 19), root.resolve("arena-a"), 1, fileBytes),
-                new SegmentArenaManifest.Arena(new UUID(0, 20), root.resolve("arena-b"), secondFiles,
+                new SegmentArenaManifest.Arena(new UUID(0, 20),
+                        secondArenaDirectory == null ? root.resolve("arena-b") : secondArenaDirectory, secondFiles,
                         secondFileBytes)));
         if (unusedArena) {
             arenas.add(new SegmentArenaManifest.Arena(new UUID(0, 21), root.resolve("arena-unused"), 1,
@@ -19876,6 +19882,23 @@ public class SegmentProfileInitialSocketClientTest {
     }
 
     @Test
+    public void adoptedManifestRetriesOnlyThePressuredArenaWhenItsFilesystemBytesRecover() throws Exception {
+        String device = System.getProperty("bookkeeper.test.arenaRotationScratch");
+        if (device == null) {
+            observeManifestNativeClosedCohort(ManifestClosedAudit.OWNED_ONLINE_ARENA_BYTE_LIMIT);
+            return;
+        }
+        var parent = new TemporaryFolder(Path.of(device).toRealPath().toFile());
+        parent.create();
+        try {
+            observeManifestNativeClosedCohort(ManifestClosedAudit.OWNED_ONLINE_ARENA_BYTE_LIMIT,
+                    parent.getRoot().toPath().toRealPath().resolve("arena-b"));
+        } finally {
+            parent.delete();
+        }
+    }
+
+    @Test
     public void adoptedManifestReusesDeadExtentUnderDataPressure() throws Exception {
         observeManifestNativeClosedCohort(ManifestClosedAudit.OWNED_AUTO_FREE);
     }
@@ -19956,7 +19979,8 @@ public class SegmentProfileInitialSocketClientTest {
         OWNED_ONLINE_BOOKIE_ROW_LIMIT, OWNED_ONLINE_BOOKIE_BYTE_LIMIT, OWNED_AUTO_BOOKIE_IDENTITY_TIMEOUT,
         OWNED_AUTO_ARENA_IDENTITY_TIMEOUT,
         OWNED_ONLINE_ARENA_ROTATION, OWNED_AUTO_ARENA_ROTATION, OWNED_ONLINE_ARENA_TIMEOUT,
-        OWNED_ONLINE_ARENA_ROW_LIMIT, OWNED_AUTO_ARENA_SLOW_POLL, OWNED_AUTO_FREE, OWNED_AUTO_FREE_READ_FAULT,
+        OWNED_ONLINE_ARENA_ROW_LIMIT, OWNED_ONLINE_ARENA_BYTE_LIMIT, OWNED_AUTO_ARENA_SLOW_POLL,
+        OWNED_AUTO_FREE, OWNED_AUTO_FREE_READ_FAULT,
         OWNED_AUTO_FREE_DRAIN,
         OWNED_COMPACTION, OWNED_COMPACTION_ROW_LIMIT, OWNED_COMPACTION_PROOF_FAILURE, OWNED_COMPACTION_COLD_PARTIAL,
         OWNED_AUTO_COMPACTION, OWNED_AUTO_COMPACTION_ROW_LIMIT, OWNED_AUTO_COMPACTION_INCOMPLETE_FREE,
@@ -20006,7 +20030,8 @@ public class SegmentProfileInitialSocketClientTest {
 
         boolean rotatesArenaOnline() {
             return this == OWNED_ONLINE_ARENA_ROTATION || this == OWNED_ONLINE_ARENA_TIMEOUT
-                    || this == OWNED_ONLINE_ARENA_ROW_LIMIT || this == OWNED_AUTO_ARENA_ROTATION
+                    || this == OWNED_ONLINE_ARENA_ROW_LIMIT || this == OWNED_ONLINE_ARENA_BYTE_LIMIT
+                    || this == OWNED_AUTO_ARENA_ROTATION
                     || this == OWNED_AUTO_ARENA_SLOW_POLL;
         }
 
@@ -20028,6 +20053,11 @@ public class SegmentProfileInitialSocketClientTest {
             Path probe, java.util.concurrent.Callable<Void> deleteEmpty) { }
 
     private void observeManifestNativeClosedCohort(ManifestClosedAudit audit) throws Exception {
+        observeManifestNativeClosedCohort(audit, null);
+    }
+
+    private void observeManifestNativeClosedCohort(ManifestClosedAudit audit, Path secondArenaDirectory)
+            throws Exception {
         assumeTrue("Unix permission-bit experiment requires a non-root target credential",
                 ((Number) Files.getAttribute(temporary.getRoot().toPath(), "unix:uid")).intValue() != 0);
         boolean closeEmpty = audit != ManifestClosedAudit.OPEN;
@@ -20064,7 +20094,8 @@ public class SegmentProfileInitialSocketClientTest {
                     : secondFileMiB * SegmentArenaControlLog.BLOCK_BYTES;
             var standard = advancesCompaction
                     ? replaceWithManifest(fixture, 0, 2, secondFileBytes, true, List.of(1, 0, 1, 0))
-                    : physicalAudit ? replaceWithManifest(fixture, 0, 2, secondFileBytes, true)
+                    : physicalAudit ? replaceWithManifest(fixture, 0, 2, secondFileBytes, true, List.of(1, 0),
+                            secondArenaDirectory)
                             : replaceWithManifest(fixture, 0);
             boolean tight = audit == ManifestClosedAudit.OWNED_ROTATION_CAPACITY
                     || audit.rotatesBookieOnline() || audit.rotatesArenaOnline();
@@ -23394,6 +23425,7 @@ public class SegmentProfileInitialSocketClientTest {
         fixture.retainedReadContexts = Set.copyOf(readable);
         byte[] payload = bytes(361, 52);
         boolean tightRows = audit == ManifestClosedAudit.OWNED_ONLINE_ARENA_ROW_LIMIT;
+        boolean tightBytes = audit == ManifestClosedAudit.OWNED_ONLINE_ARENA_BYTE_LIMIT;
         boolean slowPoll = audit == ManifestClosedAudit.OWNED_AUTO_ARENA_SLOW_POLL;
         boolean automatic = audit == ManifestClosedAudit.OWNED_AUTO_ARENA_ROTATION || slowPoll;
         var serviceTimeout = Duration.ofSeconds(slowPoll ? 5 : 40);
@@ -23506,7 +23538,11 @@ public class SegmentProfileInitialSocketClientTest {
                     } finally {
                         offered.release();
                     }
-                    if (slowPoll) {
+                    if (tightBytes) {
+                        assertArenaRotationWaitsForUsableBytes(active, storage, service, layout, ordinal,
+                                oldRoot, oldJournal, arena, files, direct, neighborContext, neighborPayload,
+                                registry, address, session, automaticAttempts);
+                    } else if (slowPoll) {
                         long firstDrainDeadline = awaitUnsubmittedArenaDrain(storage, pollInterval);
                         neighborPin.close();
                         long released = System.nanoTime();
@@ -23581,7 +23617,7 @@ public class SegmentProfileInitialSocketClientTest {
                             registry, active, storage, address, ordinal, oldRoot, oldJournal, cut, epoch);
                     return;
                 }
-                if (!automatic) {
+                if (!automatic && !tightBytes) {
                     var paused = new SegmentFileIo();
                     try (var ignored = files.pinDataRead()) {
                         assertFalse(active.rotatePressuredArena(arenaId, Duration.ofSeconds(5), paused));
@@ -23594,7 +23630,7 @@ public class SegmentProfileInitialSocketClientTest {
                 for (int i = 0; i < memberCuts.length; i++) {
                     memberCuts[i] = manifestMember(storage, i, "arena", SegmentArenaControlLog.class).appliedThrough();
                 }
-                if (automatic) {
+                if (automatic || tightBytes) {
                     awaitAutomaticArenaRotation(storage, arena);
                     assertEquals(1, automaticAttempts.get());
                 } else {
@@ -23638,7 +23674,7 @@ public class SegmentProfileInitialSocketClientTest {
                 System.out.printf("UW_MANIFEST_ONLINE_ARENA limit=%d free=%d old=%d new=%d epoch=%d session=%d"
                                 + " automatic=%b%n",
                         layout.limits().controlLogBytes(), remaining, oldRoot.generation(), rotated.generation(),
-                        epoch, session, automatic);
+                        epoch, session, automatic || tightBytes);
             } finally {
                 writer.stopLocalWrites().get(10, TimeUnit.SECONDS);
             }
@@ -23747,6 +23783,96 @@ public class SegmentProfileInitialSocketClientTest {
             Thread.sleep(1);
         }
         return granted.get(10, TimeUnit.SECONDS);
+    }
+
+    private static void assertArenaRotationWaitsForUsableBytes(SegmentManifestResourceService active,
+            ManifestSegmentStorage storage, SegmentManifestOwnedService service, ManifestWireLayout layout, int ordinal,
+            SegmentControlRotation.Root root, Path journal, SegmentArenaControlLog arena, IsolatedSegmentFiles files,
+            ProfileNormalDataClient direct, ProfileLedgerContext neighbor, byte[] neighborPayload,
+            ZKProfileRegistrationStore registry, InetSocketAddress address, long session, AtomicInteger attempts)
+            throws Exception {
+        var manifest = layout.manifest();
+        var config = manifest.arenaConfig(layout.runtime(), ordinal);
+        var owner = SegmentControlFormat.Owner.ARENA;
+        var next = SegmentControlRotation.path(config, owner, root.generation() + 1);
+        var paths = List.of(journal, config.directory().resolve("arena-control"),
+                SegmentControlCheckpoint.path(config, owner, 0), SegmentControlCheckpoint.path(config, owner, 1),
+                SegmentControlCheckpoint.superblock(config, 0), SegmentControlCheckpoint.superblock(config, 1));
+        var before = new ArrayList<byte[]>(paths.size());
+        var identities = new ArrayList<Map<String, Object>>(paths.size());
+        for (var path : paths) {
+            before.add(Files.readAllBytes(path));
+            identities.add(Files.readAttributes(path, "unix:dev,ino"));
+        }
+        var data = manifestDataDigests(layout);
+        var selected = Files.getFileStore(config.directory());
+        var shared = Files.getFileStore(manifest.controlDirectory());
+        if (System.getProperty("bookkeeper.test.arenaRotationScratch") != null) {
+            assertNotEquals(shared, selected);
+        }
+        long device = (Long) Files.getAttribute(config.directory(), "unix:dev");
+        var reads = new AtomicInteger();
+        var pressure = manifestField(service, "filesystemPressure", ManifestFilesystemPressure.class);
+        pressure.useSpaceReaderForTest(store -> {
+            if (selected.equals(store)) {
+                reads.incrementAndGet();
+                return 4096;
+            }
+            return store.getUsableSpace();
+        });
+        var io = new SegmentFileIo();
+        var neighborFiles = manifestMember(storage, manifest.arenaForShard(1), "files", IsolatedSegmentFiles.class);
+        long cut = arena.appliedThrough();
+        long epoch = arena.dataSessionEpoch();
+        try {
+            var refusal = assertThrows(SegmentControlRotation.SpaceRefusal.class,
+                    () -> active.rotatePressuredArena(manifest.arenas().get(ordinal).id(),
+                            Duration.ofSeconds(15), io));
+            assertEquals(device, refusal.device);
+            assertTrue(refusal.getMessage().startsWith("Manifest Arena rotation filesystem usable bytes 4096"));
+            assertTrue(refusal.getMessage().contains("planned bytes " + refusal.plannedBytes));
+            assertTrue(refusal.plannedBytes > 4096);
+            assertSame(refusal, storage.arenaRotationCapacityFailure(ordinal));
+            assertEquals(0, io.writes);
+            try (var pin = neighborFiles.pinDataRead()) {
+                service.configureAutomaticRotationForTest(Duration.ofSeconds(15), Duration.ofMillis(600), () -> {
+                    attempts.incrementAndGet();
+                    return new SegmentFileIo();
+                });
+                int nextSamples = reads.get() + 2;
+                var gate = manifestField(storage, "gate", Object.class);
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(25);
+                do {
+                    synchronized (gate) {
+                        assertNull(manifestField(storage, "maintenanceDrain", Object.class));
+                        assertNull(manifestField(storage, "onlineControlRotation", Object.class));
+                    }
+                    assertReadPayload(direct, neighbor, neighborPayload);
+                    assertTrue("The original sampler must publish subsequent values",
+                            System.nanoTime() < deadline);
+                    LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(100));
+                } while (reads.get() < nextSamples);
+            }
+            assertEquals(0, attempts.get());
+            assertSame(refusal, storage.arenaRotationCapacityFailure(ordinal));
+            assertEquals(cut, arena.appliedThrough());
+            assertEquals(epoch, arena.dataSessionEpoch());
+            assertTrue(arena.permitsDataWriter(files));
+            assertTrue(arena.rotationRequired());
+            assertFalse(Files.exists(next));
+            assertEquals(data, manifestDataDigests(layout));
+            for (int i = 0; i < paths.size(); i++) {
+                assertArrayEquals(paths.get(i).toString(), before.get(i), Files.readAllBytes(paths.get(i)));
+                assertEquals(identities.get(i), Files.readAttributes(paths.get(i), "unix:dev,ino"));
+            }
+            assertRegisteredManifest(registry, manifest.bookieId().toString(), address, 4, session);
+            System.out.printf("UW_MANIFEST_ARENA_BYTE_LIMIT arena=%d dev=%d usable=4096 planned=%d cut=%d epoch=%d "
+                            + "samples=%d automatic=%d writes=%d selected=%s actualUsable=%d shared=%s%n",
+                    ordinal, device, refusal.plannedBytes, cut, epoch, reads.get(), attempts.get(), io.writes,
+                    selected, selected.getUsableSpace(), shared);
+        } finally {
+            pressure.useSpaceReaderForTest(java.nio.file.FileStore::getUsableSpace);
+        }
     }
 
     private static void assertOnlineArenaRotationRowLimit(SegmentManifestResourceService active,
@@ -24244,7 +24370,7 @@ public class SegmentProfileInitialSocketClientTest {
             return 4096;
         });
         try {
-            var refusal = assertThrows(SegmentBookieControlLog.RotationSpaceRefusal.class,
+            var refusal = assertThrows(SegmentControlRotation.SpaceRefusal.class,
                     () -> active.rotatePressuredBookie(Duration.ofSeconds(15), io));
             assertTrue(refusal.getMessage(), refusal.getMessage().contains("usable bytes 4096"));
             assertTrue(refusal.getMessage(), refusal.getMessage().contains("planned bytes " + refusal.plannedBytes));

@@ -1180,6 +1180,10 @@ Arena 身份查询回归、原 Bookie 身份查询回归和显式 Arena 轮转�
 
 采用启动的 CONTROL 工作集包括一次选中 Arena 的独立重放。旧物理代回收前，两槽各自核对原 UWMC 坐标、当前 OPEN 与控制事实、旧 grant 禁续写边界及尾界来源。健康关闭后，冷 reader 从任一有效 OPEN 镜像和物理 suffix CLOSE 恢复。仍缺健康 CLOSE 的会话没有冷启动授写资格。schema、`Reference` 和 root 的字节布局沿用原合同。旧 reader 的限制按[格式合同](format-v1.md#arena-checkpoint-schema-4)执行。
 
+指定 schema 4 Arena 的显式与自动在线轮转共用控制写计划和 FileStore 核验。计划使用选中成员带原 OPEN 上下文的 checkpoint image、未完成的 commit 及待发布页，并计入新 journal 和原标记。writer 的 CLOSE 预留继续限定旧 journal 可用的 commit 空间，且不作为轮转写入计费。其它成员及共同 Bookie 的输出不计入该计划。CONTROL I/O 在线程状态锁以外查询选中 Arena 控制目录的可用字节，重新核对原路径设备和 inode、全图权限及期限，再核对原 writer、epoch、CLOSE 预留和控制前驱。确定不足时在第一次可能的截断或发布前暂拒，保留原注册与 writer，已发 I/O 的未知结果仍走原排空和退让流程。这个检查比较一次编码计划与当前可用字节，未预订后续 force 的物理空间。
+
+自动入口对同一控制 cut 的此类暂拒，等选中设备有一份在拒绝观测之后开始的有效采样且显示足额，再进入全图排空。稳定不足时健康邻居继续服务，既有固定行数或镜像上限拒绝继续按原 cut 抑制，共同 Bookie 仍优先。Arena 离线轮转、其它写入准入和并发维护预留沿原合同。
+
 合法分配可使运行中的 Arena 超过启动时配置的恢复行数额度。全图暂停并取得原 writer 的排除权后，在线维护先按镜像验算的行数口径检查当前状态。额度不足时，在写镜像、提交 checkpoint 或写发布页前拒绝。原注册、writer 和 CLOSE 预留继续有效，受压成员仍按原策略暂拒请求。每份新镜像写成后仍独立重放并验算。后续离线维护使用其自身配置的额度重新验证。
 
 已发布服务的原轮询也会选择实际从 schema 4 恢复且控制日志受压的 Arena。共享 Bookie 有可处理压力时优先。Arena 选中前，健康邻居继续服务。选中后短暂停止接纳全图的新读写、冲突控制、G1 提交及 FREE，让已接纳的回调、refill、读 pin 和 I/O 排空。排空阶段不占用 CONTROL 票或保护 lease。满足排空条件时，在同一 gate 交接给原在线轮转并开始独立的操作期限。

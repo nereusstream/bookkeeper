@@ -796,10 +796,10 @@ public class SegmentBookieControlLogTest {
 
     @Test
     public void bookieRotationBytePlanOnlyChargesUnfinishedCheckpointWrites() {
-        assertEquals(78256L, SegmentBookieControlLog.manifestRotationWriteBytes(2, 20248, false));
-        assertEquals(49480L, SegmentBookieControlLog.manifestRotationWriteBytes(1, 20472, false));
-        assertEquals(53576L, SegmentBookieControlLog.manifestRotationWriteBytes(1, 20472, true));
-        assertEquals(20480L, SegmentBookieControlLog.manifestRotationWriteBytes(0, 0, false));
+        assertEquals(78256L, SegmentControlRotation.manifestWriteBytes(2, 20248, false));
+        assertEquals(49480L, SegmentControlRotation.manifestWriteBytes(1, 20472, false));
+        assertEquals(53576L, SegmentControlRotation.manifestWriteBytes(1, 20472, true));
+        assertEquals(20480L, SegmentControlRotation.manifestWriteBytes(0, 0, false));
     }
 
     @Test

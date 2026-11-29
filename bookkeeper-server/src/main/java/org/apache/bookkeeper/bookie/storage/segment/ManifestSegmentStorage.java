@@ -538,10 +538,19 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
         private final ManifestRecovery recovery;
         private final byte[] openVector;
         private final SegmentDataRecovery.AuditCheckpoint live;
+        private final ManifestFilesystemPressure.SpaceReader spaceReader;
+        private final SegmentDataRecovery.AuditCheckpoint requireLiveBeforeWrite;
 
         private ArenaHistoryRotation(SegmentArenaControlLog arena, int ordinal, int maximumRows,
                 long bookieCut, ManifestRecovery recovery, byte[] openVector,
                 SegmentDataRecovery.AuditCheckpoint live) {
+            this(arena, ordinal, maximumRows, bookieCut, recovery, openVector, live, null, null);
+        }
+
+        private ArenaHistoryRotation(SegmentArenaControlLog arena, int ordinal, int maximumRows,
+                long bookieCut, ManifestRecovery recovery, byte[] openVector,
+                SegmentDataRecovery.AuditCheckpoint live, ManifestFilesystemPressure.SpaceReader spaceReader,
+                SegmentDataRecovery.AuditCheckpoint requireLiveBeforeWrite) {
             this.arena = arena;
             this.ordinal = ordinal;
             this.maximumRows = maximumRows;
@@ -549,6 +558,8 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
             this.recovery = recovery;
             this.openVector = openVector;
             this.live = live;
+            this.spaceReader = spaceReader;
+            this.requireLiveBeforeWrite = requireLiveBeforeWrite;
         }
 
         SegmentArenaControlLog arena() {
@@ -565,6 +576,14 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
 
         SegmentDataRecovery.AuditCheckpoint live() {
             return live;
+        }
+
+        ManifestFilesystemPressure.SpaceReader spaceReader() {
+            return spaceReader;
+        }
+
+        SegmentDataRecovery.AuditCheckpoint requireLiveBeforeWrite() {
+            return requireLiveBeforeWrite;
         }
 
         void requireCoordinate(byte[] coordinate) throws IOException {
@@ -3582,8 +3601,12 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
     private boolean canAutomaticallyRotateBookie() {
         return bookie.retainedManifestCut() != null && bookie.rotationRequired()
                 && (bookieRotationBlock == null || !bookieRotationBlock.cut().equals(bookie.rotationCut())
-                    || bookieRotationBlock.failure() instanceof SegmentBookieControlLog.RotationSpaceRefusal space
-                        && ownedListener.service.bookieRotationSpaceRecovered(space));
+                    || rotationSpaceRecovered(bookieRotationBlock.failure()));
+    }
+
+    private boolean rotationSpaceRecovered(IOException failure) {
+        return failure instanceof SegmentControlRotation.SpaceRefusal space
+                && ownedListener.service.rotationSpaceRecovered(space);
     }
 
     private static final class FreeSweep {
@@ -3976,7 +3999,8 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
         }
         for (var member : members) {
             if (!member.arena.recoveredManifestImage() || !member.arena.rotationRequired()
-                    || member.rotationBlock != null && member.rotationBlock.cut().equals(member.arena.rotationCut())) {
+                    || member.rotationBlock != null && member.rotationBlock.cut().equals(member.arena.rotationCut())
+                        && !rotationSpaceRecovered(member.rotationBlock.failure())) {
                 continue;
             }
             return new MaintenanceDrain(member, -1, null, timeout);
@@ -4160,7 +4184,8 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
             } else {
                 int ordinal = members.indexOf(target);
                 var permit = new ArenaHistoryRotation(target.arena, ordinal, history.startup().maximumRows(),
-                        lease.cut(), history.recovery(), history.openVector(), this::checkAuthority);
+                        lease.cut(), history.recovery(), history.openVector(), this::checkAuthority,
+                        owner.service::usableFilesystemBytes, this::requireLive);
                 root = target.arena.rotateOpenManifestContinuation(io, permit, paused[ordinal]);
                 try (var actual = openContinuationArena(target, history.startup(), history.recovery(), ordinal, true)) {
                     target.arena.verifyOpenManifestRoot(actual, root, permit);
@@ -4233,7 +4258,7 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
 
         private void finished(Throwable failure) {
             execution.owner(0).requireOwner();
-            if (failure != null && target != null) {
+            if (failure != null && target != null && !(failure instanceof SegmentControlRotation.SpaceRefusal)) {
                 var protection = paused[members.indexOf(target)];
                 if (protection != null) {
                     try {
@@ -4267,13 +4292,14 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
                 }
                 if (target == null && !retire && !abandoned
                         && (failure instanceof SegmentBookieControlLog.RotationCapacityRefusal
-                            || failure instanceof SegmentBookieControlLog.RotationSpaceRefusal)) {
+                            || failure instanceof SegmentControlRotation.SpaceRefusal)) {
                     bookieRotationBlock = new BookieRotationBlock(bookie.rotationCut(), (IOException) failure);
                 } else if (target == null && root != null && failure == null) {
                     bookieRotationBlock = null;
                 } else if (target != null && !retire && !abandoned
-                        && failure instanceof SegmentArenaControlLog.RotationCapacityRefusal capacity) {
-                    target.rotationBlock = new ArenaRotationBlock(target.arena.rotationCut(), capacity);
+                        && (failure instanceof SegmentArenaControlLog.RotationCapacityRefusal
+                            || failure instanceof SegmentControlRotation.SpaceRefusal)) {
+                    target.rotationBlock = new ArenaRotationBlock(target.arena.rotationCut(), (IOException) failure);
                 } else if (target != null && root != null && failure == null) {
                     target.rotationBlock = null;
                 }
@@ -4286,7 +4312,7 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
             }
             if (retire) {
                 owner.service.retireAfterLocalMaintenance(publication);
-            } else if (failure instanceof SegmentBookieControlLog.RotationSpaceRefusal space) {
+            } else if (failure instanceof SegmentControlRotation.SpaceRefusal space) {
                 LOG.info("{}", space.getMessage());
             }
         }
@@ -4316,7 +4342,7 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
                 abandon();
                 throw interrupted;
             } catch (ExecutionException failed) {
-                if (failed.getCause() instanceof SegmentBookieControlLog.RotationSpaceRefusal space) {
+                if (failed.getCause() instanceof SegmentControlRotation.SpaceRefusal space) {
                     throw space;
                 }
                 throw new IOException("Online manifest control rotation failed", failed.getCause());
