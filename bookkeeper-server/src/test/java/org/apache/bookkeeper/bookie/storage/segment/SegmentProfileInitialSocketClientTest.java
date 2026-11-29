@@ -61,6 +61,7 @@ import java.io.UncheckedIOException;
 import java.net.InetSocketAddress;
 import java.net.URI;
 import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -19865,6 +19866,11 @@ public class SegmentProfileInitialSocketClientTest {
         observeManifestNativeClosedCohort(ManifestClosedAudit.OWNED_AUTO_FREE);
     }
 
+    @Test
+    public void adoptedManifestRetriesAnIncompleteFreeProofAtTheSameCut() throws Exception {
+        observeManifestNativeClosedCohort(ManifestClosedAudit.OWNED_AUTO_FREE_READ_FAULT);
+    }
+
     private enum ManifestClosedAudit {
         OPEN, NATIVE, DATA, SOURCES, ADMISSION, ADMISSION_DELETE, ADMISSION_SOURCE, PREPARATION, PREPARATION_FORCE,
         READY, READY_SOURCE, SWITCH_PREFIX, SWITCH_DATA, SWITCH_RACE, SETTLE, SETTLE_ROTATE, SETTLE_ROTATE_REUSE,
@@ -19875,7 +19881,7 @@ public class SegmentProfileInitialSocketClientTest {
         OWNED_ONLINE_BOOKIE_ROTATION, OWNED_AUTO_BOOKIE_ROTATION, OWNED_ONLINE_BOOKIE_TIMEOUT,
         OWNED_ONLINE_BOOKIE_ROW_LIMIT, OWNED_AUTO_BOOKIE_IDENTITY_TIMEOUT, OWNED_AUTO_ARENA_IDENTITY_TIMEOUT,
         OWNED_ONLINE_ARENA_ROTATION, OWNED_AUTO_ARENA_ROTATION, OWNED_ONLINE_ARENA_TIMEOUT,
-        OWNED_ONLINE_ARENA_ROW_LIMIT, OWNED_AUTO_ARENA_SLOW_POLL, OWNED_AUTO_FREE;
+        OWNED_ONLINE_ARENA_ROW_LIMIT, OWNED_AUTO_ARENA_SLOW_POLL, OWNED_AUTO_FREE, OWNED_AUTO_FREE_READ_FAULT;
 
         boolean continuesWriter() {
             return this == OWNED_CONTINUATION || this == OWNED_CONTINUATION_PARTIAL || rotatesBookie();
@@ -19883,8 +19889,12 @@ public class SegmentProfileInitialSocketClientTest {
 
         boolean rotatesBookie() {
             return this == OWNED_BOOKIE_ROTATION || this == OWNED_ARENA_ROTATION || this == OWNED_CROSS_JVM
-                    || this == OWNED_ROTATION_CAPACITY || this == OWNED_AUTO_FREE
+                    || this == OWNED_ROTATION_CAPACITY || reclaimsPressuredData()
                     || rotatesBookieOnline() || rotatesArenaOnline();
+        }
+
+        boolean reclaimsPressuredData() {
+            return this == OWNED_AUTO_FREE || this == OWNED_AUTO_FREE_READ_FAULT;
         }
 
         boolean rotatesBookieOnline() {
@@ -19968,7 +19978,7 @@ public class SegmentProfileInitialSocketClientTest {
             var source = required.source().sourceIdentity();
             int peerEntries = reused ? 1024 : 16;
             // Two full old allocations plus one new foreground allocation must leave the maintenance reserve.
-            long peerBytes = audit.rotatesArenaOnline() || audit == ManifestClosedAudit.OWNED_AUTO_FREE
+            long peerBytes = audit.rotatesArenaOnline() || audit.reclaimsPressuredData()
                     ? 7L * 1024 * 1024
                     : audit.continuesWriter() && reused ? 5L * 1024 * 1024
                     : reused ? 4L * 1024 * 1024 : 0;
@@ -20912,9 +20922,10 @@ public class SegmentProfileInitialSocketClientTest {
             assertThrows(IOException.class, ordinary::restart);
         }
         assertEquals(closedFiles, manifestTreeDigests(layout));
-        if (audit == ManifestClosedAudit.OWNED_AUTO_FREE) {
+        if (audit.reclaimsPressuredData()) {
             assertAutomaticManifestFree(fixture, layout, firstOpen, requirementsRoot, ready,
-                    recovery, sdk, pool, registry, second, third, address, cuts);
+                    recovery, sdk, pool, registry, second, third, address, cuts,
+                    audit == ManifestClosedAudit.OWNED_AUTO_FREE_READ_FAULT);
         } else if (audit.rotatesArenaOnline()) {
             assertOnlineArenaRotation(fixture, layout, firstOpen, requirementsRoot, ready, nativeState,
                     recovery, sdk, pool, registry, second, third, address, request, payload, cuts, audit);
@@ -20987,7 +20998,8 @@ public class SegmentProfileInitialSocketClientTest {
             ManifestFirstOpenFixture firstOpen, String requirementsRoot, ProfileManifestClosedReady.Receipt ready,
             ManifestSegmentStorage.RecoveryStartup recovery, BookKeeper sdk, ProfileRecoveryPeerPool pool,
             ZKProfileRegistrationStore registry, ServiceEpisode second, ServiceEpisode third,
-            InetSocketAddress address, List<SegmentArenaControlLog.Inspection> cuts) throws Exception {
+            InetSocketAddress address, List<SegmentArenaControlLog.Inspection> cuts, boolean injectReadFault)
+            throws Exception {
         var manifest = layout.manifest();
         String bookieId = manifest.bookieId().toString();
         int ordinal = manifest.arenaForShard(0);
@@ -21034,8 +21046,10 @@ public class SegmentProfileInitialSocketClientTest {
             var writer = (ProfileLedgerHandle) sdk.createProfileLedger(next).get(10, TimeUnit.SECONDS);
             try (var direct = ProfileNormalDataClient.connect(fixture.clientGroup, fixture.peerTls, address,
                     "apache.bookkeeper.org", bookieId, manifest.incarnation().value(),
-                    2, 1060, Duration.ofSeconds(5)).get(5, TimeUnit.SECONDS)) {
+                    2, 1060, Duration.ofSeconds(5)).get(5, TimeUnit.SECONDS);
+                    var fault = injectReadFault ? new ManifestFreeReadFault(files, live, victim) : null) {
                 long arenaCut = arena.appliedThrough();
+                long bookieCut = bookie.appliedThrough();
                 var retirements = arena.retiredAllocations();
                 var arenaJournal = arena.manifestRestartJournal();
                 long arenaBytes = Files.size(arenaJournal);
@@ -21071,13 +21085,44 @@ public class SegmentProfileInitialSocketClientTest {
                             victim.file(), victim.offset(), layout.manifest().arenas().get(ordinal).bytesPerFile(),
                             victim.allocationId(), arenaCut, bookie.appliedThrough(), delete.sequence(),
                             arenaFree, bookieFree, session);
+                    if (fault != null) {
+                        fault.install();
+                    }
+                }
+                if (fault != null) {
+                    await(fault.intercepted);
+                    assertEquals(arenaCut, arena.appliedThrough());
+                    assertEquals(arenaBytes, Files.size(arenaJournal));
+                    assertEquals(bookieCut, bookie.appliedThrough());
+                    assertEquals(beforeFreeData, manifestDataDigests(layout));
+                    fault.release.countDown();
+                    fault.requireReadable(victim);
+                    System.out.printf("UW_MANIFEST_FREE_READ_FAULT arenaCut=%d bookieCut=%d liveReads=%d"
+                                    + " victimOffset=%d extentBytes=%d%n", arenaCut, bookieCut,
+                            fault.liveReads.get(), victim.offset(), fault.originalBytes.length);
                 }
                 deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
                 while (arena.spacePressure(victim.file()) && System.nanoTime() < deadline) {
                     LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(5));
                 }
+                if (fault != null) {
+                    assertEquals(bookieCut, bookie.appliedThrough());
+                    if (arena.spacePressure(victim.file())) {
+                        assertEquals(arenaCut, arena.appliedThrough());
+                        assertEquals(arenaBytes, Files.size(arenaJournal));
+                        assertEquals(1, fault.victimReads.get());
+                    }
+                    System.out.printf("UW_MANIFEST_FREE_READ_RETRY liveReads=%d victimReads=%d arenaCut=%d"
+                                    + " bookieCut=%d%n",
+                            fault.liveReads.get(), fault.victimReads.get(), arena.appliedThrough(), bookieCut);
+                }
                 assertFalse("Durable G1 DELETE left a dead extent unavailable to the pressured allocator",
                         arena.spacePressure(victim.file()));
+                if (fault != null) {
+                    assertEquals(2, fault.liveReads.get());
+                    assertTrue(fault.victimReads.get() > 1);
+                    fault.restore();
+                }
                 var expectedFree = SegmentArenaControlLog.AllocationIdentity.of(victim);
                 var newFrees = arena.retiredAllocations().stream().filter(free -> !retirements.contains(free)).toList();
                 assertEquals(1, newFrees.size());
@@ -21117,6 +21162,67 @@ public class SegmentProfileInitialSocketClientTest {
         assertColdManifestContinuation(fixture, layout, firstOpen, requirementsRoot, recovery, address,
                 session, cuts, context.ledgerId(), payload, ready.admitted().admission(), second, third, registry,
                 5, -1);
+    }
+
+    private static final class ManifestFreeReadFault implements AutoCloseable {
+        final CountDownLatch intercepted = new CountDownLatch(1);
+        final CountDownLatch release = new CountDownLatch(1);
+        final AtomicInteger liveReads = new AtomicInteger();
+        final AtomicInteger victimReads = new AtomicInteger();
+        final byte[] originalBytes;
+        private final IsolatedSegmentFiles files;
+        private final List<FileChannel> channels;
+        private final int file;
+        private final SegmentDataFileLockTest.FaultChannel channel;
+
+        @SuppressWarnings("unchecked")
+        ManifestFreeReadFault(IsolatedSegmentFiles files, SegmentArenaControlLog.Allocation live,
+                SegmentArenaControlLog.Allocation victim) throws Exception {
+            this.files = files;
+            file = victim.file();
+            channels = manifestField(files, "data", List.class);
+            channel = new SegmentDataFileLockTest.FaultChannel(channels.get(file));
+            originalBytes = new byte[Math.toIntExact(victim.blocks() * SegmentArenaControlLog.BLOCK_BYTES)];
+            SegmentFileIo.readFully(channel.actual, ByteBuffer.wrap(originalBytes), victim.offset());
+            channel.failPositionedRead = offset -> {
+                if (offset == live.offset()) {
+                    liveReads.incrementAndGet();
+                    return true;
+                }
+                if (offset == victim.offset() && victimReads.incrementAndGet() == 1) {
+                    intercepted.countDown();
+                    await(release);
+                    return true;
+                }
+                return false;
+            };
+        }
+
+        void install() {
+            synchronized (files) {
+                assertSame(channel.actual, channels.set(file, channel));
+            }
+        }
+
+        void requireReadable(SegmentArenaControlLog.Allocation victim) throws IOException {
+            byte[] readBack = new byte[originalBytes.length];
+            SegmentFileIo.readFully(channel.actual, ByteBuffer.wrap(readBack), victim.offset());
+            assertArrayEquals(originalBytes, readBack);
+        }
+
+        void restore() {
+            synchronized (files) {
+                if (channels.get(file) == channel) {
+                    channels.set(file, channel.actual);
+                }
+            }
+        }
+
+        @Override
+        public void close() {
+            release.countDown();
+            restore();
+        }
     }
 
     private void assertOnlineArenaRotation(Fixture fixture, ManifestWireLayout layout,

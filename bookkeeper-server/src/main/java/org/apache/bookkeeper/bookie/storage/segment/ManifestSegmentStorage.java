@@ -3101,6 +3101,7 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
         final long arenaCut;
         final long bookieCut;
         long afterOffset = -1;
+        long retriedAllocation;
 
         FreeSweep(long arenaCut, long bookieCut) {
             this.arenaCut = arenaCut;
@@ -3194,12 +3195,18 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
                             member.identity.arenaId(), candidate.file(), unavailable);
                     retire = true;
                 }
-            } else if (failure instanceof SegmentDataRecovery.DeadAllocationProofFailure
-                    || result.status() == IsolatedSegmentStorage.FreeStatus.CONDITION_FAILED) {
-                if (failure != null && failure.getCause() != null) {
-                    LOG.warn("Cannot prove that Arena {} allocation {} is dead", member.identity.arenaId(),
-                            candidate.allocationId(), failure);
+            } else if (failure instanceof SegmentDataRecovery.DeadAllocationProofFailure proofFailure) {
+                if (!proofFailure.observedLiveRecord() && sweep.retriedAllocation != candidate.allocationId()) {
+                    // Keep this candidate for one new proof at the next maintenance opportunity.
+                    sweep.retriedAllocation = candidate.allocationId();
+                } else {
+                    if (!proofFailure.observedLiveRecord()) {
+                        LOG.warn("Cannot prove that Arena {} allocation {} is dead after retry",
+                                member.identity.arenaId(), candidate.allocationId(), failure);
+                    }
+                    sweep.afterOffset = candidate.offset();
                 }
+            } else if (result.status() == IsolatedSegmentStorage.FreeStatus.CONDITION_FAILED) {
                 sweep.afterOffset = candidate.offset();
             }
             if (retire) {

@@ -49,12 +49,13 @@ import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.LongPredicate;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 import org.mockito.MockedStatic;
 
-/** Actual native handles, with faults confined to test-side wrappers around their first release calls. */
+/** Actual native handles with faults confined to test-side wrappers. */
 public class SegmentDataFileLockTest {
     @Rule
     public final TemporaryFolder temporary = new TemporaryFolder();
@@ -365,6 +366,7 @@ public class SegmentDataFileLockTest {
         Runnable beforeLock;
         Runnable beforeForce;
         Runnable beforeClose;
+        LongPredicate failPositionedRead;
 
         FaultChannel(FileChannel actual) {
             this.actual = actual;
@@ -455,6 +457,9 @@ public class SegmentDataFileLockTest {
 
         @Override
         public int read(ByteBuffer buffer, long position) throws IOException {
+            if (failPositionedRead != null && failPositionedRead.test(position)) {
+                throw new IOException("Injected positioned DATA read failure");
+            }
             return actual.read(buffer, position);
         }
 

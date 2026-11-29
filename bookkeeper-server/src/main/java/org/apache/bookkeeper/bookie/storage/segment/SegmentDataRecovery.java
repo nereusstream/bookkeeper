@@ -563,6 +563,10 @@ final class SegmentDataRecovery {
         DeadAllocationProofFailure(IOException cause) {
             super(cause.getMessage(), cause);
         }
+
+        boolean observedLiveRecord() {
+            return getCause() == null;
+        }
     }
 
     /** Called only with the live writer's reclamation gate held; no index absence or caller-supplied liveness. */
