@@ -118,7 +118,7 @@
 
 步骤 10 接通 [已接续共同 Bookie 的在线显式轮转](local-storage/README.md#已接续共同-bookie-的在线显式轮转)。固定容量下，已从 schema 3 冷启的受控 owner 排空读写和共享控制，轮转后在原 listener 上恢复 SDK 服务及 G1 DELETE。维护自行永久退休后，原 publication 撤销同一注册，本地资源保留至实际排空。
 
-步骤 10 接通 [已接续 Arena 的在线显式轮转](local-storage/README.md#已接续-arena-的在线显式轮转)。选中 Arena 须已经实际从 schema 4 恢复。固定容量的控制压力经真实 refill 触发，原服务将原 OPEN epoch 接续到新物理代，并从新 grant 恢复 SDK 写读。任一有效 OPEN 镜像与健康 CLOSE 后缀可冷恢复，中途超时且缺健康 CLOSE 的图拒绝冷启。自动压力恢复和生产长期压力验收继续开放。
+步骤 10 接通 [已接续 Arena 的在线显式轮转](local-storage/README.md#已接续-arena-的在线显式轮转)。选中 Arena 须已经实际从 schema 4 恢复。固定容量的控制压力经真实 refill 触发，原服务将原 OPEN epoch 接续到新物理代，并从新 grant 恢复 SDK 写读。任一有效 OPEN 镜像与健康 CLOSE 后缀可冷恢复，中途超时且缺健康 CLOSE 的图拒绝冷启。运行中若超过恢复行数额度，在线轮转在首写前拒绝，原 writer 仍可健康关盘。自动压力恢复和生产长期压力验收继续开放。
 
 步骤 14/16 补充公开 writer JVM 异常退出后的 OPEN 恢复验证。子进程经公开 SDK 确认 3/3/3 两条 DATA 后直接 `halt(23)`。三个原 Bookie 继续运行。新 ZK session、SDK、协调器与实际注册池从原 OPEN 状态恢复到 `CLOSED(1, 35)`，独立只读池通过公开 SDK 读回原字节并完成资源排空。最终五项定向回归通过。此证据限定于客户端进程退出，详见 [profile-wire](profile-wire/README.md#公开-writer-jvm-退出后的-open-账本恢复)。
 

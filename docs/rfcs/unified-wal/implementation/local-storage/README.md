@@ -1164,6 +1164,10 @@ Bookie 在原历史切点与当前末尾分别重放。Arena 在读到原健康 
 
 实现提交的同一 reactor 通过 2 项在线 Arena socket 用例和 48 项 Arena 控制测试。近邻 reactor 单独通过离线 Arena 双槽、固定容量续接和在线 Bookie 三项 socket 用例。无失败、错误、跳过与重试。Spotless 和 Checkstyle 通过。源码及测试回执位于 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-online-arena-parent-bfed7ecc`。
 
+行数额度回归在同一 macOS APFS/JNI、ZooKeeper 与回环 mTLS 夹具中从磁盘恢复 schema 4，控制上限为 32 KiB，启动恢复额度固定为 32 行。正常 allocator 持久化 32 个额外 grant，再由真实 ALLOC_POOL 提交在余 608 字节时触发容量门限。父版在额度拒绝前从序号 143 推进到 145，writer 失去准入。修复版拒绝时无写入，原日志、两份镜像和发布页字节相同，原注册和 writer 持续有效，其他成员仍可读取。原 writer 随后写出 192 字节的健康 CLOSE，重新取得全图锁的离线 owner 使用 64 行额度完成物理代 3→4 的轮转。
+
+修复版的行数用例单独通过。近邻 reactor 中，在线 Arena 成功和中途超时的 2 项 socket 用例与 48 项 Arena 控制测试全部通过。两组均无失败、错误、跳过及重试，Spotless 与 Checkstyle 通过。源码和回执位于 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-arena-row-budget-parent-259c0891`。
+
 ### 轮转图的跨 JVM 冷启动
 
 三 Arena 四 DATA 夹具使用独立服务进程从磁盘配置重建受控 owned recovery。首个进程注册后，经公开 SDK 以 3/3/3 写入并关闭一个新 ledger，然后健康关盘并实际退出。父进程确认注册撤销和目标 DATA 改变，再显式离线轮转共同 Bookie 与一个 Arena，验证 schema 3/4 镜像及两个旧活动日志已回收。
