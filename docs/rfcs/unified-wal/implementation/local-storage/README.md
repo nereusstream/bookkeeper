@@ -1222,11 +1222,15 @@ Arena 身份查询回归、原 Bookie 身份查询回归和显式 Arena 轮转�
 
 正常 ADD 在组批前遇到 shard 的 occupied 上限时暂拒，并标记坐标压力。已发布的 adopted owner 在原维护节拍，根据已本地持久应用的 G1 DELETE 选择单个受压 Arena。临时 locator 数量、索引故障及普通资源暂忙不触发此清理。控制轮转优先，清理与 FREE 及轮转互斥。已有 DATA、相关读、native Put 和 owner 回调排空后，复用原执行票据和 Bookie 终态快照。只删与准确 terminal context 匹配的 RocksDB 行，删除成功后才由原 shard owner 归还其 occupied 坐标。操作结果和全部票据实际归还后恢复准入。
 
+选择目标时允许共同 Bookie 上已有读写在途。与 Arena 控制轮转共用单个有期限的排空窗口，暂拒新冲突请求并让已经准入的请求和实际 I/O 自然返回。原 scheduler 在窗口内复查，不等待下次 G1 节拍。超时只恢复服务并保留该 G1 序号的后续资格，索引排空冷却至少持续一个轮询间隔。当前窗口与 owner 身份在同一个 gate 下校验并交接。原 IndexCheckpoint 在 gate 释放后才启动，已启动操作仍等结果和全部票据实际终结。
+
 运行期 coverage 严格核对该索引实际拥有的每个 shard、原 stream 和每行坐标，并绑定当前 Arena 与共同 Bookie cut。单 Arena 继续要求全部 shard。native 删除失败时保留未处理的 occupied；热坐标已处理而 coverage 发布失败时，结果仍是未确认，已有派生行和坐标按原检查点语义处理。同一 Arena 在同一个已应用 G1 序号上不反复扫描。健康冷启仍以原 DATA 和控制记录重建派生状态。此路径处理坐标容量，物理 extent 的 FREE 由独立的现有维护流程决定。
 
 真实三 Arena 夹具将目标 shard 填至 257 个坐标，尚有原 grant 尾部可写。在持有实际 native Put 的 monitor 时，正常 ADD 暂拒且 DATA 和控制 cut 不变。父版 Put 排空后仍保留全部 257 个坐标。新路径等待 Put 返回，清理已删除 ledger 的 256 个坐标，保留同一 Arena 的活 ledger 和未选中 Arena 的 coverage。公开 SDK 使用同一 grant 写入新 ledger，新旧活数据在健康冷启后从目标读回。
 
 用例在 Arena cut 18、Bookie cut 30 上发布一行 runtime coverage，验证缺失、重复及外来 shard cut 均拒绝且零写。最终 macOS APFS/JNI 同一 reactor 通过 2 项真实 socket 和 6 项原终态清理回归，零失败、错误、跳过及重试，Spotless 与 Checkstyle 通过。源码与回执位于 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-index-cleanup-parent-fdd8cd63`。
+
+邻居流量用例在目标旧 Put 已排空后，让一笔实际 mTLS READ 取得原 ticket 和共同 Bookie admission，再在原 I/O executor 的索引 GET 前挂起。G1 节拍 1 秒，排空窗口 600 ms。父版持续接纳后续真实读，目标保持 257/257。修复版首轮到期后在旧读仍未返回时重新服务邻居，保留原注册、终态行、DATA 和控制 cut，未发布 coverage。第二轮余 598 ms 时放行旧读，原 READ 正常完成，无额外业务请求即交接清理、发布一行 coverage，SDK 沿 grant 3 写读并健康冷启。同一 reactor 通过 4 项真实 socket 和 2 项索引失败回归，零失败、错误、跳过及重试，Spotless 与 Checkstyle 通过。证据位于 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-index-drain-parent-736a695b`。
 
 ### 轮转图的跨 JVM 冷启动
 

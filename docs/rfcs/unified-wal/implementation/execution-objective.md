@@ -122,7 +122,7 @@
 
 步骤 10 接通 [已接续 manifest 的 DATA 压力与整块回收](local-storage/README.md#已接续-manifest-的-data-压力与整块回收)。真实 DATA 压力可由原 owner 证明并持久 FREE 一个同宽全死 extent，随后正常 SDK 请求可用更高 generation 复用。近邻活块、原 writer 和健康冷启保留，部分活块搬迁和长期容量验收继续开放。
 
-步骤 10 接通 [已接续 manifest 的终态索引坐标回收](local-storage/README.md#已接续-manifest-的终态索引坐标回收)。原 G1 终态证明下归还受压 Arena 的 RocksDB 行和 owner occupied 坐标，按实际 shard 集合发布 coverage，并恢复现有 grant 上的 SDK 写入。长期容量及部分活块搬迁继续开放。
+步骤 10 接通 [已接续 manifest 的终态索引坐标回收](local-storage/README.md#已接续-manifest-的终态索引坐标回收)。受压 Arena 复用有期限的维护排空窗口，已有共同 Bookie 请求终结后交给原终态清理。原 G1 终态证明下归还 RocksDB 行和 owner occupied 坐标，按实际 shard 集合发布 coverage，并恢复现有 grant 上的 SDK 写入。长期容量及部分活块搬迁继续开放。
 
 步骤 14/16 补充公开 writer JVM 异常退出后的 OPEN 恢复验证。子进程经公开 SDK 确认 3/3/3 两条 DATA 后直接 `halt(23)`。三个原 Bookie 继续运行。新 ZK session、SDK、协调器与实际注册池从原 OPEN 状态恢复到 `CLOSED(1, 35)`，独立只读池通过公开 SDK 读回原字节并完成资源排空。最终五项定向回归通过。此证据限定于客户端进程退出，详见 [profile-wire](profile-wire/README.md#公开-writer-jvm-退出后的-open-账本恢复)。
 
