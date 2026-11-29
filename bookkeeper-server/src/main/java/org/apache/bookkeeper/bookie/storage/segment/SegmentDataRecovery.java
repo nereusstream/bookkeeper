@@ -212,6 +212,7 @@ final class SegmentDataRecovery {
                     layout.object(IsolatedSegmentStorage.CompactionRequest.class),
                     layout.object(IsolatedSegmentStorage.CompactionResult.class),
                     layout.object(java.util.concurrent.atomic.AtomicReference.class),
+                    SegmentControlCapacity.times(2, layout.captured(1)),
                     layout.object(ProfileReceiveBudget.DataWorkingSet.class),
                     layout.object("org.apache.bookkeeper.proto.profile.ProfileReceiveBudget$Credit"),
                     // A full capture rejects its next source before retaining it in entries/distinct.
@@ -267,6 +268,10 @@ final class SegmentDataRecovery {
 
         List<CompactionBatch> batches() {
             return batches;
+        }
+
+        long bookieCut() {
+            return bookieCut;
         }
 
         int destinationBlocks() {

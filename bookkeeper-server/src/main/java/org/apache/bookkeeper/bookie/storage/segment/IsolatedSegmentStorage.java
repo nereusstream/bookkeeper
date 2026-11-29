@@ -130,7 +130,7 @@ final class IsolatedSegmentStorage implements AutoCloseable, SegmentProfileAddHa
             return response.getAndSet(null) != null;
         }
 
-        private void complete(IndexCheckpointResult result, Throwable failure) {
+        void complete(IndexCheckpointResult result, Throwable failure) {
             BiConsumer<IndexCheckpointResult, Throwable> completion = response.getAndSet(null);
             if (completion != null) {
                 completion.accept(result, failure);
@@ -168,7 +168,7 @@ final class IsolatedSegmentStorage implements AutoCloseable, SegmentProfileAddHa
             this.terminal = terminal;
         }
 
-        private void terminal() {
+        void terminal() {
             if (terminal != null) {
                 terminal.run();
             }
@@ -178,7 +178,7 @@ final class IsolatedSegmentStorage implements AutoCloseable, SegmentProfileAddHa
             return response.getAndSet(null) != null;
         }
 
-        private void complete(CompactionResult result, Throwable failure) {
+        void complete(CompactionResult result, Throwable failure) {
             BiConsumer<CompactionResult, Throwable> completion = response.getAndSet(null);
             if (completion != null) {
                 completion.accept(result, failure);
@@ -1946,8 +1946,7 @@ final class IsolatedSegmentStorage implements AutoCloseable, SegmentProfileAddHa
     private boolean admitCompaction(UUID operationId, List<SegmentArenaControlLog.Allocation> victims,
             CompactionRequest request, SegmentFileIo publicationIo, boolean selectVictims,
             ProfileLedgerContext deletedContext) throws IOException {
-        arena.requireUnusedOperation(operationId);
-        arena.requireUnusedOperation(phaseId(operationId, "ALLOC"));
+        requireUnusedCompactionOperation(arena, operationId);
         ProfileReceiveBudget.DataWorkingSet metadataCredit;
         try {
             metadataCredit = recoveryBudget == null ? null : recoveryBudget.reserveDataWorkingSet(
@@ -1959,7 +1958,13 @@ final class IsolatedSegmentStorage implements AutoCloseable, SegmentProfileAddHa
         CompactionOperation operation;
         try {
             operation = new CompactionOperation(operationId, victims, request, publicationIo,
-                    selectVictims, deletedContext, metadataCredit);
+                    selectVictims, deletedContext, metadataCredit, execution, files, arena, bookie, allocator,
+                    drivers[victims.get(0).ownerShard()], limits, null,
+                    (active, checkpoint, io) -> maintainIndex(checkpoint, io, false, active), () -> {
+                        synchronized (gate) {
+                            compaction = null;
+                        }
+                    });
         } catch (RuntimeException | Error failure) {
             if (metadataCredit != null) {
                 metadataCredit.close();
@@ -1986,38 +1991,73 @@ final class IsolatedSegmentStorage implements AutoCloseable, SegmentProfileAddHa
 
     boolean compactAllocations(UUID operationId, List<Long> allocationIds, CompactionRequest request,
                                SegmentFileIo publicationIo) throws IOException {
-        Objects.requireNonNull(operationId, "operationId");
         Objects.requireNonNull(request, "request");
         Objects.requireNonNull(publicationIo, "publicationIo");
+        var sources = validateCompactionIds(operationId, allocationIds);
+        synchronized (gate) {
+            return canCompact() && admitCompaction(operationId, compactionSources(arena, sources),
+                    request, publicationIo, false);
+        }
+    }
+
+    static List<Long> validateCompactionIds(UUID operationId, List<Long> allocationIds) {
+        Objects.requireNonNull(operationId, "operationId");
+        allocationIds = List.copyOf(allocationIds);
         if (operationId.equals(new UUID(0, 0)) || allocationIds.isEmpty() || allocationIds.size() > 16) {
             throw new IllegalArgumentException("Compaction needs 1..16 unique same-stream allocations");
         }
-        allocationIds = List.copyOf(allocationIds);
         if (allocationIds.stream().distinct().count() != allocationIds.size()) {
             throw new IllegalArgumentException("Compaction needs 1..16 unique same-stream allocations");
         }
-        synchronized (gate) {
-            if (!canCompact()) {
-                return false;
+        return allocationIds;
+    }
+
+    static List<SegmentArenaControlLog.Allocation> compactionSources(SegmentArenaControlLog arena,
+            List<Long> ids) throws IOException {
+        List<SegmentArenaControlLog.Allocation> victims = new ArrayList<>();
+        for (long allocationId : ids) {
+            SegmentArenaControlLog.Allocation victim = arena.currentAllocation(allocationId);
+            if (!victims.isEmpty() && (victim.file() != victims.get(0).file()
+                    || victim.ownerShard() != victims.get(0).ownerShard()
+                    || !victim.ownerGeneration().equals(victims.get(0).ownerGeneration())
+                    || victim.streamFirstSequence() != victims.get(0).streamFirstSequence())) {
+                throw new IllegalArgumentException("Compaction victims must belong to one fixed DATA stream");
             }
-            List<SegmentArenaControlLog.Allocation> victims = new ArrayList<>();
-            for (long allocationId : allocationIds) {
-                SegmentArenaControlLog.Allocation victim = arena.currentAllocation(allocationId);
-                if (!victims.isEmpty() && (victim.ownerShard() != victims.get(0).ownerShard()
-                        || !victim.ownerGeneration().equals(victims.get(0).ownerGeneration()))) {
-                    throw new IllegalArgumentException("Compaction victims must belong to one fixed DATA stream");
-                }
-                victims.add(victim);
-            }
-            return admitCompaction(operationId, victims, request, publicationIo, false);
+            victims.add(victim);
         }
+        return victims;
+    }
+
+    static void requireUnusedCompactionOperation(SegmentArenaControlLog arena, UUID operationId) throws IOException {
+        arena.requireUnusedOperation(operationId);
+        arena.requireUnusedOperation(phaseId(operationId, "ALLOC"));
     }
 
     private static UUID phaseId(UUID operationId, String phase) {
         return UUID.nameUUIDFromBytes((operationId + "/" + phase).getBytes(StandardCharsets.UTF_8));
     }
 
-    private final class CompactionOperation implements SegmentOwnerLoop.Command {
+    @FunctionalInterface
+    interface CompactionCheckpoint {
+        boolean start(CompactionOperation operation, IndexCheckpointRequest request, SegmentFileIo io);
+    }
+
+    @FunctionalInterface
+    interface CompactionPreflight {
+        void check(SegmentDataRecovery.CompactionPlan plan, boolean newGrant) throws IOException;
+    }
+
+    static final class CompactionOperation implements SegmentOwnerLoop.Command {
+        private final SegmentExecutionGroup execution;
+        private final IsolatedSegmentFiles files;
+        private final SegmentArenaControlLog arena;
+        private final SegmentBookieControlLog bookie;
+        private final SegmentArenaControlDriver allocator;
+        private final SegmentDataPhysicalDriver driver;
+        private final Limits limits;
+        private final CompactionPreflight preflight;
+        private final CompactionCheckpoint checkpoint;
+        private final Runnable beforeResult;
         private final UUID operationId;
         private List<SegmentArenaControlLog.Allocation> victims;
         private final CompactionRequest request;
@@ -2046,10 +2086,24 @@ final class IsolatedSegmentStorage implements AutoCloseable, SegmentProfileAddHa
         private int batchIndex;
         private long destinationOffset;
 
-        private CompactionOperation(UUID operationId, List<SegmentArenaControlLog.Allocation> victims,
+        CompactionOperation(UUID operationId, List<SegmentArenaControlLog.Allocation> victims,
                                     CompactionRequest request, SegmentFileIo publicationIo, boolean selectVictims,
                                     ProfileLedgerContext deletedContext,
-                                    ProfileReceiveBudget.DataWorkingSet metadataCredit) {
+                                    ProfileReceiveBudget.DataWorkingSet metadataCredit, SegmentExecutionGroup execution,
+                                    IsolatedSegmentFiles files, SegmentArenaControlLog arena,
+                                    SegmentBookieControlLog bookie, SegmentArenaControlDriver allocator,
+                                    SegmentDataPhysicalDriver driver, Limits limits, CompactionPreflight preflight,
+                                    CompactionCheckpoint checkpoint, Runnable beforeResult) {
+            this.execution = execution;
+            this.files = files;
+            this.arena = arena;
+            this.bookie = bookie;
+            this.allocator = allocator;
+            this.driver = driver;
+            this.limits = limits;
+            this.preflight = preflight;
+            this.checkpoint = checkpoint;
+            this.beforeResult = beforeResult;
             this.metadataCredit = metadataCredit;
             this.deletedContext = deletedContext;
             this.operationId = operationId;
@@ -2060,7 +2114,7 @@ final class IsolatedSegmentStorage implements AutoCloseable, SegmentProfileAddHa
             this.selectVictims = selectVictims;
         }
 
-        private void prepared(IndexCheckpointResult result, Throwable failure) {
+        void prepared(IndexCheckpointResult result, Throwable failure) {
             if (failure != null || result.status() != IndexCheckpointStatus.PERSISTED) {
                 finish(failure == null ? CompactionStatus.TRANSIENT_UNAVAILABLE : CompactionStatus.UNKNOWN, failure);
             } else if (!execution.owner(shard).submit(shard, this)) {
@@ -2076,7 +2130,8 @@ final class IsolatedSegmentStorage implements AutoCloseable, SegmentProfileAddHa
                 return;
             }
             execution.io().submitContinuing(ticket, () -> {
-                try (SegmentBookieControlLog.ReclamationLease lease = bookie.protectReclamation(config, identity);
+                try (SegmentBookieControlLog.ReclamationLease lease = bookie.protectReclamation(
+                            files.config(), files.identity());
                         IsolatedSegmentFiles.ReclamationGuard guard = files.protectReclamation(arena,
                                 victims.get(0).file(), lease)) {
                     plan = guard.inspectCompaction(victims, bookie, limits.indexedEntries(),
@@ -2107,7 +2162,7 @@ final class IsolatedSegmentStorage implements AutoCloseable, SegmentProfileAddHa
             } else if (plan.destinationBlocks() > limits.maintenanceBlocks()) {
                 finish(CompactionStatus.TRANSIENT_UNAVAILABLE, null);
             } else if (plan.batches().isEmpty()) {
-                prepareFrees();
+                beforeAuthorityWrite(false, this::prepareFrees);
             } else {
                 try {
                     SegmentArenaControlLog.Allocation selected = arena.planPools(List.of(
@@ -2123,13 +2178,31 @@ final class IsolatedSegmentStorage implements AutoCloseable, SegmentProfileAddHa
                             selected.operationGeneration(), selected.expectedGeneration(), selected.file(),
                             selected.ownerShard(), selected.ownerGeneration(), selected.allocationId(),
                             selected.offset(), selected.blocks(), selected.streamFirstSequence());
-                    if (!allocator.submit(List.of(destination), (results, cause) ->
-                            ticket.resume(() -> allocated(results, cause)))) {
-                        finish(CompactionStatus.TRANSIENT_UNAVAILABLE, null);
-                    }
+                    beforeAuthorityWrite(true, this::submitDestination);
                 } catch (IOException failureToAllocate) {
                     finish(CompactionStatus.TRANSIENT_UNAVAILABLE, failureToAllocate);
                 }
+            }
+        }
+
+        private void beforeAuthorityWrite(boolean newGrant, Runnable next) {
+            if (preflight == null) {
+                next.run();
+                return;
+            }
+            execution.io().submitContinuing(ticket, () -> preflight.check(plan, newGrant), failure -> {
+                if (failure == null) {
+                    next.run();
+                } else {
+                    finish(CompactionStatus.TRANSIENT_UNAVAILABLE, failure);
+                }
+            });
+        }
+
+        private void submitDestination() {
+            if (!allocator.submit(List.of(destination), (results, cause) ->
+                    ticket.resume(() -> allocated(results, cause)))) {
+                finish(CompactionStatus.TRANSIENT_UNAVAILABLE, null);
             }
         }
 
@@ -2145,11 +2218,12 @@ final class IsolatedSegmentStorage implements AutoCloseable, SegmentProfileAddHa
                 finish(CompactionStatus.TRANSIENT_UNAVAILABLE, null);
                 return;
             }
-            long nextSequence = drivers[shard].relocationAddress(retained, retained.offset()).sequence();
+            long nextSequence = driver.relocationAddress(retained, retained.offset()).sequence();
             victims = sources;
             destination = retained;
             execution.io().submitContinuing(ticket, () -> {
-                try (SegmentBookieControlLog.ReclamationLease lease = bookie.protectReclamation(config, identity);
+                try (SegmentBookieControlLog.ReclamationLease lease = bookie.protectReclamation(
+                            files.config(), files.identity());
                         IsolatedSegmentFiles.ReclamationGuard guard = files.protectReclamation(arena,
                                 destination.file(), lease)) {
                     plan = guard.inspectCompactionTail(victims, destination, nextSequence, bookie,
@@ -2162,12 +2236,12 @@ final class IsolatedSegmentStorage implements AutoCloseable, SegmentProfileAddHa
                 } else {
                     victims = plan.victims();
                     if (plan.batches().isEmpty()) {
-                        prepareFrees();
+                        beforeAuthorityWrite(false, this::prepareFrees);
                     } else {
                         destination = plan.tail().allocation();
                         destinationAllocation = destination.allocationId();
                         destinationOffset = plan.tail().offset();
-                        copyNextBatch();
+                        beforeAuthorityWrite(false, this::copyNextBatch);
                     }
                 }
             });
@@ -2200,15 +2274,16 @@ final class IsolatedSegmentStorage implements AutoCloseable, SegmentProfileAddHa
                 }
                 UUID copyId = batchIndex == 0 ? operationId : phaseId(operationId, "COPY/" + batchIndex);
                 arena.requireUnusedOperation(copyId);
-                copyBuilder = SegmentBatchFormat.relocationBuilder(config,
-                        drivers[shard].relocationAddress(destination, destinationOffset), copyId, new Generation(1),
+                copyBuilder = SegmentBatchFormat.relocationBuilder(files.config(),
+                        driver.relocationAddress(destination, destinationOffset), copyId, new Generation(1),
                         execution.owner(shard).pool());
                 if (copyBuilder == null) {
                     finish(CompactionStatus.PARTIAL, null);
                     return;
                 }
                 execution.io().submitContinuing(ticket, () -> {
-                    try (SegmentBookieControlLog.ReclamationLease lease = bookie.protectReclamation(config, identity);
+                    try (SegmentBookieControlLog.ReclamationLease lease = bookie.protectReclamation(
+                                files.config(), files.identity());
                             IsolatedSegmentFiles.ReclamationGuard guard = files.protectReclamation(arena,
                                     victims.get(0).file(), lease)) {
                         copyBatch = guard.captureCompaction(plan, batchIndex, bookie, copyBuilder, buffer.bytes());
@@ -2230,7 +2305,7 @@ final class IsolatedSegmentStorage implements AutoCloseable, SegmentProfileAddHa
             SegmentBatchFormat.FrozenBatch offered = copyBatch;
             copyBatch = null;
             try {
-                if (!drivers[shard].submitRelocation(offered, (copy, cause) ->
+                if (!driver.submitRelocation(offered, (copy, cause) ->
                         ticket.resume(() -> copied(copy, cause)))) {
                     finish(CompactionStatus.PARTIAL, null);
                 }
@@ -2285,13 +2360,13 @@ final class IsolatedSegmentStorage implements AutoCloseable, SegmentProfileAddHa
                 copyNextBatch();
                 return;
             }
-            if (!maintainIndex(new IndexCheckpointRequest((result, cause) -> ticket.resume(() -> {
+            if (!checkpoint.start(this, new IndexCheckpointRequest((result, cause) -> ticket.resume(() -> {
                 if (cause != null || result.status() != IndexCheckpointStatus.PERSISTED) {
                     finish(cause == null ? CompactionStatus.PARTIAL : CompactionStatus.UNKNOWN, cause);
                 } else {
                     prepareFrees();
                 }
-            })), publicationIo, false, this)) {
+            })), publicationIo)) {
                 finish(CompactionStatus.PARTIAL, null);
             }
         }
@@ -2362,9 +2437,7 @@ final class IsolatedSegmentStorage implements AutoCloseable, SegmentProfileAddHa
                 copyBatch.close();
                 copyBatch = null;
             }
-            synchronized (gate) {
-                compaction = null;
-            }
+            beforeResult.run();
             request.complete(new CompactionResult(status, movedEntries, freedAllocations, freedBytes,
                     destinationBytes, destinationAllocation), failure);
         }
