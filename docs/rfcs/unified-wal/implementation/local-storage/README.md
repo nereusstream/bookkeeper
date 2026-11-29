@@ -1120,6 +1120,16 @@ Bookie 在原历史切点与当前末尾分别重放。Arena 在读到原健康 
 
 原无 grant 的 Arena 在原 cut 前实际有两条 checkpoint 操作。移除第一条并重算镜像摘要、引用与发布根后，仅留该槽启动，仍因原 UWMA 前驱不匹配而拒绝，控制和注册保持。每次维护均检查选中控制文件之外的库存与原生回执。最终同一 reactor 的 4 项 socket、3 项 Bookie、47 项 Arena 及 Spotless、Checkstyle 通过。扩展 Bookie 回归的一项普通重启断言在父源码重编译后独立复现。验证限于同 JVM 冷启和注入中断。回执位于 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-arena-origin-parent-c7b94b16`。
 
+### 固定容量下的离线轮转续接
+
+已接续图的显式离线维护在旧活动日志余量不足两个 208 字节提交时，仍可从日志末端的实际已应用提交恢复。候选须来自同一个活动物理代，各自绑定准确序号、offset、UUID、引用和可独立重放的持久镜像。只有一条提交时，先确保已有镜像按旧根发布，再生成另一槽所需镜像和提交。两条都已存在时直接核验双槽并发布新根。重放旧根产生的逻辑提交不占当前文件的物理位置，不能补足第二条。可疑前缀或镜像拒绝推进，保留可用旧根和原日志。正常写入的 CLOSE 额度和普通轮转容量门槛保持原状。
+
+2026-11-29，使用 macOS APFS/JNI、真实 ZooKeeper 和回环 mTLS。在同一固定 32 KiB 上限的三 Arena 图，用真实 SDK 建立当前 ledger，再以原控制操作的准确幂等重放推进物理尾部并健康关闭。Bookie 在第一提交和发布后、第二镜像只完成 force 时由余 520 字节降至 312 字节。Arena 在两条 checkpoint 都已提交和 force、发布页仍描述原根时由 448 降至 32 字节。父版本在两个窗口都拒绝维护，普通 owned 启动也无法越过容量前置。修复后仅补一条 Bookie commit，Arena 直接用实际的两条原提交完成切代。损坏第二份 Arena 镜像时拒绝且文件摘要与原前缀保持。最终成功切代后关闭两台 survivor，恢复目标独自读回原 ledger 和当前后缀 ledger。
+
+现有 Arena 测试类中的格式级回归另验证 8800 字节上限。当前物理日志含一个 208 字节提交，余 400 字节。即使旧根的逻辑前驱已经应用，仍只认本代一条提交。以同一帧检验空间不足时仍拒绝。32 KiB 集成故障来自实际 force 后的注入中断。
+
+主体的两项 socket、四项 Bookie 与 47 项 Arena 回归全部通过。加入物理起点检查后，独立重跑 32 KiB 全图和小日志用例，各一项通过，零失败、错误、跳过与重试。Spotless 与 Checkstyle 通过。回执位于 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-rotation-resume-parent-c1316e79`。
+
 ### 轮转图的跨 JVM 冷启动
 
 三 Arena 四 DATA 夹具使用独立服务进程从磁盘配置重建受控 owned recovery。首个进程注册后，经公开 SDK 以 3/3/3 写入并关闭一个新 ledger，然后健康关盘并实际退出。父进程确认注册撤销和目标 DATA 改变，再显式离线轮转共同 Bookie 与一个 Arena，验证 schema 3/4 镜像及两个旧活动日志已回收。

@@ -306,6 +306,41 @@ public class SegmentArenaControlLogTest {
     }
 
     @Test
+    public void interruptedRotationExcludesTheLogicalPredecessorOutsideTheCurrentJournal() throws Exception {
+        var owner = SegmentControlFormat.Owner.ARENA;
+        String digest = "10".repeat(32);
+        var first = new SegmentControlCheckpoint.Reference(1, 0, 97, 4096, 16, digest);
+        var second = new SegmentControlCheckpoint.Reference(2, 1, 98, 4304, 16, digest);
+        var root = new SegmentControlRotation.Root(2, first, new UUID(0, 1), second, new UUID(0, 2));
+        long offset = SegmentControlRotation.FIRST_RECORD;
+        var reference = new SegmentControlCheckpoint.Reference(3, 0, root.through(), offset, 16, digest);
+        var operation = new UUID(0, 3);
+        var physical = new Generation(root.generation());
+        long sequence = root.through() + 1;
+        var path = temporary.newFile("interrupted-rotation").toPath();
+        try (var journal = FileChannel.open(path, StandardOpenOption.READ, StandardOpenOption.WRITE)) {
+            var io = new SegmentFileIo();
+            io.writeFully(journal, SegmentControlRotation.header(owner, root), 4096);
+            io.writeFully(journal, SegmentControlFormat.encode(SegmentControlFormat.Type.CHECKPOINT_COMMIT,
+                    physical, sequence, operation, new Generation(3), 2, reference.encode()), offset);
+            io.force(journal, true);
+            long end = journal.size();
+            assertEquals(8400, end);
+            assertEquals(root, SegmentControlRotation.readHeader(journal, owner));
+
+            // The preceding logical sequence was applied from the rotation root, outside this physical suffix.
+            var prefix = SegmentControlRotation.readInterruptedPrefix(journal, owner, physical,
+                    3, sequence, end, 8800, true);
+            assertEquals(new SegmentControlRotation.Commit(reference, operation), prefix.first());
+            assertNull(prefix.second());
+            assertEquals(1, prefix.missingCommits());
+            var noSpace = assertThrows(IOException.class, () -> SegmentControlRotation.readInterruptedPrefix(
+                    journal, owner, physical, 3, sequence, end, end + 32, true));
+            assertTrue(noSpace.getMessage().contains("second commit slot"));
+        }
+    }
+
+    @Test
     public void rotationReclaimsFullJournalsAndPreservesConditionalResultsAcrossRepeatedRestarts() throws Exception {
         IsolatedSegmentConfig config = config();
         try (IsolatedSegmentFiles ignored = IsolatedSegmentFiles.create(config, identity())) {

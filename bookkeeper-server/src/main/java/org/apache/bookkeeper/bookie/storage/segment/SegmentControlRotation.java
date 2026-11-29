@@ -50,7 +50,9 @@ final class SegmentControlRotation {
         }
         long offset = end - CHECKPOINT_COMMIT_BYTES;
         var last = readCommit(journal, owner, physical, checkpoint, through, offset);
-        if (!precedingCommit) {
+        // Replaying a rotated root supplies logical predecessor commits outside the current file.
+        long firstRecord = physical.value() == 1 ? 4096 : FIRST_RECORD;
+        if (!precedingCommit || offset - firstRecord < CHECKPOINT_COMMIT_BYTES) {
             if (remaining < CHECKPOINT_COMMIT_BYTES) {
                 throw new IOException("Interrupted rotation lacks an applied predecessor or a second commit slot");
             }
