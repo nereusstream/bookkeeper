@@ -3296,9 +3296,30 @@ final class SegmentArenaControlLog implements AutoCloseable {
                 : SegmentControlRotation.path(config, SegmentControlFormat.Owner.ARENA, rotationRoot.generation());
     }
 
-    synchronized void requireOwnedJournals(NativeIOImpl nativeIo) throws IOException {
+    void requireOwnedJournals(NativeIOImpl nativeIo, IsolatedSegmentFiles writer,
+            IsolatedSegmentFiles.ReclamationGuard guard) throws IOException {
+        guard.requireHeld(writer, this);
+        FileChannel active;
+        Path journal;
+        synchronized (this) {
+            requireControlWritable();
+            if (!sessionOpen || sessionOwner != writer) {
+                throw new IOException("Arena journal identity requires its original DATA writer");
+            }
+            active = channel;
+            journal = manifestRestartJournal();
+        }
+        // Keep the actual paused writer and its descriptors, without making liveness wait on identity I/O.
         inspectionFiles.requireFileIdentity(originalChannel, config.directory().resolve("arena-control"), nativeIo);
-        inspectionFiles.requireFileIdentity(channel, manifestRestartJournal(), nativeIo);
+        inspectionFiles.requireFileIdentity(active, journal, nativeIo);
+        synchronized (this) {
+            requireControlWritable();
+            if (!sessionOpen || sessionOwner != writer || channel != active
+                    || !journal.equals(manifestRestartJournal())) {
+                throw new IOException("Arena journal identity lost its original writer or descriptor");
+            }
+        }
+        guard.requireHeld(writer, this);
     }
 
     synchronized boolean manifestAccepting() {

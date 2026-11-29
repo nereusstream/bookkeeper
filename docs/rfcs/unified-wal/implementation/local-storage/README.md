@@ -1168,6 +1168,10 @@ Bookie 在原历史切点与当前末尾分别重放。Arena 在读到原健康 
 
 身份查询定向用例与另组四项近邻验证均通过。近邻覆盖正常自动轮转、同 cut 的合计行数拒绝、显式 Bookie 超时与指定 Arena 轮转冷启。两组零失败、错误、跳过及重试，Spotless 与 Checkstyle 通过。源码、两次反例及回执位于 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-auto-bookie-identity-parent-83fb1684`。
 
+共享 Bookie 轮转也核对每个 Arena 的控制描述符。各成员用本次已持有的 ReclamationGuard 和原 DATA writer 捕获活动日志，在 Arena 状态锁外查询原、活动描述符，返回后复核原 writer、保护及日志。真实用例持有成员原 Arena 控制描述符的查询锁时，父版并发读持 storage gate 等待 Arena 状态锁，截止后两处注册仍在。修复版在查询放行前完成读暂拒并撤销两处注册，七把锁、原描述符和额度保留。延迟查询实际终结后释放资源，无轮转写入。
+
+Arena 身份查询回归、原 Bookie 身份查询回归和显式 Arena 轮转冷启在同一 reactor 通过，零失败、错误、跳过及重试。挂点为真实 descriptor identity 查询的 Entry monitor。第一阶段源码及回执位于 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-auto-arena-parent-66a6aa4d`。
+
 该自动路径覆盖从 schema 3 恢复后受压的共享 Bookie。在线首次捕获 Bookie 历史区、掉电及生产长期压力验收仍开放。
 
 ### 已接续 Arena 的在线显式轮转

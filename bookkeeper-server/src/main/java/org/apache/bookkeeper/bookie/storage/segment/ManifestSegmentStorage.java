@@ -3216,7 +3216,7 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
                     } else {
                         member.arena.requireStartupRecovered(member.config, member.identity);
                     }
-                    member.arena.requireOwnedJournals(nativeIo);
+                    member.arena.requireOwnedJournals(nativeIo, member.files, paused[i]);
                     member.files.requireOwnedData(nativeIo);
                     member.index.requireStartupRecovered(member.config, member.identity);
                 }
