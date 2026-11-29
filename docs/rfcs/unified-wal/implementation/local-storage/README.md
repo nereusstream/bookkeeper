@@ -1260,6 +1260,8 @@ Arena 身份查询回归、原 Bookie 身份查询回归和显式 Arena 轮转�
 
 修复版无需新 SDK 或 G1 调用，在同一 writer epoch 6 继续到 shard 2。第二组以 allocation 7、generation 2 使用原孤立目的位置，实际搬迁两条活记录并释放两块源，净回收 1 MiB。真实 SDK 随后在原 Arena 和文件的偏移 2101248 取得 allocation 8、generation 2，同会话注册保持，目标读回两组活数据和新 payload。该 macOS APFS/JNI 定向用例通过，零失败、错误、跳过和重试。源码与回执位于 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-compaction-advance-parent-e9161725`。
 
+同一 Java 源码的近邻 reactor 通过三项真实 socket 用例，分别覆盖原自动搬迁成功、64 行拒绝仅尝试一次，以及整块 FREE 证明不完整时零搬迁。同一 reactor 的原单 Arena MOVE 后覆盖发布失败用例也通过。四项均零失败、错误、跳过和重试，Spotless 与 Checkstyle 通过。新夹具的结论限于同一活 writer 的窗口推进。
+
 ### 已接续 manifest 的终态索引坐标回收
 
 正常 ADD 在组批前遇到 shard 的 occupied 上限时暂拒，并标记坐标压力。已发布的 adopted owner 在原维护节拍，根据已本地持久应用的 G1 DELETE 选择单个受压 Arena。临时 locator 数量、索引故障及普通资源暂忙不触发此清理。控制轮转优先，清理与 FREE 及轮转互斥。已有 DATA、相关读、native Put 和 owner 回调排空后，复用原执行票据和 Bookie 终态快照。只删与准确 terminal context 匹配的 RocksDB 行，删除成功后才由原 shard owner 归还其 occupied 坐标。操作结果和全部票据实际归还后恢复准入。
