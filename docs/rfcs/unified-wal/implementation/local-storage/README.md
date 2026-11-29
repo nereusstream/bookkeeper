@@ -1160,6 +1160,8 @@ Bookie 在原历史切点与当前末尾分别重放。Arena 在读到原健康 
 
 首槽发布页真实 force 返回时挂起，第二槽未开始。轮转期限先到，独立连接在调用方 close 之前观察两处临时注册撤销，原 session 仍可读取持久路径。实际 I/O 未终结时保留七把锁和 DATA/CONTROL 额度。排空后释放资源，原根和一笔已发布 checkpoint 仍在。物理日志没有健康 CLOSE，新 owner 启动拒绝且不再写入。该窗口为同进程注入。
 
+实现提交的同一 reactor 通过 2 项在线 Arena socket 用例和 48 项 Arena 控制测试。近邻 reactor 单独通过离线 Arena 双槽、固定容量续接和在线 Bookie 三项 socket 用例。无失败、错误、跳过与重试。Spotless 和 Checkstyle 通过。源码及测试回执位于 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-online-arena-parent-bfed7ecc`。
+
 ### 轮转图的跨 JVM 冷启动
 
 三 Arena 四 DATA 夹具使用独立服务进程从磁盘配置重建受控 owned recovery。首个进程注册后，经公开 SDK 以 3/3/3 写入并关闭一个新 ledger，然后健康关盘并实际退出。父进程确认注册撤销和目标 DATA 改变，再显式离线轮转共同 Bookie 与一个 Arena，验证 schema 3/4 镜像及两个旧活动日志已回收。
