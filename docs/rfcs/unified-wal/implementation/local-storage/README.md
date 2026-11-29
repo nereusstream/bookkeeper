@@ -1138,6 +1138,10 @@ Bookie 在原历史切点与当前末尾分别重放。Arena 在读到原健康 
 
 三 Arena、四 DATA 的定向验证使用启用所有权的 macOS APFS/JNI、真实 ZooKeeper 和回环 mTLS。固定 32 KiB Bookie 日志剩余 600 字节时，实际 G1 DELETE 遇到压力门限，Profile 客户端的目标读取返回可重试拒绝。持有实际 DATA 读 pin 时拒绝轮转且写入计数为零。释放 pin 后 Bookie 从第 3 代切到第 4 代，DELETE 在新的根之后应用。目标保持原 listener、注册 session、Arena epoch 和 UWMC，公开 SDK 再写入 3/3/3 ledger，关闭两个 survivor 后从同一目标读回原有和新 ledger。
 
+同一服务再次达到压力门限后，在第一份镜像的真实 force 返回处挂起 I/O 工作线程。此时的短期限 close 仍保留七把 guard、原文件与 DATA/CONTROL working set。放行后原日志完成本次在途的一个 208 字节提交，下一槽和新根未发布，待确认轮转以失败结束。后续 close 完成实际排空并归还额度、释放所有 guard。验证覆盖 force 后注入的同进程 close 竞争窗口。
+
+最终同一 reactor 的四项 socket 用例通过，覆盖在线显式轮转及 close、共同 Bookie 双镜像、固定容量离线续接和原单 Arena 轮转排空。无失败、错误、跳过与重试。Spotless 和 Checkstyle 通过。源码和测试回执位于 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-online-bookie-parent-d8e424c9`。
+
 该入口只轮转共享 Bookie。在线首次捕获历史区、Arena 在线轮转、自动触发、掉电及生产长期压力验收仍开放。
 
 ### 轮转图的跨 JVM 冷启动

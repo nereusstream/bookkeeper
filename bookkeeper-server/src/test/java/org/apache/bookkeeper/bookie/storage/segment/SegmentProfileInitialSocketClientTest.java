@@ -21123,10 +21123,79 @@ public class SegmentProfileInitialSocketClientTest {
             assertPublicProfilePayload(sdk, fixture, publicProfileCreateContext(request).ledgerId(), payload);
             assertPublicProfilePayload(sdk, fixture, context.ledgerId(), postPayload);
             assertPublicProfilePoolDrained(pool);
+            assertOnlineBookieRotationDrainsClose(active, storage, layout, postRotation, rotated);
             assertEquals(consumed, nativeState.reservations().readManifestWriterConsumption(ready,
                     System.nanoTime() + TimeUnit.SECONDS.toNanos(5)));
         }
         assertNull(registry.readPeer(bookieId).peer());
+    }
+
+    private static void assertOnlineBookieRotationDrainsClose(SegmentManifestResourceService service,
+            ManifestSegmentStorage storage, ManifestWireLayout layout, ProfileCreateRequest request,
+            SegmentControlRotation.Root original) throws Exception {
+        var driver = storage.controls();
+        var repeated = fillManifestBookieReserve(storage, layout, request, original.generation(), driver);
+        var capacity = assertThrows(java.util.concurrent.ExecutionException.class,
+                () -> submitManifestBookieControls(driver, List.of(repeated)));
+        assertTrue(capacity.toString(), capacity.getCause() instanceof SegmentControlCapacityException);
+        var bookie = manifestField(storage, "bookie", SegmentBookieControlLog.class);
+        assertTrue(bookie.rotationRequired());
+        var journal = SegmentControlRotation.path(layout.runtime(), SegmentControlFormat.Owner.BOOKIE,
+                original.generation());
+        long before = Files.size(journal);
+        assertTrue(layout.limits().controlLogBytes() - before >= 416);
+        var budget = manifestField(storage, "budget", ProfileReceiveBudget.class);
+        var required = ManifestSegmentStorage.manifestContinuationCapacity(layout.capacity(), layout.manifest(),
+                64, layout.limits().controlLogBytes(), layout.runtime().maxPendingEntries());
+        var guards = new ArrayList<SegmentDataFileLock>();
+        guards.add(manifestField(storage, "bookieGuard", SegmentDataFileLock.class));
+        for (int i = 0; i < layout.manifest().arenas().size(); i++) {
+            guards.add(manifestMember(storage, i, "dataGuard", SegmentDataFileLock.class));
+            guards.add(manifestMember(storage, i, "controlGuard", SegmentDataFileLock.class));
+        }
+        var forced = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var forces = new AtomicInteger();
+        var io = new SegmentFileIo(Integer.MAX_VALUE, -1, -1, false, null, null, () -> {
+            if (forces.incrementAndGet() == 1) {
+                forced.countDown();
+                await(release);
+            }
+        });
+        var rotation = new FutureTask<Boolean>(() -> service.rotatePressuredBookie(Duration.ofSeconds(20), io));
+        var caller = new Thread(rotation, "manifest-online-bookie-rotate");
+        caller.start();
+        try {
+            assertTrue(forced.await(10, TimeUnit.SECONDS));
+            assertFalse(rotation.isDone());
+            assertFalse(service.close(Duration.ofMillis(200)));
+            assertFalse(rotation.isDone());
+            assertEquals(1, forces.get());
+            assertEquals(before, Files.size(journal));
+            assertTrue(budget.used(ProfileReceiveBudget.Lane.CONTROL) >= required.controlBytes());
+            assertTrue(budget.used(ProfileReceiveBudget.Lane.DATA) >= required.dataBytes());
+            for (var guard : guards) {
+                assertTrue(guard.channel().isOpen());
+                assertTrue(guard.lock().isValid());
+            }
+        } finally {
+            release.countDown();
+            caller.join(25000);
+            assertFalse(caller.isAlive());
+        }
+        var rejection = assertThrows(java.util.concurrent.ExecutionException.class, rotation::get);
+        assertTrue(rejection.toString(), rejection.getCause() instanceof IOException);
+        assertFalse(storage.ownedStartupAllowsRequests());
+        assertTrue(service.close(Duration.ofSeconds(10)));
+        assertManifestObservationReleased(budget);
+        for (var guard : guards) {
+            assertFalse(guard.channel().isOpen());
+        }
+        assertEquals(before + 208, Files.size(journal));
+        assertEquals(original, SegmentControlRotation.publication(layout.runtime(), SegmentControlFormat.Owner.BOOKIE,
+                original.second().slot(), null));
+        System.out.printf("UW_MANIFEST_ONLINE_BOOKIE_CLOSE generation=%d checkpointBytes=%d guards=%d%n",
+                original.generation(), Files.size(journal) - before, guards.size());
     }
 
     private void assertManifestRotationAtCapacity(Fixture fixture, ManifestWireLayout layout,
