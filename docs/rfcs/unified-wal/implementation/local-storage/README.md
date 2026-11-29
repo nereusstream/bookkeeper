@@ -1312,6 +1312,10 @@ Arena 身份查询回归、原 Bookie 身份查询回归和显式 Arena 轮转�
 
 同一注册会话下实际完成第 3 代到第 4 代切换，root cut 110，原 G1 follower 在新 journal 以记录 111 持久应用删除。此时比例压力仍拦新普通坐标。移除填充并由原采样重新开放后，SDK 以 3/3/3 在原 grant 3/1 续写并从原 listener 读回。三 Arena 的 writer epoch 保持 6，服务正常 CLOSE、注销且接收额度归零。定向一项通过，零失败、错误、跳过和重试。真实卷、归档探针、逐 force 账及回执见 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-bookie-rotation-bytes-parent-7be742f3`。按字节的维护预留、并发 SST 总预算和 B17/B18 整体验收仍开放。
 
+共同 Bookie 的 schema 3 在线显式和自动轮转共用首写前字节检查。沿原 CONTROL 排除和 Bookie lease，从准确前驱生成现有 image 计划。需要两条新 commit 时，第二份 image 至多增加一条 208 字节 commit 和 16 字节行前缀。续接只计算未完成的 image、commit 及对应 publication。若第一条已持久 commit 仍待发布，另计该次 publication。每次切代计入新 journal 的 8192 字节、两个 4096 字节的新 root publication 和一个 4096 字节的原标记页。
+
+轮转在 CONTROL I/O 中查询原目录的 FileStore，复核实际 journal、image、publication 和新目标的路径身份、原 lease、前驱 cut、授权及期限。可用量小于本次编码计划时在首笔修改前暂拒，报出两个字节值，保留原根、注册和 writer。预算不抵扣已有槽覆盖或下一步旧代回收。自动轮转使用原采样器，等同一设备有一份在拒绝观测之后开始且仍有效的采样，显示可用量覆盖该计划，再进入同一个在线轮转入口重验。稳定不足时无需全图反复暂停或重编 image。检查采用编码字节，没有把现场 12 KiB 或固定比例作为部署储备，也没有预订后续持久化空间。文件系统额外分配、并发 SST 与整个维护工作集的字节预算仍待验证。
+
 #### 已接续 manifest 的目标物理删除回执
 
 已发布的 adopted owner 可独立协商 UIC8，G1 仍负责应用删除事件。查询经原 CONTROL 验权匹配已持久应用的准确事件及本地 tombstone。原维护排除和驱动预留保护共同 Bookie 与选中 Arena，派生索引按原终态清理及 coverage 合同推进。固定路由的 ledger ID 决定 shard 和唯一 Arena，shard 又决定 DATA 文件。恢复和写入验证同一放置规则，因此一次有界扫描可覆盖该 shard 的全部当前分配，并用该 Arena 的 cut 配合共同 Bookie cut 回报。扫描沿原分配身份和使用尾界验证实际记录，包括 COPY 和已复用位置的新代。超时或取消后，资源保留到实际操作终结。

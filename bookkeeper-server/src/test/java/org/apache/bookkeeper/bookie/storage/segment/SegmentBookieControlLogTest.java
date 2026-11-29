@@ -795,6 +795,14 @@ public class SegmentBookieControlLogTest {
     }
 
     @Test
+    public void bookieRotationBytePlanOnlyChargesUnfinishedCheckpointWrites() {
+        assertEquals(78256L, SegmentBookieControlLog.manifestRotationWriteBytes(2, 20248, false));
+        assertEquals(49480L, SegmentBookieControlLog.manifestRotationWriteBytes(1, 20472, false));
+        assertEquals(53576L, SegmentBookieControlLog.manifestRotationWriteBytes(1, 20472, true));
+        assertEquals(20480L, SegmentBookieControlLog.manifestRotationWriteBytes(0, 0, false));
+    }
+
+    @Test
     public void commonRoutesShareOrderedApplyAndKeepBothWinnersAcrossCheckpointRotation() throws Exception {
         var manifest = commonRouteManifest("route-order");
         var config = manifest.bookieConfig(config());

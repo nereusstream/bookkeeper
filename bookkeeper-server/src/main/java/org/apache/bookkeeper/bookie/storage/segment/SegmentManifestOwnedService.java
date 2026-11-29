@@ -20,6 +20,7 @@ package org.apache.bookkeeper.bookie.storage.segment;
 
 import java.io.IOException;
 import java.net.InetSocketAddress;
+import java.nio.file.FileStore;
 import java.time.Duration;
 import java.util.List;
 import java.util.Objects;
@@ -272,6 +273,14 @@ final class SegmentManifestOwnedService implements AutoCloseable {
         }
         storage.pollAutomaticRotation(listener, original, automation.timeout(), automation.arenaDrainTimeout(),
                 startup.pollInterval(), automation.io(), startup.scheduler());
+    }
+
+    long usableFilesystemBytes(FileStore store) throws IOException {
+        return filesystemPressure.usableBytes(store);
+    }
+
+    boolean bookieRotationSpaceRecovered(SegmentBookieControlLog.RotationSpaceRefusal refusal) {
+        return filesystemPressure.hasUsableBytesAfter(refusal.device, refusal.plannedBytes, refusal.observedAt);
     }
 
     /** Select which path wins in the controlled fixture, or inject an actual I/O deadline window. */

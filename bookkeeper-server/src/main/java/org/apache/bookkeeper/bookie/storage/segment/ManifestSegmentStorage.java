@@ -491,12 +491,22 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
         private final SegmentBookieControlLog bookie;
         private final SegmentBookieCutHistory history;
         private final SegmentDataRecovery.AuditCheckpoint live;
+        private final ManifestFilesystemPressure.SpaceReader spaceReader;
+        private final SegmentDataRecovery.AuditCheckpoint requireLiveBeforeWrite;
 
         private BookieHistoryRotation(SegmentBookieControlLog bookie, SegmentBookieCutHistory history,
                 SegmentDataRecovery.AuditCheckpoint live) {
+            this(bookie, history, live, null, null);
+        }
+
+        private BookieHistoryRotation(SegmentBookieControlLog bookie, SegmentBookieCutHistory history,
+                SegmentDataRecovery.AuditCheckpoint live, ManifestFilesystemPressure.SpaceReader spaceReader,
+                SegmentDataRecovery.AuditCheckpoint requireLiveBeforeWrite) {
             this.bookie = bookie;
             this.history = history;
             this.live = live;
+            this.spaceReader = spaceReader;
+            this.requireLiveBeforeWrite = requireLiveBeforeWrite;
         }
 
         SegmentBookieControlLog bookie() {
@@ -509,6 +519,14 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
 
         SegmentDataRecovery.AuditCheckpoint live() {
             return live;
+        }
+
+        ManifestFilesystemPressure.SpaceReader spaceReader() {
+            return spaceReader;
+        }
+
+        SegmentDataRecovery.AuditCheckpoint requireLiveBeforeWrite() {
+            return requireLiveBeforeWrite;
         }
     }
 
@@ -3563,7 +3581,9 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
 
     private boolean canAutomaticallyRotateBookie() {
         return bookie.retainedManifestCut() != null && bookie.rotationRequired()
-                && (bookieRotationBlock == null || !bookieRotationBlock.cut().equals(bookie.rotationCut()));
+                && (bookieRotationBlock == null || !bookieRotationBlock.cut().equals(bookie.rotationCut())
+                    || bookieRotationBlock.failure() instanceof SegmentBookieControlLog.RotationSpaceRefusal space
+                        && ownedListener.service.bookieRotationSpaceRecovered(space));
     }
 
     private static final class FreeSweep {
@@ -4132,7 +4152,8 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
             }
             var io = rotationIo.get();
             if (target == null) {
-                var permit = new BookieHistoryRotation(bookie, bookie.retainedManifestCut(), this::checkAuthority);
+                var permit = new BookieHistoryRotation(bookie, bookie.retainedManifestCut(), this::checkAuthority,
+                        owner.service::usableFilesystemBytes, this::requireLive);
                 root = bookie.rotateManifestBookie(io, permit);
                 verifyContinuationBookieRotation(history.startup(), history.recovery(), history.paths(),
                         permit.history(), root);
@@ -4245,8 +4266,9 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
                     execution.stopAdmission();
                 }
                 if (target == null && !retire && !abandoned
-                        && failure instanceof SegmentBookieControlLog.RotationCapacityRefusal capacity) {
-                    bookieRotationBlock = new BookieRotationBlock(bookie.rotationCut(), capacity);
+                        && (failure instanceof SegmentBookieControlLog.RotationCapacityRefusal
+                            || failure instanceof SegmentBookieControlLog.RotationSpaceRefusal)) {
+                    bookieRotationBlock = new BookieRotationBlock(bookie.rotationCut(), (IOException) failure);
                 } else if (target == null && root != null && failure == null) {
                     bookieRotationBlock = null;
                 } else if (target != null && !retire && !abandoned
@@ -4292,6 +4314,9 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
                 abandon();
                 throw interrupted;
             } catch (ExecutionException failed) {
+                if (failed.getCause() instanceof SegmentBookieControlLog.RotationSpaceRefusal space) {
+                    throw space;
+                }
                 throw new IOException("Online manifest control rotation failed", failed.getCause());
             }
         }

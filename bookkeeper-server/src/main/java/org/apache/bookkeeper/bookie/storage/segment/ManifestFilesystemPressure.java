@@ -19,6 +19,7 @@
 package org.apache.bookkeeper.bookie.storage.segment;
 
 import java.io.IOException;
+import java.nio.file.FileStore;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -26,6 +27,7 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
@@ -42,6 +44,17 @@ import org.slf4j.LoggerFactory;
 /** One sampled, ratio-only foreground DATA gate for an adopted manifest service. */
 final class ManifestFilesystemPressure {
     private static final Logger LOG = LoggerFactory.getLogger(ManifestFilesystemPressure.class);
+
+    @FunctionalInterface
+    interface SpaceReader {
+        long usableBytes(FileStore store) throws IOException;
+    }
+
+    private record DeviceSpace(long total, long usable) {
+        float used() {
+            return 1f - (float) usable / (float) total;
+        }
+    }
 
     record BoundPath(Path path, boolean directory, FileIdentity identity) {
         static BoundPath bind(Path path, boolean directory) throws IOException {
@@ -73,7 +86,7 @@ final class ManifestFilesystemPressure {
             shardDevices = List.copyOf(shardDevices);
         }
 
-        Map<Long, Float> sample() throws IOException {
+        Map<Long, DeviceSpace> sample(SpaceReader spaceReader) throws IOException {
             var devices = new LinkedHashMap<Long, BoundPath>();
             for (BoundPath path : paths) {
                 path.requireCurrent();
@@ -82,17 +95,17 @@ final class ManifestFilesystemPressure {
             for (Journal journal : journals) {
                 journal.requireCurrentDevice();
             }
-            var usage = new HashMap<Long, Float>();
+            var usage = new HashMap<Long, DeviceSpace>();
             for (var device : devices.entrySet()) {
                 var path = device.getValue();
                 var store = Files.getFileStore(path.path());
                 long total = store.getTotalSpace();
-                long usable = store.getUsableSpace();
+                long usable = spaceReader.usableBytes(store);
                 path.requireCurrent();
                 if (total <= 0 || usable < 0 || usable > total) {
                     throw new IOException("Invalid manifest filesystem capacity: " + path.path());
                 }
-                usage.put(device.getKey(), 1f - (float) usable / (float) total);
+                usage.put(device.getKey(), new DeviceSpace(total, usable));
             }
             return usage;
         }
@@ -103,7 +116,7 @@ final class ManifestFilesystemPressure {
         Scope read() throws IOException;
     }
 
-    private record Observation(boolean[] admits, long expires) { }
+    private record Observation(boolean[] admits, Map<Long, DeviceSpace> usage, long started, long expires) { }
 
     enum Band {
         NORMAL, WARNING, PRESSURED;
@@ -125,6 +138,7 @@ final class ManifestFilesystemPressure {
     private final long freshness;
     private final ScheduledExecutorService scheduler;
     private final Executor cold;
+    private volatile SpaceReader spaceReader = FileStore::getUsableSpace;
 
     private Scope scope;
     private Map<Long, Band> bands = Map.of();
@@ -153,6 +167,23 @@ final class ManifestFilesystemPressure {
     boolean admits(int shard) {
         var sampled = observation;
         return sampled != null && sampled.expires() - System.nanoTime() > 0 && sampled.admits()[shard];
+    }
+
+    boolean hasUsableBytesAfter(long device, long minimum, long after) {
+        var sampled = observation;
+        if (sampled == null || sampled.started() - after <= 0 || sampled.expires() - System.nanoTime() <= 0) {
+            return false;
+        }
+        var space = sampled.usage().get(device);
+        return space != null && space.usable() >= minimum;
+    }
+
+    long usableBytes(FileStore store) throws IOException {
+        return spaceReader.usableBytes(store);
+    }
+
+    void useSpaceReaderForTest(SpaceReader reader) {
+        spaceReader = Objects.requireNonNull(reader);
     }
 
     synchronized CompletableFuture<Void> initial(long deadline) {
@@ -199,11 +230,12 @@ final class ManifestFilesystemPressure {
                 }
             }
             var selected = bound == null ? scopeReader.read() : bound;
-            var usage = selected.sample();
+            long started = System.nanoTime();
+            var usage = selected.sample(spaceReader);
             var previous = bands;
             var next = new HashMap<Long, Band>();
-            usage.forEach((device, used) -> next.put(device,
-                    Band.observe(used, hard, low, warn, previous.getOrDefault(device, Band.NORMAL))));
+            usage.forEach((device, space) -> next.put(device,
+                    Band.observe(space.used(), hard, low, warn, previous.getOrDefault(device, Band.NORMAL))));
             var admits = new boolean[selected.shardDevices().size()];
             for (int shard = 0; shard < admits.length; shard++) {
                 admits[shard] = selected.shardDevices().get(shard).stream()
@@ -216,16 +248,16 @@ final class ManifestFilesystemPressure {
                 }
                 scope = selected;
                 bands = next;
-                observation = new Observation(admits, now + freshness);
+                observation = new Observation(admits, Map.copyOf(usage), started, now + freshness);
             }
             next.forEach((device, band) -> {
                 if (band != previous.getOrDefault(device, Band.NORMAL)) {
                     if (band == Band.WARNING) {
                         LOG.warn("Manifest filesystem device {} above warning threshold at usage {}",
-                                device, usage.get(device));
+                                device, usage.get(device).used());
                     } else {
                         LOG.info("Manifest filesystem device {} foreground DATA band {} at usage {}",
-                                device, band, usage.get(device));
+                                device, band, usage.get(device).used());
                     }
                 }
             });

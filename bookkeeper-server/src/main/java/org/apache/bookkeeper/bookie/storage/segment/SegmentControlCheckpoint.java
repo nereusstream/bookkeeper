@@ -34,6 +34,7 @@ import org.apache.bookkeeper.common.profile.startup.Generation;
 
 /** Shared bounded control image codec; each owner retains its own commit order and publication page. */
 final class SegmentControlCheckpoint {
+    static final int IMAGE_PREFIX_BYTES = 4224;
     private static final int MAX_RECORD_BYTES = 65536;
     static final int VERIFICATION_BUFFER_BYTES = 4096 + 128 + 16 + MAX_RECORD_BYTES;
     // Verification scratch plus body/record pairs for both independent control writers.
@@ -159,7 +160,7 @@ final class SegmentControlCheckpoint {
             }
             checksum(header);
             io.writeFully(file, header, 4096);
-            long offset = 4224;
+            long offset = IMAGE_PREFIX_BYTES;
             ByteBuffer prefix = ByteBuffer.allocate(16);
             for (ImageRecord operation : snapshot.operations()) {
                 ByteBuffer record = operation.record();
@@ -238,7 +239,7 @@ final class SegmentControlCheckpoint {
         }
         try (FileChannel file = SegmentOwnedFiles.openRegularReadOnly(
                 files, path(config, owner, reference.slot()))) {
-            if (file.size() != 4224L + reference.payloadBytes()) {
+            if (file.size() != IMAGE_PREFIX_BYTES + (long) reference.payloadBytes()) {
                 throw new IOException("Incomplete or extra Control checkpoint bytes");
             }
             ByteBuffer identityBytes = ByteBuffer.allocate(4096);
@@ -297,7 +298,7 @@ final class SegmentControlCheckpoint {
             ByteBuffer scratch = retain || count == 0 ? null
                     : ByteBuffer.allocate(Math.min(MAX_RECORD_BYTES, reference.payloadBytes() - 16));
             ByteBuffer prefix = ByteBuffer.allocate(16);
-            long offset = 4224;
+            long offset = IMAGE_PREFIX_BYTES;
             long sequence = -1;
             for (int index = 0; index < count; index++) {
                 if (endOfRecords - offset < 16) {

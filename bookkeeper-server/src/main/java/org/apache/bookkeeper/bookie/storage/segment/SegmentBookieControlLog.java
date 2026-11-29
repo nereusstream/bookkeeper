@@ -24,6 +24,7 @@ import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.security.MessageDigest;
@@ -59,6 +60,7 @@ import org.apache.bookkeeper.common.profile.startup.ManifestIdentity;
 import org.apache.bookkeeper.common.profile.startup.RollbackSafetyFacts;
 import org.apache.bookkeeper.common.profile.wire.ProfileLedgerContext;
 import org.apache.bookkeeper.common.profile.wire.ProfileOperationCodec;
+import org.apache.bookkeeper.common.util.nativeio.NativeIO.FileIdentity;
 import org.apache.bookkeeper.common.util.nativeio.NativeIOImpl;
 import org.apache.bookkeeper.discover.BookieRouteBinding;
 import org.apache.bookkeeper.discover.profile.ProfileDeleteDelivery;
@@ -2091,6 +2093,11 @@ final class SegmentBookieControlLog implements AutoCloseable {
             originalCut = verifyOriginalCut(history);
         }
         SegmentControlRotation.InterruptedPrefix resume;
+        boolean republishFirst;
+        long plannedBytes;
+        RotationCut predecessor;
+        long predecessorOffset;
+        ReclamationLease originalLease;
         synchronized (this) {
             requireWritable();
             if (preserveRecoveryHistory && permit == null) {
@@ -2108,17 +2115,21 @@ final class SegmentBookieControlLog implements AutoCloseable {
                                     checkpointState.get(id).sequence() == appliedThrough - 1))
                     : null;
             int missing = resume == null ? 2 : resume.missingCommits();
+            republishFirst = missing == 1 && !resume.first().reference().equals(publishedCheckpoint);
             if (checkpointGeneration > Long.MAX_VALUE - missing || appliedThrough > Long.MAX_VALUE - missing - 1
                     || nextOffset > maxLogBytes - SegmentControlRotation.CHECKPOINT_COMMIT_BYTES * missing) {
                 throw new IOException("Bookie rotation requires a quiescent writer and two commit slots");
             }
-            if (history != null) {
-                if (resume == null && (cutHistory == null ? !Objects.equals(publishedCheckpoint, history.base)
+            if (history != null && resume == null
+                    && (cutHistory == null ? !Objects.equals(publishedCheckpoint, history.base)
                         : !cutHistory.bytes().equals(history.bytes()))) {
-                    throw new IOException("First Bookie image would replace the only recoverable original cut");
-                }
-                requireManifestRotationCapacity(history, originalCut, missing);
+                throw new IOException("First Bookie image would replace the only recoverable original cut");
             }
+            plannedBytes = history == null ? 0
+                    : requireManifestRotationCapacity(history, originalCut, missing, republishFirst);
+            predecessor = rotationCut();
+            predecessorOffset = nextOffset;
+            originalLease = reclamation;
             rotating = Thread.currentThread();
         }
         FileChannel candidate = null;
@@ -2126,6 +2137,9 @@ final class SegmentBookieControlLog implements AutoCloseable {
         boolean created = false;
         boolean publicationAttempted = false;
         try {
+            if (permit != null && permit.spaceReader() != null) {
+                requireManifestRotationSpace(permit, predecessor, predecessorOffset, originalLease, plannedBytes);
+            }
             SegmentControlCheckpoint.Reference first;
             if (resume == null) {
                 first = checkpoint(rotationIo, history);
@@ -2139,7 +2153,7 @@ final class SegmentBookieControlLog implements AutoCloseable {
                 if (resume.second() == null) {
                     verifyManifestRotationImage(null, first, history);
                     permit.live().check();
-                    if (!first.equals(publishedCheckpoint)) {
+                    if (republishFirst) {
                         publishCheckpoint(first, rotationIo);
                     }
                 }
@@ -2227,8 +2241,10 @@ final class SegmentBookieControlLog implements AutoCloseable {
             }
             return root;
         } catch (IOException | RuntimeException | Error failure) {
-            synchronized (this) {
-                failed = true;
+            if (!(failure instanceof RotationSpaceRefusal)) {
+                synchronized (this) {
+                    failed = true;
+                }
             }
             if (created && !publicationAttempted) {
                 try {
@@ -2254,8 +2270,8 @@ final class SegmentBookieControlLog implements AutoCloseable {
         }
     }
 
-    private void requireManifestRotationCapacity(SegmentBookieCutHistory history,
-            RecoveryDependencies originalCut, int missing) throws IOException {
+    private long requireManifestRotationCapacity(SegmentBookieCutHistory history,
+            RecoveryDependencies originalCut, int missing, boolean republishFirst) throws IOException {
         try {
             if (reclamation != null) {
                 // The online lease freezes the same two cuts charged by the final cold readback.
@@ -2263,20 +2279,109 @@ final class SegmentBookieControlLog implements AutoCloseable {
                 recoveryDependencies(rows);
                 chargeOriginalCutRows(originalCut, rows);
             }
+            int bytes = 0;
             if (missing > 0) {
-                int bytes = SegmentControlCheckpoint.reference(1, 0, checkpointSnapshot(history), maxLogBytes)
+                bytes = SegmentControlCheckpoint.reference(1, 0, checkpointSnapshot(history), maxLogBytes)
                         .payloadBytes();
                 // A fresh pair adds at most its first 208-byte commit and the image row prefix.
-                long secondBytes = bytes + (missing == 2 ? 224L : 0);
+                long secondBytes = bytes + (missing == 2 ? SegmentControlRotation.CHECKPOINT_COMMIT_BYTES + 16L : 0);
                 if (secondBytes > Integer.MAX_VALUE || secondBytes - maxLogBytes > maxLogBytes) {
                     throw new IOException("Both Bookie checkpoint images and original history exceed the bound");
                 }
             }
+            return manifestRotationWriteBytes(missing, bytes, republishFirst);
         } catch (IOException capacity) {
             if (reclamation == null) {
                 throw capacity;
             }
             throw new RotationCapacityRefusal(capacity);
+        }
+    }
+
+    static long manifestRotationWriteBytes(int missing, int payload, boolean republishFirst) {
+        long images = missing * (SegmentControlCheckpoint.IMAGE_PREFIX_BYTES + (long) payload);
+        if (missing == 2) {
+            images += SegmentControlRotation.CHECKPOINT_COMMIT_BYTES + 16L;
+        }
+        long commits = missing * (long) SegmentControlRotation.CHECKPOINT_COMMIT_BYTES;
+        long page = SegmentControlRotation.FIRST_RECORD / 2;
+        long publications = (missing + 2L + (republishFirst ? 1 : 0)) * page;
+        return images + commits + publications + SegmentControlRotation.FIRST_RECORD + page;
+    }
+
+    private void requireManifestRotationSpace(ManifestSegmentStorage.BookieHistoryRotation permit,
+            RotationCut predecessor, long offset, ReclamationLease lease, long plannedBytes) throws IOException {
+        var directory = config.directory();
+        var filesystem = SegmentOwnedFiles.pathIdentity(directory, true);
+        var owner = SegmentControlFormat.Owner.BOOKIE;
+        var original = directory.resolve("bookie-control");
+        var active = predecessor.physicalGeneration() == 1 ? original
+                : SegmentControlRotation.path(config, owner, predecessor.physicalGeneration());
+        var required = List.of(original, active, SegmentControlCheckpoint.superblock(config, 0),
+                SegmentControlCheckpoint.superblock(config, 1));
+        var optional = List.of(SegmentControlCheckpoint.path(config, owner, 0),
+                SegmentControlCheckpoint.path(config, owner, 1),
+                SegmentControlRotation.path(config, owner, predecessor.physicalGeneration() + 1));
+        var identities = rotationFileIdentities(required, optional, filesystem.device());
+        long usable = permit.spaceReader().usableBytes(Files.getFileStore(directory));
+        long observedAt = System.nanoTime();
+        if (usable < 0) {
+            throw new IOException("Invalid usable bytes for the manifest Bookie filesystem");
+        }
+        permit.live().check();
+        if (!filesystem.equals(SegmentOwnedFiles.pathIdentity(directory, true))
+                || !identities.equals(rotationFileIdentities(required, optional, filesystem.device()))) {
+            throw new IOException("Manifest Bookie rotation filesystem paths changed during the space check");
+        }
+        permit.requireLiveBeforeWrite().check();
+        synchronized (this) {
+            requireWritable();
+            if (rotating != Thread.currentThread() || lease == null || reclamation != lease
+                    || lease.cut() != appliedThrough || !predecessor.equals(rotationCut()) || nextOffset != offset) {
+                throw new IOException("Manifest Bookie rotation lost its leased predecessor during the space check");
+            }
+        }
+        if (usable < plannedBytes) {
+            throw new RotationSpaceRefusal(filesystem.device(), usable, plannedBytes, observedAt);
+        }
+    }
+
+    private static List<FileIdentity> rotationFileIdentities(List<Path> required, List<Path> optional, long device)
+            throws IOException {
+        var identities = new ArrayList<FileIdentity>(required.size() + optional.size());
+        for (Path path : required) {
+            identities.add(requireRotationDevice(path, device));
+        }
+        for (Path path : optional) {
+            try {
+                identities.add(requireRotationDevice(path, device));
+            } catch (NoSuchFileException absent) {
+                identities.add(null);
+            }
+        }
+        return identities;
+    }
+
+    private static FileIdentity requireRotationDevice(Path path, long device) throws IOException {
+        var identity = SegmentOwnedFiles.pathIdentity(path, false);
+        if (identity.device() != device) {
+            throw new IOException("Manifest Bookie rotation path uses another filesystem: " + path);
+        }
+        return identity;
+    }
+
+    /** Known refusal before any image, commit, journal or publication write. */
+    static final class RotationSpaceRefusal extends IOException {
+        final long device;
+        final long plannedBytes;
+        final long observedAt;
+
+        private RotationSpaceRefusal(long device, long usable, long plannedBytes, long observedAt) {
+            super("Manifest Bookie rotation filesystem usable bytes " + usable
+                    + " are below planned bytes " + plannedBytes + " on device " + device);
+            this.device = device;
+            this.plannedBytes = plannedBytes;
+            this.observedAt = observedAt;
         }
     }
 
