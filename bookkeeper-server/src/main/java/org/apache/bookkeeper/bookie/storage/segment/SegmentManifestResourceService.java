@@ -25,6 +25,7 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArraySet;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
@@ -181,6 +182,21 @@ public final class SegmentManifestResourceService implements AutoCloseable {
     }
 
     boolean rotatePressuredBookie(Duration timeout, SegmentFileIo io) throws IOException, InterruptedException {
+        return rotatePressuredControl(null, timeout, io);
+    }
+
+    /** Explicitly rotate the pressured journal of a serving Arena restored from a manifest checkpoint. */
+    public boolean rotatePressuredArena(UUID arenaId, Duration timeout) throws IOException, InterruptedException {
+        return rotatePressuredArena(arenaId, timeout, new SegmentFileIo());
+    }
+
+    boolean rotatePressuredArena(UUID arenaId, Duration timeout, SegmentFileIo io)
+            throws IOException, InterruptedException {
+        return rotatePressuredControl(Objects.requireNonNull(arenaId), timeout, io);
+    }
+
+    private boolean rotatePressuredControl(UUID arenaId, Duration timeout, SegmentFileIo io)
+            throws IOException, InterruptedException {
         resources.requireExternalThread();
         SegmentManifestOwnedService active;
         synchronized (gate) {
@@ -190,7 +206,7 @@ public final class SegmentManifestResourceService implements AutoCloseable {
             }
             active = service;
         }
-        return active.rotatePressuredBookie(timeout, io);
+        return active.rotatePressuredControl(arenaId, timeout, io);
     }
 
     private void retire() {

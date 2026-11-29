@@ -1090,7 +1090,7 @@ final class IsolatedSegmentFiles implements AutoCloseable {
     }
 
     /** Pause this entire DATA member. The caller owns the independent shared Bookie lease. */
-    synchronized Runnable pauseForBookieRotation(SegmentArenaControlLog arena, SegmentBookieControlLog bookie)
+    synchronized ReclamationGuard pauseForControlRotation(SegmentArenaControlLog arena, SegmentBookieControlLog bookie)
             throws IOException {
         if (activeIo != 0 || pendingReservations != 0 || reclamation != null) {
             return null;
@@ -1101,7 +1101,15 @@ final class IsolatedSegmentFiles implements AutoCloseable {
         }
         var guard = new ReclamationGuard(this, arena, 0, null);
         reclamation = guard;
-        return guard::close;
+        return guard;
+    }
+
+    synchronized void retireFailedArenaRotation(SegmentArenaControlLog arena, ReclamationGuard guard)
+            throws IOException {
+        guard.requireHeld(this, arena);
+        if (sessionReady && sessionAuthority == arena && arena.retireFailedOpenManifestRotation(this)) {
+            sessionReady = false;
+        }
     }
 
     synchronized void requireOwnedData(NativeIOImpl nativeIo) throws IOException {

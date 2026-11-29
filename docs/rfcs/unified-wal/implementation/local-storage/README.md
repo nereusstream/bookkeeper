@@ -1148,7 +1148,17 @@ Bookie 在原历史切点与当前末尾分别重放。Arena 在读到原健康 
 
 自行退休撤销增量的两个定向 reactor 分别通过两项测试。第一组覆盖维护自行超时、成功轮转和显式 close 排空，第二组覆盖原 G1 follower 与 G2 生效后的退休。零失败、错误、跳过与重试，Spotless 和 Checkstyle 通过。基线反例和本增量回执位于 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-online-retirement-parent-839a85f9`。
 
-该入口只轮转共享 Bookie。在线首次捕获历史区、Arena 在线轮转、自动触发、掉电及生产长期压力验收仍开放。
+该入口只轮转共享 Bookie。在线首次捕获 Bookie 历史区、自动触发、掉电及生产长期压力验收仍开放。
+
+### 已接续 Arena 的在线显式轮转
+
+`rotatePressuredArena` 选择同一 manifest 中已实际从 schema 4 镜像恢复且达到控制容量门限的 Arena。正常 ADD 的真实 refill 在仍有可分配 DATA 时可能先报告 UNKNOWN，控制追加在首写前拒绝。门限生效后只暂拒映射到该 Arena 的请求。原服务维护入口复用全图短暂停、原 CONTROL 票据及同一个共享 Bookie lease。执行中复核原注册、commissioning、同源 G1、全图守卫、文件描述符、当前 Bookie cut 和选中 writer。只有选中成员切换控制日志，其 OPEN epoch、原 DATA writer、游标及实际 CLOSE 预留持续有效。
+
+采用启动的 CONTROL 工作集包括一次选中 Arena 的独立重放。旧物理代回收前，两槽各自核对原 UWMC 坐标、当前 OPEN 与控制事实、旧 grant 禁续写边界及尾界来源。健康关闭后，冷 reader 从任一有效 OPEN 镜像和物理 suffix CLOSE 恢复。仍缺健康 CLOSE 的会话没有冷启动授写资格。schema、`Reference` 和 root 的字节布局沿用原合同。旧 reader 的限制按[格式合同](format-v1.md#arena-checkpoint-schema-4)执行。
+
+在 macOS APFS/JNI、真实 ZooKeeper 与回环 mTLS 的三 Arena 四 DATA 夹具中，控制上限保持 32 KiB，实际 ADD 的 pool refill 在余 800 字节时触发容量门限，其他成员仍可读取。显式轮转将选中成员从第 3 代切至第 4 代，原 writer 的第 6 epoch 和注册 session 延续。公开 SDK 从同成员的新 grant 写入 3/3/3 ledger。关盘后物理后缀实有 ALLOC_POOL 和健康 CLOSE，交替屏蔽另一槽后可读回原、新 payload。
+
+首槽发布页真实 force 返回时挂起，第二槽未开始。轮转期限先到，独立连接在调用方 close 之前观察两处临时注册撤销，原 session 仍可读取持久路径。实际 I/O 未终结时保留七把锁和 DATA/CONTROL 额度。排空后释放资源，原根和一笔已发布 checkpoint 仍在。物理日志没有健康 CLOSE，新 owner 启动拒绝且不再写入。该窗口为同进程注入。
 
 ### 轮转图的跨 JVM 冷启动
 

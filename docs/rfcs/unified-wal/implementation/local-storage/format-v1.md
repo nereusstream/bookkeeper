@@ -220,7 +220,9 @@ action 6 只接受原发布 owner 验证全组 active 并清理完成后构造�
 
 原物理上下文从 ASCII `UWAO0001`（8 字节）和原物理代 u64 开始，整数均为大端。原代为 1 时共 16 字节。原代至少为 2 时共 176 字节，后接原轮转根的第一份 64 字节 `Reference`、16 字节提交 UUID、第二份 64 字节 `Reference` 和 16 字节提交 UUID。可从这些字段派生原规范 4096 字节 Arena rotation header，镜像记录流仍只有一份。schema 3 继续专属 Bookie，Arena v1/v2 与 `Reference`、发布页和轮转根的编码保持兼容。
 
-首笔 continuation OPEN 之前已进入实际重放的成功 checkpoint 操作继续和原规范业务记录一起保存。读者核对原轮转根的一对准确 CP 命令、各自引用、实际序号和成功状态。若 action 8 后曾轮转，原根还须覆盖该 action 8。由原 cut 的规范操作重算 UWMA 历史摘要，并重放 action 8 或原健康/4/5 分支、确定 OPEN、准确 tagged CLOSE 及紧随的 continuation OPEN。每个 Arena 由原物理上下文、真实历史 checkpoint 代和 OPEN 身份重算 88 字节坐标，完整 manifest 向量须与受保护 UWMC 相符。后续普通业务和健康 CLOSE 用当前日志接续，离线维护 CP 只允许来自已健康关闭会话的精确控制切点。当前 writer 仍需单独经过完整启动资格与发布。
+首笔 continuation OPEN 之前已进入实际重放的成功 checkpoint 操作继续和原规范业务记录一起保存。读者核对原轮转根的一对准确 CP 命令、各自引用、实际序号和成功状态。若 action 8 后曾轮转，原根还须覆盖该 action 8。由原 cut 的规范操作重算 UWMA 历史摘要，并重放 action 8 或原健康/4/5 分支、确定 OPEN、准确 tagged CLOSE 及紧随的 continuation OPEN。每个 Arena 由原物理上下文、真实历史 checkpoint 代和 OPEN 身份重算 88 字节坐标，完整 manifest 向量须与受保护 UWMC 相符。后续普通业务和健康 CLOSE 用当前日志接续。
+
+显式在线轮转的镜像用同一规范命令流记录仍 OPEN 的已接续 epoch。物理后缀的 checkpoint commit 核对当前物理代的实际帧序号、offset 和 `Reference`。从已回收物理代合成的两笔 root commit 继续按原根中的引用重放。镜像的结构重放不授予 writer。冷启动仍须重放该 epoch 的后继健康 CLOSE，并通过完整启动资格与发布。按 `bfed7ecc51` reader 源码，当前 Arena 仅剩 OPEN 镜像时，即使实际后缀含健康 CLOSE，旧 reader 也会在镜像校验阶段拒绝。使用在线轮转后的介质应由支持 OPEN 镜像的 reader 恢复。
 
 文件隔离后续 ALLOC 条件失败，原 grant 和 stream 起点仍保留。实际故障可先设置易失准入 gate，只有日志中的 DEVICE_STATE 改变重放状态。持久隔离和无法解析的 OPEN 在控制重放后阻止物理重开。缺少隔离记录或后续 DATA sync 成功均无法解除该限制。实际 driver 和生命周期验证见[本地状态](README.md)。
 

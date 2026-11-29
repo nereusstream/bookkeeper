@@ -23,6 +23,7 @@ import java.net.InetSocketAddress;
 import java.time.Duration;
 import java.util.List;
 import java.util.Objects;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.RejectedExecutionException;
@@ -204,7 +205,8 @@ final class SegmentManifestOwnedService implements AutoCloseable {
         }
     }
 
-    boolean rotatePressuredBookie(Duration timeout, SegmentFileIo io) throws IOException, InterruptedException {
+    boolean rotatePressuredControl(UUID arenaId, Duration timeout, SegmentFileIo io)
+            throws IOException, InterruptedException {
         requireExternalThread();
         ManifestSegmentStorage.OwnedListener listener;
         SegmentManifestColdPublication original;
@@ -216,7 +218,7 @@ final class SegmentManifestOwnedService implements AutoCloseable {
             listener = ownedListener;
             original = publication;
         }
-        return storage.rotatePressuredBookie(listener, original, timeout, io);
+        return storage.rotatePressuredControl(listener, original, arenaId, timeout, io);
     }
 
     private void requireLive() throws IOException {
