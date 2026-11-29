@@ -206,6 +206,8 @@ action 6 只接受原发布 owner 验证全组 active 并清理完成后构造�
 
 原 Bookie 控制按 UWMA cut 取证，当前控制独立重放。Arena 原 UWMC OPEN 坐标在读到 tagged CLOSE 时计算。后续控制保持旧复用尾的端点和来源。显式离线维护用 Bookie schema 3 保留原切点，用 Arena schema 4 保留原 OPEN 的物理上下文。普通图沿用原 checkpoint/rotation 合同。
 
+已接续图的显式离线轮转在活动日志余量不足两条提交时，可续接同物理日志末端的一个或两个实际已应用 checkpoint commit。原 208 字节帧须同时匹配 owner、物理代、操作 UUID、checkpoint 代、准确序号和物理 offset。每份已提交镜像必须独立重放原保护历史与当前状态。一条提交的情形先确保该镜像按原根发布，再向另一槽写镜像及唯一缺少的提交。两条提交已存在时沿原流程核验双槽、发布新根并回收旧前缀。仅 force 的镜像不提供提交资格。该续接继续使用原有帧、`Reference` 和 rotation root 字节。
+
 ### Bookie checkpoint schema 3
 
 仅完整健康 continuation 图的共同 Bookie 使用。128 字节镜像 envelope 和 64 字节 `Reference` 保持原尺寸。镜像 `version` 为 `3`，偏移 80 的 u32 仍是当前 compacted 记录数，偏移 84 的 u32 是原 Bookie 历史区字节数，88 至 123 保留零。payload 从 4224 开始，由当前记录流和紧随其后的单个历史区组成。`Reference` SHA-256 覆盖整个 payload，计费仍受原 `2 × maxLogBytes` 上限约束，发布页与 rotation root 编码沿用原格式。通用 Bookie writer 需要原 manifest 授权才能恢复这种镜像。

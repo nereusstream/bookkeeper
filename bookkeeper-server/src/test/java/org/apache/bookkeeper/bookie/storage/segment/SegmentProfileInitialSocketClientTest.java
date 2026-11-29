@@ -113,6 +113,7 @@ import org.apache.bookkeeper.common.profile.PayloadFormat;
 import org.apache.bookkeeper.common.profile.ProfileDescriptor;
 import org.apache.bookkeeper.common.profile.ProfileDescriptorCodec;
 import org.apache.bookkeeper.common.profile.ProfileDescriptorValidator;
+import org.apache.bookkeeper.common.profile.control.CommittedProfileAuthority;
 import org.apache.bookkeeper.common.profile.control.ProfileAuthorityPurpose;
 import org.apache.bookkeeper.common.profile.control.ProfileControlAuthorizer;
 import org.apache.bookkeeper.common.profile.control.ProfileControlAuthorizer.Decision;
@@ -125,6 +126,7 @@ import org.apache.bookkeeper.common.profile.control.ProfileControlStore;
 import org.apache.bookkeeper.common.profile.control.ProfilePrincipal;
 import org.apache.bookkeeper.common.profile.control.ProfileStaticOperationAuthorizer;
 import org.apache.bookkeeper.common.profile.control.ProtectedProfileCredential;
+import org.apache.bookkeeper.common.profile.control.ProtectedProfileStateStore;
 import org.apache.bookkeeper.common.profile.startup.BookieCompatibilityFact;
 import org.apache.bookkeeper.common.profile.startup.EphemeralProfileRegistrationStore;
 import org.apache.bookkeeper.common.profile.startup.Generation;
@@ -19797,20 +19799,26 @@ public class SegmentProfileInitialSocketClientTest {
         observeManifestNativeClosedCohort(ManifestClosedAudit.OWNED_CROSS_JVM);
     }
 
+    @Test
+    public void adoptedManifestResumesOfflineRotationWithOnlyTheRemainingCommitSpace() throws Exception {
+        observeManifestNativeClosedCohort(ManifestClosedAudit.OWNED_ROTATION_CAPACITY);
+    }
+
     private enum ManifestClosedAudit {
         OPEN, NATIVE, DATA, SOURCES, ADMISSION, ADMISSION_DELETE, ADMISSION_SOURCE, PREPARATION, PREPARATION_FORCE,
         READY, READY_SOURCE, SWITCH_PREFIX, SWITCH_DATA, SWITCH_RACE, SETTLE, SETTLE_ROTATE, SETTLE_ROTATE_REUSE,
         FIRST_OPEN_FACTS, FIRST_OPEN_WRITE, FIRST_OPEN_READ_OWNER,
         WRITER_CONSUME, WRITER_CONSUME_DELETE, WRITER_CONSUME_UNKNOWN,
         WRITER_BIND_REUSE, WRITER_BIND_RACE, WRITER_BIND_PARTIAL, OWNED_CONTINUATION, OWNED_CONTINUATION_PARTIAL,
-        OWNED_BOOKIE_ROTATION, OWNED_ARENA_ROTATION, OWNED_CROSS_JVM;
+        OWNED_BOOKIE_ROTATION, OWNED_ARENA_ROTATION, OWNED_CROSS_JVM, OWNED_ROTATION_CAPACITY;
 
         boolean continuesWriter() {
             return this == OWNED_CONTINUATION || this == OWNED_CONTINUATION_PARTIAL || rotatesBookie();
         }
 
         boolean rotatesBookie() {
-            return this == OWNED_BOOKIE_ROTATION || this == OWNED_ARENA_ROTATION || this == OWNED_CROSS_JVM;
+            return this == OWNED_BOOKIE_ROTATION || this == OWNED_ARENA_ROTATION || this == OWNED_CROSS_JVM
+                    || this == OWNED_ROTATION_CAPACITY;
         }
 
         boolean usesReusedTailFixtures() {
@@ -19863,7 +19871,8 @@ public class SegmentProfileInitialSocketClientTest {
             long secondFileBytes = (audit.rotatesBookie() ? 4L : 3L) * 1024 * 1024;
             var standard = physicalAudit ? replaceWithManifest(fixture, 0, 2, secondFileBytes, true)
                     : replaceWithManifest(fixture, 0);
-            var layout = reused ? manifestReuseLayout(standard) : standard;
+            var layout = reused ? manifestReuseLayout(standard, audit == ManifestClosedAudit.OWNED_ROTATION_CAPACITY
+                    ? 32768 : standard.limits().controlLogBytes()) : standard;
             var manifest = layout.manifest();
             String bookie = manifest.bookieId().toString();
             try (var created = layout.owner(manifestWireBudget(layout.capacity()))) {
@@ -20079,8 +20088,8 @@ public class SegmentProfileInitialSocketClientTest {
                 }
                 assertNull(registry.readPeer(bookie).peer());
                 for (int i = 0; i < paths.size(); i++) {
-                    if (audit.rotatesBookie() && audit != ManifestClosedAudit.OWNED_CROSS_JVM
-                            && i == paths.size() - 1) {
+                    if ((audit == ManifestClosedAudit.OWNED_BOOKIE_ROTATION
+                            || audit == ManifestClosedAudit.OWNED_ARENA_ROTATION) && i == paths.size() - 1) {
                         var deleted = readPublicProfileMetadata(fixture, paths.get(i));
                         assertEquals(nativeBefore.get(i).birthZxid(), deleted.birthZxid());
                         assertTrue(deleted.version() > nativeBefore.get(i).version());
@@ -20245,9 +20254,10 @@ public class SegmentProfileInitialSocketClientTest {
         return new ManifestSwitchNative(required, reservations, metadata, registry);
     }
 
-    private static ManifestWireLayout manifestReuseLayout(ManifestWireLayout original) throws IOException {
+    private static ManifestWireLayout manifestReuseLayout(ManifestWireLayout original, long controlBytes)
+            throws IOException {
         var limits = original.limits();
-        var enlarged = new IsolatedSegmentStorage.Limits(limits.controlLogBytes(), limits.hotEntries(), 1024,
+        var enlarged = new IsolatedSegmentStorage.Limits(controlBytes, limits.hotEntries(), 1024,
                 limits.poolBlocks(), limits.maintenanceBlocks(), limits.batches());
         return new ManifestWireLayout(original.manifest(), original.runtime(), original.execution(), enlarged,
                 ManifestSegmentStorage.capacity(original.manifest(), original.runtime(), original.execution(),
@@ -20806,6 +20816,10 @@ public class SegmentProfileInitialSocketClientTest {
             assertNotEquals(beforeData, manifestDataDigests(layout));
             assertPublicProfilePayload(sdk, fixture, context.ledgerId(), payload);
             assertPublicProfilePoolDrained(pool);
+            if (audit == ManifestClosedAudit.OWNED_ROTATION_CAPACITY) {
+                fillManifestControlReserve(storage, layout, request, ordinal, journals.get(ordinal), newGrant,
+                        admitted.bookie().physical());
+            }
         }
         assertNull(registry.readPeer(manifest.bookieId().toString()).peer());
         var closedFiles = manifestTreeDigests(layout);
@@ -20813,7 +20827,12 @@ public class SegmentProfileInitialSocketClientTest {
             assertThrows(IOException.class, ordinary::restart);
         }
         assertEquals(closedFiles, manifestTreeDigests(layout));
-        if (audit.rotatesBookie()) {
+        if (audit == ManifestClosedAudit.OWNED_ROTATION_CAPACITY) {
+            assertManifestRotationAtCapacity(fixture, layout, firstOpen, requirementsRoot, ready, nativeState,
+                    recovery, address, ordinal, journals.get(ordinal), cuts.get(ordinal).physicalGeneration());
+            assertColdManifestContinuation(fixture, layout, firstOpen, requirementsRoot, recovery, address,
+                    session, cuts, context.ledgerId(), payload, admitted, second, third, registry, 4, -1);
+        } else if (audit.rotatesBookie()) {
             var listeningAddress = address;
             int maintainedOrdinal = manifest.arenaForShard(0); // Ledger 50 is written to shard zero.
             var rotated = rotateAndAuditManifestBookie(fixture, layout, firstOpen, requirementsRoot, ready,
@@ -20865,6 +20884,211 @@ public class SegmentProfileInitialSocketClientTest {
         } else {
             assertColdManifestContinuation(fixture, layout, firstOpen, requirementsRoot, recovery, address,
                     session, cuts, context.ledgerId(), payload, admitted, second, third, registry, 4, -1);
+        }
+    }
+
+    private static void fillManifestControlReserve(ManifestSegmentStorage storage, ManifestWireLayout layout,
+            ProfileCreateRequest request, int ordinal, Path arenaJournal, SegmentArenaControlLog.Allocation grant,
+            long bookieGeneration) throws Exception {
+        long limit = layout.limits().controlLogBytes();
+        var arena = manifestMember(storage, ordinal, "arena", SegmentArenaControlLog.class);
+        int grantBytes = 144 + grant.body().remaining();
+        int reused = arena.currentReusedAllocations().size();
+        long closeBytes = reused == 0 ? 160 : 168 + 24L * reused;
+        int grants = Math.toIntExact((limit - Files.size(arenaJournal) - closeBytes - 416) / grantBytes);
+        assertTrue(grants > 0);
+        for (int remaining = grants; remaining > 0;) {
+            int batch = Math.min(remaining, layout.runtime().maxPendingEntries());
+            for (var result : arena.submitBatch(java.util.Collections.nCopies(batch, grant))) {
+                assertEquals(SegmentArenaControlLog.Status.ALREADY_DURABLE, result.status());
+            }
+            remaining -= batch;
+        }
+
+        var bookie = manifestField(storage, "bookie", SegmentBookieControlLog.class);
+        var owner = SegmentControlFormat.Owner.BOOKIE;
+        Path journal = SegmentControlRotation.path(layout.runtime(), owner, bookieGeneration);
+        var frames = ByteBuffer.wrap(Files.readAllBytes(journal));
+        var readyOp = ByteBuffer.wrap(request.readyOperationId());
+        UUID activateId = new UUID(readyOp.getLong(), readyOp.getLong());
+        var installOp = ByteBuffer.wrap(request.reservation().installs().get(0).operationId());
+        UUID installId = new UUID(installOp.getLong(), installOp.getLong());
+        var decoder = SegmentBookieControlLog.class.getDeclaredMethod("decodeScope", ByteBuffer.class, UUID.class);
+        decoder.setAccessible(true);
+        var transitions = new ArrayList<ProtectedProfileStateStore.Transition>();
+        var lengths = new ArrayList<Integer>();
+        for (int offset = (int) SegmentControlRotation.FIRST_RECORD; offset < frames.limit();) {
+            int length = frames.getInt(offset + 20);
+            var record = frames.slice(offset, length);
+            var parsed = SegmentControlParser.parse(record, owner, new Generation(bookieGeneration),
+                    record.getLong(24));
+            boolean install = parsed.type() == SegmentControlFormat.Type.INSTALL
+                    && parsed.operationId().equals(installId);
+            if (install || parsed.type() == SegmentControlFormat.Type.ACTIVATE
+                    && parsed.operationId().equals(activateId)) {
+                var scope = (ProfileControlScope) decoder.invoke(null, parsed.body(), parsed.operationId());
+                var command = install
+                        ? ProfileControlRequest.install(scope, request.descriptor(),
+                                EngineProfile.SEGMENT_WAL_ENGINE, request.credential())
+                        : ProfileControlRequest.operation(scope);
+                var state = install ? CommittedProfileAuthority.State.PREPARING
+                        : CommittedProfileAuthority.State.READY_INITIAL;
+                transitions.add(new ProtectedProfileStateStore.Transition(command, new CommittedProfileAuthority(scope,
+                        state, EngineProfile.SEGMENT_WAL_ENGINE, scope.authorityGeneration(), true),
+                        install ? ProfileDescriptorCodec.decode(request.descriptor(), VALIDATOR) : null));
+                lengths.add(length);
+            }
+            offset += length;
+        }
+        assertEquals(2, transitions.size());
+        long available = limit - Files.size(journal) - 416;
+        int first = lengths.get(0);
+        int second = lengths.get(1);
+        for (int count = 0; count * first <= available; count++) {
+            long remaining = available - count * first;
+            if (remaining % second < 208) {
+                for (int i = 0; i < transitions.size(); i++) {
+                    int records = i == 0 ? count : Math.toIntExact(remaining / second);
+                    while (records > 0) {
+                        int batch = Math.min(records, layout.runtime().maxPendingEntries());
+                        var repeated = java.util.Collections.nCopies(batch, transitions.get(i));
+                        for (var result : bookie.submitBatch(repeated)) {
+                            assertEquals(SegmentBookieControlLog.Status.ALREADY_DURABLE, result.status());
+                        }
+                        records -= batch;
+                    }
+                }
+                return;
+            }
+        }
+        throw new AssertionError("Actual Bookie record sizes cannot reach the reserve: " + lengths + ", " + available);
+    }
+
+    private void assertManifestRotationAtCapacity(Fixture fixture, ManifestWireLayout layout,
+            ManifestFirstOpenFixture firstOpen, String requirementsRoot, ProfileManifestClosedReady.Receipt ready,
+            ManifestSwitchNative nativeState, ManifestSegmentStorage.RecoveryStartup recovery,
+            InetSocketAddress address, int ordinal, Path arenaJournal, long arenaGeneration) throws Exception {
+        long bookieGeneration = ready.admitted().admission().bookie().physical();
+        var bookieJournal = SegmentControlRotation.path(layout.runtime(), SegmentControlFormat.Owner.BOOKIE,
+                bookieGeneration);
+        var failures = new IOException("Fixed-capacity rotation must resume both actual checkpoints");
+        try (var startup = configuredManifestContinuation(fixture, layout, requirementsRoot, firstOpen.policy(),
+                recovery, address, 4)) {
+            assertTrue(assertThrows(IOException.class, startup::start).getMessage().contains("Bookie suffix space"));
+        }
+        checkManifestRotationCapacity(layout, firstOpen, nativeState, recovery, ordinal, bookieJournal,
+                SegmentControlFormat.Owner.BOOKIE, bookieGeneration, 1, failures);
+        if (failures.getSuppressed().length == 0) {
+            try (var startup = configuredManifestContinuation(fixture, layout, requirementsRoot, firstOpen.policy(),
+                    recovery, address, 4)) {
+                assertTrue(assertThrows(IOException.class, startup::start).getMessage().contains("reserved suffix"));
+            }
+        }
+        checkManifestRotationCapacity(layout, firstOpen, nativeState, recovery, ordinal, arenaJournal,
+                SegmentControlFormat.Owner.ARENA, arenaGeneration, 2, failures);
+        if (failures.getSuppressed().length != 0) {
+            throw failures;
+        }
+    }
+
+    private static void checkManifestRotationCapacity(ManifestWireLayout layout, ManifestFirstOpenFixture firstOpen,
+            ManifestSwitchNative nativeState, ManifestSegmentStorage.RecoveryStartup recovery, int ordinal,
+            Path journal, SegmentControlFormat.Owner owner, long generation, int commits, IOException failures)
+            throws Exception {
+        byte[] before = Files.readAllBytes(journal);
+        long limit = layout.limits().controlLogBytes();
+        long available = limit - before.length;
+        assertTrue(owner + " actual healthy suffix capacity: " + available, available >= 416 && available < 624);
+        var config = owner == SegmentControlFormat.Owner.BOOKIE ? layout.runtime()
+                : layout.manifest().arenaConfig(layout.runtime(), ordinal);
+        SegmentControlRotation.Root originalRoot;
+        try (var channel = java.nio.channels.FileChannel.open(journal)) {
+            originalRoot = SegmentControlRotation.readHeader(channel, owner);
+        }
+        assertEquals(generation, originalRoot.generation());
+        var forces = new AtomicInteger();
+        var fault = new SegmentFileIo(Integer.MAX_VALUE, -1, -1, false, null, null, () -> {
+            if (forces.incrementAndGet() == (commits == 1 ? 3 : 4)) {
+                throw new IllegalStateException("Stop after " + commits + " checkpoint commit(s)");
+            }
+        });
+        assertEquals("Stop after " + commits + " checkpoint commit(s)",
+                assertThrows(IllegalStateException.class, () -> rotateManifestControl(layout, firstOpen, nativeState,
+                        recovery, owner, ordinal, fault)).getMessage());
+        byte[] interrupted = Files.readAllBytes(journal);
+        assertEquals(before.length + 208 * commits, interrupted.length);
+        assertArrayEquals(before, Arrays.copyOf(interrupted, before.length));
+        for (int slot = 0; slot < 2; slot++) {
+            assertEquals(originalRoot, SegmentControlRotation.publication(config, owner, slot, null));
+        }
+        var ids = new ArrayList<UUID>();
+        SegmentControlCheckpoint.Reference last = null;
+        for (int i = 0; i < commits; i++) {
+            var record = ByteBuffer.wrap(interrupted, before.length + 208 * i, 208).slice();
+            var parsed = SegmentControlParser.parse(record, owner, new Generation(generation), record.getLong(24));
+            assertEquals(owner == SegmentControlFormat.Owner.BOOKIE ? SegmentControlFormat.Type.BOOKIE_CHECKPOINT_COMMIT
+                    : SegmentControlFormat.Type.CHECKPOINT_COMMIT, parsed.type());
+            ids.add(parsed.operationId());
+            last = SegmentControlCheckpoint.decodeReference(parsed.body());
+        }
+        System.out.printf("UW_MANIFEST_ROTATION_CAPACITY %s generation=%d limit=%d before=%d after=%d commits=%d%n",
+                owner, generation, limit, available, limit - interrupted.length, commits);
+        if (commits == 2) {
+            Path image = SegmentControlCheckpoint.path(config, owner, last.slot());
+            byte[] original = Files.readAllBytes(image);
+            int offset = original.length - 1;
+            try {
+                writeManifestSettlementFrame(image, offset, ByteBuffer.wrap(new byte[]{(byte) (original[offset] ^ 1)}));
+                var files = manifestTreeDigests(layout);
+                var refused = assertThrows(IOException.class, () -> rotateManifestControl(layout, firstOpen,
+                        nativeState, recovery, owner, ordinal, new SegmentFileIo()));
+                assertTrue(refused.toString(), refused.getMessage().contains("Arena OPEN origin"));
+                assertEquals(files, manifestTreeDigests(layout));
+                assertArrayEquals(interrupted, Files.readAllBytes(journal));
+            } finally {
+                writeManifestSettlementFrame(image, offset, ByteBuffer.wrap(original, offset, 1));
+            }
+        }
+        try {
+            var root = rotateManifestControl(layout, firstOpen, nativeState, recovery, owner, ordinal,
+                    new SegmentFileIo());
+            assertEquals(generation + 1, root.generation());
+            assertEquals(ids.get(0), root.firstId());
+            if (commits == 2) {
+                assertEquals(ids.get(1), root.secondId());
+            }
+            assertEquals(before.length, root.first().logOffset());
+            assertEquals(before.length + 208, root.second().logOffset());
+            assertFalse(Files.exists(journal));
+            assertEquals(SegmentControlRotation.FIRST_RECORD,
+                    Files.size(SegmentControlRotation.path(config, owner, root.generation())));
+        } catch (IOException refused) {
+            assertArrayEquals(interrupted, Files.readAllBytes(journal));
+            failures.addSuppressed(new IOException(owner + " refused at " + (limit - interrupted.length)
+                    + " bytes after " + commits + " commit(s)", refused));
+        }
+    }
+
+    private static SegmentControlRotation.Root rotateManifestControl(ManifestWireLayout layout,
+            ManifestFirstOpenFixture firstOpen, ManifestSwitchNative nativeState,
+            ManifestSegmentStorage.RecoveryStartup recovery, SegmentControlFormat.Owner owner, int ordinal,
+            SegmentFileIo io) throws Exception {
+        if (owner == SegmentControlFormat.Owner.ARENA) {
+            return rotateManifestArena(layout, firstOpen, nativeState, recovery, ordinal, io);
+        }
+        var manifest = layout.manifest();
+        var budget = manifestWireBudget(ManifestSegmentStorage.manifestContinuationCapacity(layout.capacity(),
+                manifest, recovery.maximumRows(), layout.limits().controlLogBytes(),
+                layout.runtime().maxPendingEntries()));
+        var preflight = firstOpen.policy().preflight(layout.runtime(), nativeState.required().store(),
+                nativeState.required().source(), nativeState.reservations());
+        try (var maintenance = layout.owner(budget)) {
+            try {
+                return maintenance.rotateContinuationBookie(preflight, recovery, nativeState.metadata(),
+                        nativeState.registry(), Duration.ofSeconds(30), io);
+            } finally {
+                assertManifestObservationReleased(budget);
+            }
         }
     }
 

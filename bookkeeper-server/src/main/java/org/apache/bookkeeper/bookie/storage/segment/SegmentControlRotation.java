@@ -25,10 +25,66 @@ import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.UUID;
 import java.util.zip.CRC32C;
+import org.apache.bookkeeper.common.profile.startup.Generation;
 
 /** Owner-specific physical generation and its two independently recoverable applied roots. */
 final class SegmentControlRotation {
     static final long FIRST_RECORD = 8192;
+    static final int CHECKPOINT_COMMIT_BYTES = 208;
+
+    record Commit(SegmentControlCheckpoint.Reference reference, UUID id) { }
+
+    record InterruptedPrefix(Commit first, Commit second) {
+        int missingCommits() {
+            return second == null ? 1 : 0;
+        }
+    }
+
+    /** Only the exact complete commits at the current physical end can fund a narrow-space retry. */
+    static InterruptedPrefix readInterruptedPrefix(FileChannel journal, SegmentControlFormat.Owner owner,
+            Generation physical, long checkpoint, long through, long end, long limit, boolean precedingCommit)
+            throws IOException {
+        long remaining = limit - end;
+        if (remaining < 0 || remaining >= 2 * CHECKPOINT_COMMIT_BYTES || journal.size() != end) {
+            throw new IOException("No fixed-capacity rotation prefix at the active journal end");
+        }
+        long offset = end - CHECKPOINT_COMMIT_BYTES;
+        var last = readCommit(journal, owner, physical, checkpoint, through, offset);
+        if (!precedingCommit) {
+            if (remaining < CHECKPOINT_COMMIT_BYTES) {
+                throw new IOException("Interrupted rotation lacks an applied predecessor or a second commit slot");
+            }
+            return new InterruptedPrefix(last, null);
+        }
+        var first = readCommit(journal, owner, physical, checkpoint - 1, through - 1,
+                offset - CHECKPOINT_COMMIT_BYTES);
+        if (first.reference().slot() == last.reference().slot() || first.id().equals(last.id())) {
+            throw new IOException("Interrupted rotation commits do not bind distinct slots and operations");
+        }
+        return new InterruptedPrefix(first, last);
+    }
+
+    private static Commit readCommit(FileChannel journal, SegmentControlFormat.Owner owner,
+            Generation physical, long checkpoint, long sequence, long offset) throws IOException {
+        if (checkpoint < 1 || sequence < 0 || offset < (physical.value() == 1 ? 4096 : FIRST_RECORD)) {
+            throw new IOException("Interrupted rotation lacks a complete physical checkpoint commit");
+        }
+        var frame = ByteBuffer.allocate(CHECKPOINT_COMMIT_BYTES);
+        SegmentFileIo.readFully(journal, frame, offset);
+        var parsed = SegmentControlParser.parse(frame, owner, physical, sequence);
+        var type = owner == SegmentControlFormat.Owner.BOOKIE ? SegmentControlFormat.Type.BOOKIE_CHECKPOINT_COMMIT
+                : SegmentControlFormat.Type.CHECKPOINT_COMMIT;
+        if (parsed.type() != type || parsed.operationGeneration().value() != checkpoint
+                || parsed.expectedGeneration() != checkpoint - 1) {
+            throw new IOException("Interrupted rotation tail is not the applied checkpoint generation");
+        }
+        var reference = SegmentControlCheckpoint.decodeReference(parsed.body());
+        if (reference.generation() != checkpoint || reference.through() != sequence - 1
+                || reference.logOffset() != offset) {
+            throw new IOException("Interrupted rotation commit differs from its exact physical cut");
+        }
+        return new Commit(reference, parsed.operationId());
+    }
 
     record Root(long generation, SegmentControlCheckpoint.Reference first, UUID firstId,
                 SegmentControlCheckpoint.Reference second, UUID secondId) {

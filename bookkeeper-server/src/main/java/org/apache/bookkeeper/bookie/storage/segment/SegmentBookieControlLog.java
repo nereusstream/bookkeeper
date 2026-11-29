@@ -1919,20 +1919,7 @@ final class SegmentBookieControlLog implements AutoCloseable {
                     reference, snapshot, maxLogBytes, ownedFiles);
             commitCheckpoint(reference);
             committed = true;
-            if (rotationRoot == null) {
-                SegmentControlCheckpoint.publish(config, SegmentControlFormat.Owner.BOOKIE, reference,
-                        checkpointIo, ownedFiles);
-            } else {
-                SegmentControlRotation.publish(config, SegmentControlFormat.Owner.BOOKIE, reference,
-                        rotationRoot, checkpointIo, ownedFiles);
-            }
-            if (!reference.equals(SegmentControlCheckpoint.publication(
-                    config, SegmentControlFormat.Owner.BOOKIE, slot, ownedFiles))) {
-                throw new IOException("Bookie checkpoint publication verification failed");
-            }
-            synchronized (this) {
-                publishedCheckpoint = reference;
-            }
+            publishCheckpoint(reference, checkpointIo);
             return reference;
         } catch (IOException | RuntimeException | Error failure) {
             if (committed) {
@@ -1945,6 +1932,24 @@ final class SegmentBookieControlLog implements AutoCloseable {
             synchronized (this) {
                 checkpointing = false;
             }
+        }
+    }
+
+    private void publishCheckpoint(SegmentControlCheckpoint.Reference reference, SegmentFileIo checkpointIo)
+            throws IOException {
+        if (rotationRoot == null) {
+            SegmentControlCheckpoint.publish(config, SegmentControlFormat.Owner.BOOKIE, reference,
+                    checkpointIo, ownedFiles);
+        } else {
+            SegmentControlRotation.publish(config, SegmentControlFormat.Owner.BOOKIE, reference,
+                    rotationRoot, checkpointIo, ownedFiles);
+        }
+        if (!reference.equals(SegmentControlCheckpoint.publication(
+                config, SegmentControlFormat.Owner.BOOKIE, reference.slot(), ownedFiles))) {
+            throw new IOException("Bookie checkpoint publication verification failed");
+        }
+        synchronized (this) {
+            publishedCheckpoint = reference;
         }
     }
 
@@ -2040,6 +2045,7 @@ final class SegmentBookieControlLog implements AutoCloseable {
             permit.live().check();
             verifyOriginalCut(history);
         }
+        SegmentControlRotation.InterruptedPrefix resume;
         synchronized (this) {
             requireWritable();
             if (preserveRecoveryHistory && permit == null) {
@@ -2047,23 +2053,33 @@ final class SegmentBookieControlLog implements AutoCloseable {
             }
             if (rotating != null || checkpointing || writing || pending != null || activeAdmissions != 0
                     || pendingFenceWrite != null || pendingLacWrite != null || pendingRecoveryCloseWrite != null
-                    || checkpointGeneration > Long.MAX_VALUE - 2
-                    || physicalGeneration.value() == Long.MAX_VALUE || appliedThrough > Long.MAX_VALUE - 3
-                    || rotationReserveBytes() == 0
-                    || nextOffset > maxLogBytes - 416) {
+                    || physicalGeneration.value() == Long.MAX_VALUE || rotationReserveBytes() == 0) {
+                throw new IOException("Bookie rotation requires a quiescent writer and two commit slots");
+            }
+            resume = history != null && nextOffset > maxLogBytes - 416
+                    ? SegmentControlRotation.readInterruptedPrefix(channel, SegmentControlFormat.Owner.BOOKIE,
+                            physicalGeneration, checkpointGeneration, appliedThrough, nextOffset, maxLogBytes,
+                            checkpointIds.stream().anyMatch(id ->
+                                    checkpointState.get(id).sequence() == appliedThrough - 1))
+                    : null;
+            int missing = resume == null ? 2 : resume.missingCommits();
+            if (checkpointGeneration > Long.MAX_VALUE - missing || appliedThrough > Long.MAX_VALUE - missing - 1
+                    || nextOffset > maxLogBytes - SegmentControlRotation.CHECKPOINT_COMMIT_BYTES * missing) {
                 throw new IOException("Bookie rotation requires a quiescent writer and two commit slots");
             }
             if (history != null) {
-                if (cutHistory == null ? !Objects.equals(publishedCheckpoint, history.base)
-                        : !cutHistory.bytes().equals(history.bytes())) {
+                if (resume == null && (cutHistory == null ? !Objects.equals(publishedCheckpoint, history.base)
+                        : !cutHistory.bytes().equals(history.bytes()))) {
                     throw new IOException("First Bookie image would replace the only recoverable original cut");
                 }
-                int bytes = SegmentControlCheckpoint.reference(1, 0, checkpointSnapshot(history), maxLogBytes)
-                        .payloadBytes();
-                // The first actual CHECKPOINT_COMMIT adds at most its 208-byte record plus its image prefix.
-                long secondBytes = bytes + 224L;
-                if (secondBytes > Integer.MAX_VALUE || secondBytes - maxLogBytes > maxLogBytes) {
-                    throw new IOException("Both Bookie checkpoint images and original history exceed the bound");
+                if (missing > 0) {
+                    int bytes = SegmentControlCheckpoint.reference(1, 0, checkpointSnapshot(history), maxLogBytes)
+                            .payloadBytes();
+                    // A fresh pair adds at most its first 208-byte commit and the image row prefix.
+                    long secondBytes = bytes + (missing == 2 ? 224L : 0);
+                    if (secondBytes > Integer.MAX_VALUE || secondBytes - maxLogBytes > maxLogBytes) {
+                        throw new IOException("Both Bookie checkpoint images and original history exceed the bound");
+                    }
                 }
             }
             rotating = Thread.currentThread();
@@ -2073,11 +2089,29 @@ final class SegmentBookieControlLog implements AutoCloseable {
         boolean created = false;
         boolean publicationAttempted = false;
         try {
-            SegmentControlCheckpoint.Reference first = checkpoint(rotationIo, history);
+            SegmentControlCheckpoint.Reference first;
+            if (resume == null) {
+                first = checkpoint(rotationIo, history);
+            } else {
+                first = resume.first().reference();
+                if (!resume.first().id().equals(checkpointId(first))
+                        || resume.second() != null
+                            && !resume.second().id().equals(checkpointId(resume.second().reference()))) {
+                    throw new IOException("Interrupted Bookie rotation lacks applied checkpoint results");
+                }
+                if (resume.second() == null) {
+                    verifyManifestRotationImage(null, first, history);
+                    permit.live().check();
+                    if (!first.equals(publishedCheckpoint)) {
+                        publishCheckpoint(first, rotationIo);
+                    }
+                }
+            }
             if (permit != null) {
                 permit.live().check();
             }
-            SegmentControlCheckpoint.Reference second = checkpoint(rotationIo, history);
+            SegmentControlCheckpoint.Reference second = resume != null && resume.second() != null
+                    ? resume.second().reference() : checkpoint(rotationIo, history);
             SegmentControlRotation.Root root = new SegmentControlRotation.Root(physicalGeneration.value() + 1,
                     first, checkpointId(first), second, checkpointId(second));
             if (permit != null) {
@@ -2194,10 +2228,14 @@ final class SegmentBookieControlLog implements AutoCloseable {
         if (verifier.cutHistory == null || !verifier.cutHistory.bytes().equals(original.bytes())) {
             throw new IOException("Bookie rotation slot did not retain its exact original replay evidence");
         }
-        if (reference.equals(root.first())) {
-            verifier.replayRootCommit(root.firstId(), root.first());
+        if (root == null) {
+            verifier.replayRootCommit(checkpointId(reference), reference);
+        } else {
+            if (reference.equals(root.first())) {
+                verifier.replayRootCommit(root.firstId(), root.first());
+            }
+            verifier.replayRootCommit(root.secondId(), root.second());
         }
-        verifier.replayRootCommit(root.secondId(), root.second());
         var actual = verifier.recoveryDependencies(new SegmentStorageInspector.RecoveryRows(historyRowLimit));
         var current = recoveryDependencies(new SegmentStorageInspector.RecoveryRows(historyRowLimit));
         if (actual.observedSequence() != current.observedSequence()
