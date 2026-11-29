@@ -1150,6 +1150,10 @@ Bookie 在原历史切点与当前末尾分别重放。Arena 在读到原健康 
 
 自行退休撤销增量的两个定向 reactor 分别通过两项测试。第一组覆盖维护自行超时、成功轮转和显式 close 排空，第二组覆盖原 G1 follower 与 G2 生效后的退休。零失败、错误、跳过与重试，Spotless 和 Checkstyle 通过。基线反例和本增量回执位于 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-online-retirement-parent-839a85f9`。
 
+合计行数回归在同一 macOS APFS/JNI、ZooKeeper 和回环 mTLS 夹具中使用 32 KiB 日志和固定 28 行额度。实际从 schema 3 启动后，8 个公开 SDK NEW/CLOSE 将当前行数由 8 增至 24，原切点保持 6 行。余 456 字节时，待交付的 G1 DELETE 触发共享容量压力。父版先切到物理第 4 代并回收第 3 代，随后因合计 30 行而拒绝。修复版零写，原日志、两槽、发布页和原生注册保持，原 writer 均可健康关闭。独立离线 owner 使用 64 行额度复验该关闭并完成轮转。
+
+行数用例单独通过。近邻 reactor 的 2 项在线 socket 和 2 项 Bookie 控制测试全部通过，覆盖正常轮转、自行超时撤销、轮转后的恢复依赖和 terminal 首次结果保留。两组均无失败、错误、跳过及重试，Spotless 与 Checkstyle 通过。源码和回执位于 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-bookie-row-budget-parent-2a5ec6d9`。
+
 该入口只轮转共享 Bookie。在线首次捕获 Bookie 历史区、自动触发、掉电及生产长期压力验收仍开放。
 
 ### 已接续 Arena 的在线显式轮转
