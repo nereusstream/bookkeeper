@@ -19815,6 +19815,11 @@ public class SegmentProfileInitialSocketClientTest {
     }
 
     @Test
+    public void adoptedManifestRejectsOnlineBookieRotationOverCombinedRowLimitBeforeWriting() throws Exception {
+        observeManifestNativeClosedCohort(ManifestClosedAudit.OWNED_ONLINE_BOOKIE_ROW_LIMIT);
+    }
+
+    @Test
     public void adoptedManifestRotatesAnOpenArenaAndColdRecoversEitherImage() throws Exception {
         observeManifestNativeClosedCohort(ManifestClosedAudit.OWNED_ONLINE_ARENA_ROTATION);
     }
@@ -19836,8 +19841,8 @@ public class SegmentProfileInitialSocketClientTest {
         WRITER_CONSUME, WRITER_CONSUME_DELETE, WRITER_CONSUME_UNKNOWN,
         WRITER_BIND_REUSE, WRITER_BIND_RACE, WRITER_BIND_PARTIAL, OWNED_CONTINUATION, OWNED_CONTINUATION_PARTIAL,
         OWNED_BOOKIE_ROTATION, OWNED_ARENA_ROTATION, OWNED_CROSS_JVM, OWNED_ROTATION_CAPACITY,
-        OWNED_ONLINE_BOOKIE_ROTATION, OWNED_ONLINE_BOOKIE_TIMEOUT, OWNED_ONLINE_ARENA_ROTATION,
-        OWNED_ONLINE_ARENA_TIMEOUT, OWNED_ONLINE_ARENA_ROW_LIMIT;
+        OWNED_ONLINE_BOOKIE_ROTATION, OWNED_ONLINE_BOOKIE_TIMEOUT, OWNED_ONLINE_BOOKIE_ROW_LIMIT,
+        OWNED_ONLINE_ARENA_ROTATION, OWNED_ONLINE_ARENA_TIMEOUT, OWNED_ONLINE_ARENA_ROW_LIMIT;
 
         boolean continuesWriter() {
             return this == OWNED_CONTINUATION || this == OWNED_CONTINUATION_PARTIAL || rotatesBookie();
@@ -19849,7 +19854,8 @@ public class SegmentProfileInitialSocketClientTest {
         }
 
         boolean rotatesBookieOnline() {
-            return this == OWNED_ONLINE_BOOKIE_ROTATION || this == OWNED_ONLINE_BOOKIE_TIMEOUT;
+            return this == OWNED_ONLINE_BOOKIE_ROTATION || this == OWNED_ONLINE_BOOKIE_TIMEOUT
+                    || this == OWNED_ONLINE_BOOKIE_ROW_LIMIT;
         }
 
         boolean rotatesArenaOnline() {
@@ -20876,8 +20882,7 @@ public class SegmentProfileInitialSocketClientTest {
             var root = rotateManifestControl(layout, firstOpen, nativeState, recovery,
                     SegmentControlFormat.Owner.BOOKIE, ordinal, new SegmentFileIo());
             assertOnlineManifestBookieRotation(fixture, layout, firstOpen, requirementsRoot, ready, nativeState,
-                    recovery, sdk, pool, registry, second, third, address, request, payload, root,
-                    audit == ManifestClosedAudit.OWNED_ONLINE_BOOKIE_TIMEOUT);
+                    recovery, sdk, pool, registry, second, third, address, request, payload, root, audit);
         } else if (audit == ManifestClosedAudit.OWNED_ROTATION_CAPACITY) {
             assertManifestRotationAtCapacity(fixture, layout, firstOpen, requirementsRoot, ready, nativeState,
                     recovery, address, ordinal, journals.get(ordinal), cuts.get(ordinal).physicalGeneration());
@@ -21433,14 +21438,17 @@ public class SegmentProfileInitialSocketClientTest {
             ManifestSwitchNative nativeState, ManifestSegmentStorage.RecoveryStartup recovery, BookKeeper sdk,
             ProfileRecoveryPeerPool pool, ZKProfileRegistrationStore registry, ServiceEpisode second,
             ServiceEpisode third, InetSocketAddress address, ProfileCreateRequest request, byte[] payload,
-            SegmentControlRotation.Root original, boolean timeout) throws Exception {
+            SegmentControlRotation.Root original, ManifestClosedAudit audit) throws Exception {
         var manifest = layout.manifest();
         String bookieId = manifest.bookieId().toString();
         var consumed = nativeState.reservations().readManifestWriterConsumption(ready,
                 System.nanoTime() + TimeUnit.SECONDS.toNanos(5));
         assertNotNull(consumed);
+        boolean tightRows = audit == ManifestClosedAudit.OWNED_ONLINE_BOOKIE_ROW_LIMIT;
+        var startup = tightRows ? new ManifestSegmentStorage.RecoveryStartup(recovery.scope(), recovery.operation(),
+                recovery.probe(), 28, recovery.maximumDataReadBytes()) : recovery;
         try (var active = configuredManifestContinuation(fixture, layout, requirementsRoot, firstOpen.policy(),
-                recovery, address, 4)) {
+                startup, address, 4)) {
             assertEquals(address, active.start());
             long session = manifestContinuationSession(active);
             assertRegisteredManifest(registry, bookieId, address, 4, session);
@@ -21458,6 +21466,9 @@ public class SegmentProfileInitialSocketClientTest {
                 if (i < 2) {
                     assertFalse(oldGrantAppendable[i]);
                 }
+            }
+            if (tightRows) {
+                growOnlineBookieRows(sdk, fixture, layout, storage, ready, startup.maximumRows());
             }
             // Re-apply canonical durable INSTALL/ACTIVATE via the real CONTROL driver, then try a real G1 DELETE.
             fillManifestBookieReserve(storage, layout, request, original.generation(), storage.controls());
@@ -21482,6 +21493,34 @@ public class SegmentProfileInitialSocketClientTest {
                     .get(5, TimeUnit.SECONDS)) {
                 var refused = direct.readEntry(publicProfileCreateContext(request), 0).get(5, TimeUnit.SECONDS);
                 assertEquals(ProfileStatus.StatusClass.TRANSIENT_UNAVAILABLE, refused.status().statusClass());
+                if (tightRows) {
+                    assertOnlineBookieRotationRowLimit(active, layout, storage, original, oldJournal);
+                    assertTrue(bookie.rotationRequired());
+                    assertEquals(cursor, bookie.deleteAppliedCursor());
+                    assertTrue(storage.ownedStartupAllowsRequests());
+                    assertEquals(session, manifestContinuationSession(active));
+                    assertRegisteredManifest(registry, bookieId, address, 4, session);
+                    assertEquals(ProfileStatus.StatusClass.TRANSIENT_UNAVAILABLE,
+                            direct.readEntry(publicProfileCreateContext(request), 0).get(5, TimeUnit.SECONDS)
+                                    .status().statusClass());
+                }
+            }
+            if (tightRows) {
+                for (int i = 0; i < epochs.length; i++) {
+                    var arena = manifestMember(storage, i, "arena", SegmentArenaControlLog.class);
+                    var files = manifestMember(storage, i, "files", IsolatedSegmentFiles.class);
+                    assertTrue(arena.permitsDataWriter(files));
+                    assertEquals(epochs[i], arena.dataSessionEpoch());
+                }
+                active.close();
+                assertNull(registry.readPeer(bookieId).peer());
+                var maintained = rotateManifestControl(layout, firstOpen, nativeState, recovery,
+                        SegmentControlFormat.Owner.BOOKIE, 0, new SegmentFileIo());
+                assertEquals(original.generation() + 1, maintained.generation());
+                assertEquals(cut + 2, maintained.through());
+                System.out.printf("UW_MANIFEST_ONLINE_BOOKIE_ROW_LIMIT_CLOSE healthyArenas=%d maintenanceRows=%d"
+                                + " newPhysical=%d%n", epochs.length, recovery.maximumRows(), maintained.generation());
+                return;
             }
             var data = manifestDataDigests(layout);
             var files = manifestMember(storage, 0, "files", IsolatedSegmentFiles.class);
@@ -21539,11 +21578,105 @@ public class SegmentProfileInitialSocketClientTest {
             assertPublicProfilePayload(sdk, fixture, context.ledgerId(), postPayload);
             assertPublicProfilePoolDrained(pool);
             assertOnlineBookieRotationDrainsClose(active, storage, layout, postRotation, rotated,
-                    timeout ? fixture.zk : null);
+                    audit == ManifestClosedAudit.OWNED_ONLINE_BOOKIE_TIMEOUT ? fixture.zk : null);
             assertEquals(consumed, nativeState.reservations().readManifestWriterConsumption(ready,
                     System.nanoTime() + TimeUnit.SECONDS.toNanos(5)));
         }
         assertNull(registry.readPeer(bookieId).peer());
+    }
+
+    private static void growOnlineBookieRows(BookKeeper sdk, Fixture fixture, ManifestWireLayout layout,
+            ManifestSegmentStorage storage, ProfileManifestClosedReady.Receipt ready, int maximumRows)
+            throws Exception {
+        var initial = inspectOnlineBookieRows(layout, storage, ready, maximumRows, maximumRows);
+        int originalRows = bookieRows(initial.original());
+        int before = bookieRows(initial.current());
+        int current = before;
+        int added = 0;
+        while (current + originalRows <= maximumRows) {
+            assertTrue(added < maximumRows);
+            long ledger = 60 + added;
+            try (var writer = sdk.createProfileLedger(publicCreateRequest(fixture, ledger))
+                    .get(10, TimeUnit.SECONDS)) {
+                writer.closeAsync().get(10, TimeUnit.SECONDS);
+                assertEquals(LedgerMetadata.State.CLOSED, writer.getLedgerMetadata().getState());
+                assertEquals(-1, writer.getLedgerMetadata().getLastEntryId());
+            } catch (ExecutionException rejected) {
+                throw new IOException("Bookie row-growth ledger " + ledger + " after " + added
+                        + " creates (current=" + current + ", original=" + originalRows + ", journal="
+                        + Files.size(initial.current().activeJournal()) + " bytes)", rejected);
+            }
+            added++;
+            var grown = inspectOnlineBookieRows(layout, storage, ready, maximumRows, 2 * maximumRows);
+            assertEquals(initial.original(), grown.original());
+            int observed = bookieRows(grown.current());
+            assertTrue(observed > current);
+            current = observed;
+        }
+        assertTrue(added > 0);
+        assertTrue(originalRows <= maximumRows);
+        assertTrue(current <= maximumRows);
+        var refused = assertThrows(IOException.class,
+                () -> inspectOnlineBookieRows(layout, storage, ready, maximumRows, maximumRows));
+        assertEquals("Original Bookie cut recovery dependency observation exceeds its row limit",
+                refused.getMessage());
+        System.out.printf("UW_MANIFEST_ONLINE_BOOKIE_ROW_LIMIT_COUNTS limit=%d original=%d initial=%d current=%d"
+                        + " closedLedgers=%d%n", maximumRows, originalRows, before, current, added);
+    }
+
+    private static int bookieRows(SegmentBookieControlLog.RecoveryDependencies dependencies) {
+        return dependencies.ledgers().size() + dependencies.tombstones().size()
+                + dependencies.ledgers().stream()
+                        .mapToInt(ledger -> ledger.recoveryGrants().size() + ledger.terminalBoundaries().size()).sum();
+    }
+
+    private static SegmentBookieControlLog.ManifestBookieInspection inspectOnlineBookieRows(ManifestWireLayout layout,
+            ManifestSegmentStorage storage, ProfileManifestClosedReady.Receipt ready, int maximumRows, int totalRows)
+            throws Exception {
+        var guard = manifestField(storage, "bookieGuard", SegmentDataFileLock.class);
+        var files = manifestField(storage, "bookieFiles", SegmentOwnedFiles.class);
+        return SegmentBookieControlLog.inspectManifestBookie(layout.runtime(),
+                SegmentFileHeader.forBookie(layout.manifest()), layout.limits().controlLogBytes(),
+                new SecretKeySpec(bytes(32, 7), "AES"), VALIDATOR, guard, files, maximumRows,
+                new SegmentStorageInspector.RecoveryRows(totalRows), ready.admitted(), false);
+    }
+
+    private static void assertOnlineBookieRotationRowLimit(SegmentManifestResourceService active,
+            ManifestWireLayout layout, ManifestSegmentStorage storage, SegmentControlRotation.Root root, Path journal)
+            throws Exception {
+        var config = layout.runtime();
+        var owner = SegmentControlFormat.Owner.BOOKIE;
+        var paths = List.of(journal, config.directory().resolve("bookie-control"),
+                SegmentControlCheckpoint.path(config, owner, root.first().slot()),
+                SegmentControlCheckpoint.path(config, owner, root.second().slot()),
+                SegmentControlCheckpoint.superblock(config, root.first().slot()),
+                SegmentControlCheckpoint.superblock(config, root.second().slot()));
+        var before = new ArrayList<byte[]>(paths.size());
+        var inodes = new ArrayList<Object>(paths.size());
+        for (var path : paths) {
+            before.add(Files.readAllBytes(path));
+            inodes.add(Files.getAttribute(path, "unix:ino"));
+        }
+        var bookie = manifestField(storage, "bookie", SegmentBookieControlLog.class);
+        long cut = bookie.appliedThrough();
+        var io = new SegmentFileIo();
+        var rejection = assertThrows(IOException.class, () -> active.rotatePressuredBookie(Duration.ofSeconds(15), io));
+        assertEquals("Original Bookie cut recovery dependency observation exceeds its row limit",
+                rejection.getCause().getMessage());
+        var actual = SegmentControlRotation.publication(config, owner, root.second().slot(), null);
+        System.out.printf("UW_MANIFEST_ONLINE_BOOKIE_ROW_LIMIT free=%d physical=%d/%d cut=%d/%d"
+                        + " oldJournal=%b writes=%d accepting=%b%n",
+                layout.limits().controlLogBytes() - before.get(0).length, root.generation(), actual.generation(),
+                cut, bookie.appliedThrough(), Files.exists(journal), io.writes, storage.ownedStartupAllowsRequests());
+        assertEquals(0, io.writes);
+        assertEquals(cut, bookie.appliedThrough());
+        assertEquals(root, actual);
+        for (int i = 0; i < paths.size(); i++) {
+            Path path = paths.get(i);
+            assertEquals(path.toString(), inodes.get(i), Files.getAttribute(path, "unix:ino"));
+            assertArrayEquals(path.toString(), before.get(i), Files.readAllBytes(path));
+        }
+        assertFalse(Files.exists(SegmentControlRotation.path(config, owner, root.generation() + 1)));
     }
 
     private static void assertOnlineBookieRotationDrainsClose(SegmentManifestResourceService service,

@@ -886,11 +886,7 @@ final class SegmentBookieControlLog implements AutoCloseable {
                 current = log.recoveryDependencies(rows);
                 if (log.cutHistory != null) {
                     var historical = log.recoveredOriginalCut;
-                    long originalRows = historical.ledgers().size() + (long) historical.tombstones().size();
-                    for (var ledger : historical.ledgers()) {
-                        originalRows += ledger.recoveryGrants().size() + (long) ledger.terminalBoundaries().size();
-                    }
-                    rows.charge(originalRows, "Original Bookie cut");
+                    chargeOriginalCutRows(historical, rows);
                     return new ManifestBookieInspection(historical, current, log.cutHistory);
                 }
             } finally {
@@ -933,6 +929,15 @@ final class SegmentBookieControlLog implements AutoCloseable {
                 }
             }
         }
+    }
+
+    private static void chargeOriginalCutRows(RecoveryDependencies historical,
+            SegmentStorageInspector.RecoveryRows rows) throws IOException {
+        long originalRows = historical.ledgers().size() + (long) historical.tombstones().size();
+        for (var ledger : historical.ledgers()) {
+            originalRows += ledger.recoveryGrants().size() + (long) ledger.terminalBoundaries().size();
+        }
+        rows.charge(originalRows, "Original Bookie cut");
     }
 
     private RecoveryDependencies verifyOriginalCut(SegmentBookieCutHistory history) throws IOException {
@@ -2050,9 +2055,10 @@ final class SegmentBookieControlLog implements AutoCloseable {
             ManifestSegmentStorage.BookieHistoryRotation permit) throws IOException {
         Objects.requireNonNull(rotationIo, "rotationIo");
         var history = permit == null ? null : permit.history();
+        RecoveryDependencies originalCut = null;
         if (permit != null) {
             permit.live().check();
-            verifyOriginalCut(history);
+            originalCut = verifyOriginalCut(history);
         }
         SegmentControlRotation.InterruptedPrefix resume;
         synchronized (this) {
@@ -2077,6 +2083,12 @@ final class SegmentBookieControlLog implements AutoCloseable {
                 throw new IOException("Bookie rotation requires a quiescent writer and two commit slots");
             }
             if (history != null) {
+                if (reclamation != null) {
+                    // The online lease freezes the same two cuts charged by the final cold readback.
+                    var rows = new SegmentStorageInspector.RecoveryRows(historyRowLimit);
+                    recoveryDependencies(rows);
+                    chargeOriginalCutRows(originalCut, rows);
+                }
                 if (resume == null && (cutHistory == null ? !Objects.equals(publishedCheckpoint, history.base)
                         : !cutHistory.bytes().equals(history.bytes()))) {
                     throw new IOException("First Bookie image would replace the only recoverable original cut");
