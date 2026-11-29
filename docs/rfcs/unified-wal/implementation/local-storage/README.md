@@ -1232,7 +1232,7 @@ Arena 身份查询回归、原 Bookie 身份查询回归和显式 Arena 轮转�
 
 原 allocator 持久应用目的 grant 后，仍由原 shard 的 DATA driver 和 physical prefix 完成 COPY force。逐批重读两端并核对当前位置、grant、cut 与 digest，条件 MOVE 应用后才切换读源。全部搬迁完成后，所选成员刷新 native 定位并发布对应 owned shards 的 coverage。随后逐源重新证明并条件 FREE。回收结果使用实际成功释放的源块和新占的目的块计算，后续正常 SDK refill 才取得可复用空间。原禁续写下界仍适用于旧 grant。
 
-已持久 COPY、尚无 MOVE 的坐标仍读源。已有 MOVE 而未 FREE 时，已搬条目读当前 COPY，源仍占空间。健康冷启按持久控制与完整 DATA 重建索引，未被选中的 COPY 不发布为定位。MOVE 提交前的证明失败按已发生的分配和搬迁报告部分结果。不可确认的权威 I/O 沿原 owner 停止接收、撤销注册和真实终态排空。运行中的自动候选选择见[已接续 manifest 的 DATA 压力与自动搬迁](#已接续-manifest-的-data-压力与自动搬迁)。健康重启后自动接管未完成的搬迁仍待实现。
+已持久 COPY、尚无 MOVE 的坐标仍读源。已有 MOVE 而未 FREE 时，已搬条目读当前 COPY，源仍占空间。健康冷启按持久控制与完整 DATA 重建索引，未被选中的 COPY 不发布为定位。MOVE 提交前的证明失败按已发生的分配和搬迁报告部分结果。不可确认的权威 I/O 沿原 owner 停止接收、撤销注册和真实终态排空。运行中的自动候选选择，以及健康关盘后同一目的 grant 的自动续搬，见[已接续 manifest 的 DATA 压力与自动搬迁](#已接续-manifest-的-data-压力与自动搬迁)。
 
 真实三 Arena、四 DATA 夹具中，前台 refill 在两块活源和一块维护预留的布局上暂拒。单源返回 `NO_NET_GAIN`，日志与 DATA 无追加。两源搬迁实测 257 条、86 个 4 KiB COPY 批次，目的占 1 MiB，实际释放两源共 2 MiB。搬迁后整图用了 542/1024 行。实际 used end 留 170 个正常 ADD 页，填满后第 171 笔在同一 writer 复用文件 0 偏移 4096，新 allocation 5、generation 3。健康关盘后以同一额度冷启，将两台 survivor 下线，独立 SDK 从目标读回原、新 payload。
 
@@ -1261,6 +1261,10 @@ Arena 身份查询回归、原 Bookie 身份查询回归和显式 Arena 轮转�
 修复版无需新 SDK 或 G1 调用，在同一 writer epoch 6 继续到 shard 2。第二组以 allocation 7、generation 2 使用原孤立目的位置，实际搬迁两条活记录并释放两块源，净回收 1 MiB。真实 SDK 随后在原 Arena 和文件的偏移 2101248 取得 allocation 8、generation 2，同会话注册保持，目标读回两组活数据和新 payload。该 macOS APFS/JNI 定向用例通过，零失败、错误、跳过和重试。源码与回执位于 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-compaction-advance-parent-e9161725`。
 
 同一 Java 源码的近邻 reactor 通过三项真实 socket 用例，分别覆盖原自动搬迁成功、64 行拒绝仅尝试一次，以及整块 FREE 证明不完整时零搬迁。同一 reactor 的原单 Arena MOVE 后覆盖发布失败用例也通过。四项均零失败、错误、跳过和重试，Spotless 与 Checkstyle 通过。新夹具的结论限于同一活 writer 的窗口推进。
+
+同一 4 MiB 文件的健康关盘用例在 epoch 6 真实持久化两个 COPY 批次。物理序号为 513、514，各含三条，第一批 MOVE 已应用，两源均未 FREE。第二次 force 返回后在 MOVE 证明读取入口注入一次已知失败。正常 CLOSE 后，新 service 和 ZooKeeper 注册会话以同一 1024 行额度进入 epoch 7。由恢复索引确认首批从目的读、次批仍从源读，并从目标 listener 读回两处。满盘下一个正常 SDK ADD 触发 refill 空间压力，后续由原维护节拍执行。
+
+续搬沿用 allocation 4、generation 1。前两帧字节保持，第一笔新 COPY 从偏移 2109440、物理序号 515 开始，85 批补搬 254 条。首批 selector 保持，续搬期间新占空间为 0，两个源各释放 1 MiB。计入首次分配的目的块后，两次运行合计净回收 1 MiB。前台宽度和维护预留恢复后，SDK 在 entry 169 取得偏移 4096 的 allocation 5、generation 3。下线两台 survivor 后，由恢复目标读回旧记录和新 payload。该用例在基线生产源码上通过，范围为 macOS APFS/JNI、同盘、健康 CLOSE 和同 JVM 内的新 owner。源码与回执位于 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-compaction-cold-partial-parent-34a1d5f7`。
 
 ### 已接续 manifest 的终态索引坐标回收
 
