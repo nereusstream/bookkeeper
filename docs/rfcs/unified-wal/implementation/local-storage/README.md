@@ -1254,6 +1254,8 @@ Arena 身份查询回归、原 Bookie 身份查询回归和显式 Arena 轮转�
 
 最终源码的三项定向 socket 用例在 macOS APFS/JNI 同一 reactor 通过，零失败、错误、跳过及重试。Spotless 与 Checkstyle 通过。源码与回执位于 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-auto-compaction-parent-b894d705`。
 
+同一 Java 源码另跑近邻 reactor。原显式搬迁、邻居读排空后的整块 FREE、同 cut 证明重试、终态索引排空和共同 Bookie 自动轮转共五项真实 socket 用例通过。原单 Arena 全活扫描回归同时通过，近邻零失败、错误、跳过及重试。
+
 ### 已接续 manifest 的终态索引坐标回收
 
 正常 ADD 在组批前遇到 shard 的 occupied 上限时暂拒，并标记坐标压力。已发布的 adopted owner 在原维护节拍，根据已本地持久应用的 G1 DELETE 选择单个受压 Arena。临时 locator 数量、索引故障及普通资源暂忙不触发此清理。控制轮转优先，清理与 FREE 及轮转互斥。已有 DATA、相关读、native Put 和 owner 回调排空后，复用原执行票据和 Bookie 终态快照。只删与准确 terminal context 匹配的 RocksDB 行，删除成功后才由原 shard owner 归还其 occupied 坐标。操作结果和全部票据实际归还后恢复准入。
