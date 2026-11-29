@@ -163,6 +163,7 @@ import org.apache.bookkeeper.discover.profile.ProfileDeleteCoordinator;
 import org.apache.bookkeeper.discover.profile.ProfileDeleteDelivery;
 import org.apache.bookkeeper.discover.profile.ProfileDeletePhysicalReceipt;
 import org.apache.bookkeeper.discover.profile.ProfileDeleteRecord;
+import org.apache.bookkeeper.discover.profile.ProfileDeleteRetention;
 import org.apache.bookkeeper.discover.profile.ProfileInitialControlClient;
 import org.apache.bookkeeper.discover.profile.ProfileInitialLifecycleCoordinator;
 import org.apache.bookkeeper.discover.profile.ProfileInitialMetadataCoordinator;
@@ -8264,8 +8265,8 @@ public class SegmentProfileInitialSocketClientTest {
         }
     }
 
-    private String physicalReceiptPath(Fixture fixture, ProfileDeletePhysicalReceipt receipt) throws Exception {
-        String parent = "/socket-initial/2c/delete-targets";
+    private static String physicalReceiptPath(Fixture fixture, ProfileDeletePhysicalReceipt receipt) throws Exception {
+        String parent = "/socket-initial/" + Long.toHexString(receipt.event().ledger().ledgerId()) + "/delete-targets";
         String marker = "birth-" + java.util.HexFormat.of().formatHex(receipt.birthId());
         for (String child : fixture.zk.getChildren(parent, false)) {
             if (child.startsWith("physical-") && fixture.zk.getChildren(parent + "/" + child, false).contains(marker)) {
@@ -20072,16 +20073,16 @@ public class SegmentProfileInitialSocketClientTest {
             var required = provisionManifestPreflightRequirements(fixture, manifest, root,
                     2, 2, List.of(1, 2), 2);
             var source = required.source().sourceIdentity();
-            int peerEntries = advancesCompaction || audit == ManifestClosedAudit.OWNED_CHURN_COLD_ROWS
-                    ? 2048 : reused ? 1024 : 16;
+            boolean observeRetention = audit == ManifestClosedAudit.OWNED_CHURN_COLD_ROWS;
+            int peerEntries = advancesCompaction || observeRetention ? 2048 : reused ? 1024 : 16;
             // Two full old allocations plus one new foreground allocation must leave the maintenance reserve.
             long peerBytes = advancesCompaction ? 9L * 1024 * 1024
                     : audit.rotatesArenaOnline() || audit.reclaimsPressuredData()
                     ? 7L * 1024 * 1024
                     : audit.continuesWriter() && reused ? 5L * 1024 * 1024
                     : reused ? 4L * 1024 * 1024 : 0;
-            try (var second = publicProfileSingleArenaPeer(fixture, 1, peerEntries, peerBytes);
-                    var third = publicProfileSingleArenaPeer(fixture, 2, peerEntries, peerBytes);
+            try (var second = publicProfileSingleArenaPeer(fixture, 1, peerEntries, peerBytes, observeRetention);
+                    var third = publicProfileSingleArenaPeer(fixture, 2, peerEntries, peerBytes, observeRetention);
                     var sdk = sdk(fixture);
                     var mutationClient = admission ? new ManifestAdmissionZk(
                             fixture.cluster.getZooKeeperConnectString(), new ZooKeeperWatcherBase(10000, false),
@@ -22717,6 +22718,7 @@ public class SegmentProfileInitialSocketClientTest {
         var deletes = new ProfileDeleteCoordinator(fixture.reservations, metadata, fixture.cold);
         var target = new ProfileDeleteRecord.Target(manifest.bookieId().toString(), manifest.incarnation().value());
         ProfileDeleteRecord.Manifest deleted52 = null;
+        var retention = new ProfileDeleteRetention.Policy(1, UUID.randomUUID(), 60_000, 0, 60_000);
         var samples = new ArrayList<ChurnRecoveryCut>();
         samples.add(observeChurnRecoveryCut("initial", layout, storage, bookie, maximum));
         assertTrue(samples.get(0).total() <= maximum);
@@ -22760,6 +22762,10 @@ public class SegmentProfileInitialSocketClientTest {
                 }
                 samples.add(observeChurnRecoveryCut("CLOSE-" + ledger, layout, storage, bookie, maximum));
                 if (!last) {
+                    if (ledger == 52) {
+                        assertEquals(ZKProfileReservationStore.CreateStatus.APPLIED,
+                                fixture.reservations.publishDeleteRetentionPolicy(retention));
+                    }
                     var deleted = commitManifestColdDelete(deletes, sdk, ledger);
                     assertEquals(context, deleted.ledger());
                     long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
@@ -22782,6 +22788,7 @@ public class SegmentProfileInitialSocketClientTest {
         }
         assertNotNull(deleted52);
         assertChurnPhysicalDelete(fixture, registry, nativeState, sdk, deletes, target, deleted52, bookie, arena, true);
+        assertChurnRetentionBarrier(fixture, sdk, deletes, nativeState, target, deleted52, retention);
         var hot = manifestHotCoordinates(storage, contexts.get(0), anchor);
         assertTrue(hot.occupied() < hot.maximum());
         long physical = bookie.rotationCut().physicalGeneration();
@@ -22803,6 +22810,139 @@ public class SegmentProfileInitialSocketClientTest {
                 maximum, hot.occupied(), hot.maximum(), physical,
                 layout.limits().controlLogBytes() - Files.size(bookieJournal));
         return new ChurnResult(result, previous);
+    }
+
+    private static void assertChurnRetentionBarrier(Fixture fixture, BookKeeper sdk, ProfileDeleteCoordinator first,
+            ManifestSwitchNative nativeState, ProfileDeleteRecord.Target adopted,
+            ProfileDeleteRecord.Manifest deleted, ProfileDeleteRetention.Policy policy) throws Exception {
+        assertEquals(Set.copyOf(fixture.identities.stream().map(identity -> new ProfileDeleteRecord.Target(
+                identity.bookieId().toString(), identity.incarnation().value())).toList()),
+                Set.copyOf(deleted.targets()));
+        var original = nativeState.reservations().readPhysicalDeleteReceipt(nativeState.metadata(), deleted, adopted);
+        assertEquals(ZKProfileReservationStore.PhysicalReceiptStatus.FOUND, original.status());
+        String adoptedPath = physicalReceiptPath(fixture, original.receipt());
+        var adoptedStat = new Stat();
+        assertArrayEquals(original.receipt().encode(), fixture.zk.getData(adoptedPath, false, adoptedStat));
+        String barrierPath = "/socket-initial/" + Long.toHexString(deleted.ledger().ledgerId())
+                + "/delete-targets/retention-barrier";
+        assertChurnRetentionPending(first, sdk, deleted);
+        assertNull(fixture.zk.exists(barrierPath, false));
+
+        var watcher = new ZooKeeperWatcherBase(10000, false);
+        try (var client = new ZooKeeper(fixture.cluster.getZooKeeperConnectString(), 10000, watcher)) {
+            watcher.waitForConnection();
+            assertNotEquals(fixture.zk.getSessionId(), client.getSessionId());
+            var metadata = new ProfileLedgerMetadataStore(client, (AbstractZkLedgerManager) fixture.manager,
+                    ZooDefs.Ids.OPEN_ACL_UNSAFE, Duration.ofSeconds(5));
+            var store = new ZKProfileReservationStore(client, "/socket-initial", ZooDefs.Ids.OPEN_ACL_UNSAFE,
+                    Duration.ofSeconds(5));
+            var registry = new ZKProfileRegistrationStore(client, SOCKET_SERVICE_READINESS, ZooDefs.Ids.OPEN_ACL_UNSAFE,
+                    Duration.ofSeconds(5));
+            var adoptedPeer = registry.readPeer(adopted.bookie()).peer();
+            assertNotNull(adoptedPeer);
+            var fresh = new ProfileDeleteCoordinator(store, metadata, fixture.cold);
+            for (int peer = 1; peer < fixture.identities.size(); peer++) {
+                boolean last = peer == fixture.identities.size() - 1;
+                var identity = fixture.identities.get(peer);
+                var target = new ProfileDeleteRecord.Target(identity.bookieId().toString(),
+                        identity.incarnation().value());
+                assertEquals(ZKProfileReservationStore.PhysicalReceiptStatus.ABSENT,
+                        store.readPhysicalDeleteReceipt(metadata, deleted, target).status());
+                var delivery = store.readLedgerDeleteDelivery(metadata, deleted.ledger().ledgerId(), target);
+                assertEquals(ZKProfileReservationStore.DeliveryStatus.COMMITTED, delivery.status());
+                var deliveryRequest = delivery.event().deleteApply("ledger-profile");
+                var local = bookie(fixture.nodes.get(peer));
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                while (!local.hasAppliedDeleteEvent(deliveryRequest) && System.nanoTime() < deadline) {
+                    LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(5));
+                }
+                assertTrue(local.hasAppliedDeleteEvent(deliveryRequest));
+                var registered = registry.readPeer(target.bookie()).peer();
+                assertNotNull(registered);
+                var connection = ProfileInitialControlClient.connectRegistered(fixture.clientGroup, fixture.peerTls,
+                        registry, registered, fixture.cold, 2, Duration.ofSeconds(5));
+                try {
+                    var control = connection.completion().get(5, TimeUnit.SECONDS);
+                    assertTrue(control.hello().capabilities().contains(ProfilePhysicalDeleteCodec.CAPABILITY));
+                    var attempt = fresh.beginAwaitPhysicalDeletion(deleted, Map.of(target, control),
+                            sdk.getClientCtx(), 64, 8, Duration.ofSeconds(15));
+                    var result = attempt.result().get(20, TimeUnit.SECONDS);
+                    attempt.completion().get(5, TimeUnit.SECONDS);
+                    var observed = result.targets().get(target);
+                    assertEquals(target.bookie() + " physical delete: " + observed.reply(),
+                            ProfilePhysicalDeleteCodec.Outcome.REUSABLE, observed.outcome());
+                    assertEquals(last ? ProfileDeleteCoordinator.PhysicalStatus.DURABLY_REUSABLE_EVERY_TARGET
+                            : ProfileDeleteCoordinator.PhysicalStatus.PENDING, result.status());
+                    var receipt = store.readPhysicalDeleteReceipt(metadata, deleted, target);
+                    assertEquals(ZKProfileReservationStore.PhysicalReceiptStatus.FOUND, receipt.status());
+                    assertArrayEquals(delivery.event().encode(), receipt.receipt().event().encode());
+                    assertEquals(result.targets().get(target).reply(), receipt.receipt().reply());
+                    assertTrue(receipt.receipt().reply().freedAllocations() > 0);
+                    System.out.printf("UW_MANIFEST_RETENTION_PEER ledger=%d target=%s delivery=%d birth=%s"
+                                    + " freed=%d aggregate=%s%n", deleted.ledger().ledgerId(), target.bookie(),
+                            delivery.event().sequence(), HexFormat.of().formatHex(receipt.receipt().birthId()),
+                            receipt.receipt().reply().freedAllocations(), result.status());
+                } finally {
+                    connection.closeAsync().get(5, TimeUnit.SECONDS);
+                }
+                assertNull(client.exists(barrierPath, false));
+                if (!last) {
+                    assertChurnRetentionPending(fresh, sdk, deleted);
+                    assertNull(client.exists(barrierPath, false));
+                }
+            }
+            var begin = fresh.beginRetentionWindow(deleted, sdk.getClientCtx(), Duration.ofSeconds(5));
+            var valid = begin.result().get(5, TimeUnit.SECONDS);
+            begin.completion().get(5, TimeUnit.SECONDS);
+            assertEquals(ProfileDeleteCoordinator.RetentionWindowStatus.WAITING, valid.status());
+            var barrier = store.readDeleteRetentionBarrier(metadata, deleted);
+            assertEquals(ZKProfileReservationStore.RetentionBarrierStatus.BOUND, barrier.status());
+            assertEquals(valid.window().nativeCommit(), barrier.nativeCommit());
+            assertEquals(policy, barrier.barrier().retention().policy());
+            assertArrayEquals(valid.window().barrier().encode(), barrier.barrier().encode());
+            assertEquals(barrier.nativeCommit(), client.exists(barrierPath, false).getCzxid());
+            assertEquals(barrier.nativeCommit(), client.exists(
+                    barrierPath + "/birth-" + barrier.barrier().birthId(), false).getCzxid());
+
+            var sha256 = MessageDigest.getInstance("SHA-256");
+            var terminal = ByteBuffer.allocate(deleted.targets().size() * (Long.BYTES + 32));
+            long latest = 0;
+            for (var target : deleted.targets()) {
+                var receipt = store.readPhysicalDeleteReceipt(metadata, deleted, target);
+                assertEquals(ZKProfileReservationStore.PhysicalReceiptStatus.FOUND, receipt.status());
+                var row = new Stat();
+                String path = physicalReceiptPath(fixture, receipt.receipt());
+                byte[] bytes = client.getData(path, false, row);
+                assertArrayEquals(receipt.receipt().encode(), bytes);
+                String guard = path + "/birth-" + HexFormat.of().formatHex(receipt.receipt().birthId());
+                assertEquals(row.getCzxid(), client.exists(guard, false).getCzxid());
+                if (target.equals(adopted)) {
+                    assertArrayEquals(original.receipt().encode(), bytes);
+                    assertEquals(adoptedStat.getCzxid(), row.getCzxid());
+                }
+                terminal.putLong(row.getCzxid()).put(sha256.digest(bytes));
+                latest = Math.max(latest, row.getCzxid());
+            }
+            assertArrayEquals(sha256.digest(terminal.array()), barrier.barrier().terminalDigest());
+            assertEquals(latest, barrier.barrier().latestTerminalCommit());
+            assertTrue(barrier.nativeCommit() > latest);
+            assertArrayEquals(deleted.encode(), store.readLogicalDeletion(metadata, deleted.ledger().ledgerId(),
+                    deleted.seal().requestId()).manifest().encode());
+            assertEquals(adoptedPeer.publisherSession(), registry.readPeer(adopted.bookie()).peer().publisherSession());
+            System.out.printf("UW_MANIFEST_RETENTION_BOUND ledger=%d originalSession=%d freshSession=%d targets=%d"
+                            + " adoptedBirth=%s adoptedZxid=%d latestReceiptZxid=%d barrierZxid=%d%n",
+                    deleted.ledger().ledgerId(), fixture.zk.getSessionId(), client.getSessionId(),
+                    deleted.targets().size(), HexFormat.of().formatHex(original.receipt().birthId()),
+                    adoptedStat.getCzxid(), latest, barrier.nativeCommit());
+        }
+    }
+
+    private static void assertChurnRetentionPending(ProfileDeleteCoordinator coordinator, BookKeeper sdk,
+            ProfileDeleteRecord.Manifest deleted) throws Exception {
+        var begin = coordinator.beginRetentionWindow(deleted, sdk.getClientCtx(), Duration.ofSeconds(5));
+        assertEquals(ProfileDeleteCoordinator.RetentionWindowStatus.PENDING_TARGETS,
+                begin.result().get(5, TimeUnit.SECONDS).status());
+        begin.completion().get(5, TimeUnit.SECONDS);
     }
 
     private static void assertChurnPhysicalDelete(Fixture fixture, ZKProfileRegistrationStore registry,
@@ -28318,12 +28458,24 @@ public class SegmentProfileInitialSocketClientTest {
 
     private ServiceEpisode publicProfileSingleArenaPeer(Fixture fixture, int target, int indexedEntries,
             long minimumBytes) throws Exception {
+        return publicProfileSingleArenaPeer(fixture, target, indexedEntries, minimumBytes, false);
+    }
+
+    private ServiceEpisode publicProfileSingleArenaPeer(Fixture fixture, int target, int indexedEntries,
+            long minimumBytes, boolean observeRetention) throws Exception {
         var original = files(fixture.nodes.get(target)).config();
         long bytes = Math.max(original.bytesPerFile(), minimumBytes);
         var config = new IsolatedSegmentConfig(temporary.newFolder().toPath().resolve("sdk-single-arena"),
                 1, 1, 1, bytes, 4096, 1024, 16, "FILE_CHANNEL", "OFF", "SYSTEM", "PARK");
         var policy = servicePolicy(config, fixture.identities.get(target), 1);
         long workspace = indexedEntries == 16 ? 0 : serviceRestartHeadroom(config) + 4L * 1024 * 1024;
+        if (observeRetention) {
+            // Leave the normal compaction planning credit available to the survivor's existing UIC8 path.
+            long compaction = SegmentDataRecovery.compactionCapacity(config, indexedEntries,
+                    (Integer) serviceSettings(config).get("BufferBytes"));
+            workspace = Math.addExact(workspace, compaction);
+            System.out.printf("UW_MANIFEST_RETENTION_WORKSPACE target=%d compactionBytes=%d%n", target, compaction);
+        }
         return new ServiceEpisode(fixture, target, config, policy, policy.compatibility(),
                 new InetSocketAddress("127.0.0.1", 0), fixture.clientGroup, false, false, workspace, indexedEntries);
     }
