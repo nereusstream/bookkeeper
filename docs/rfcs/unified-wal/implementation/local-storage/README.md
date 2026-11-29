@@ -1266,6 +1266,8 @@ Arena 身份查询回归、原 Bookie 身份查询回归和显式 Arena 轮转�
 
 续搬沿用 allocation 4、generation 1。前两帧字节保持，第一笔新 COPY 从偏移 2109440、物理序号 515 开始，85 批补搬 254 条。首批 selector 保持，续搬期间新占空间为 0，两个源各释放 1 MiB。计入首次分配的目的块后，两次运行合计净回收 1 MiB。前台宽度和维护预留恢复后，SDK 在 entry 169 取得偏移 4096 的 allocation 5、generation 3。下线两台 survivor 后，由恢复目标读回旧记录和新 payload。该用例在基线生产源码上通过，范围为 macOS APFS/JNI、同盘、健康 CLOSE 和同 JVM 内的新 owner。源码与回执位于 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-compaction-cold-partial-parent-34a1d5f7`。
 
+定向用例与另一个 reactor 的两项近邻均通过，零失败、错误、跳过和重试。近邻覆盖原 manifest 无 MOVE 的孤立 COPY 冷读，以及原单 Arena 满盘健康重启后显式复用目标尾部。Spotless 与 Checkstyle 通过。
+
 ### 已接续 manifest 的终态索引坐标回收
 
 正常 ADD 在组批前遇到 shard 的 occupied 上限时暂拒，并标记坐标压力。已发布的 adopted owner 在原维护节拍，根据已本地持久应用的 G1 DELETE 选择单个受压 Arena。临时 locator 数量、索引故障及普通资源暂忙不触发此清理。控制轮转优先，清理与 FREE 及轮转互斥。已有 DATA、相关读、native Put 和 owner 回调排空后，复用原执行票据和 Bookie 终态快照。只删与准确 terminal context 匹配的 RocksDB 行，删除成功后才由原 shard owner 归还其 occupied 坐标。操作结果和全部票据实际归还后恢复准入。
