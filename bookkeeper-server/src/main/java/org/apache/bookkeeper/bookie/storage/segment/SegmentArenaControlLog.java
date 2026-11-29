@@ -1945,6 +1945,10 @@ final class SegmentArenaControlLog implements AutoCloseable {
                     throw new IOException("Arena quarantine notification is still in flight");
                 }
             }
+            if (protectedWriter != null && continuation != null) {
+                // The paused writer can outgrow its startup row bound. Reject before any checkpoint I/O.
+                chargeRecoveryRows(new SegmentStorageInspector.RecoveryRows(continuation.maximumRows()));
+            }
             if (authority != null && missing > 0) {
                 requireManifestRotationImageSpace(continuation != null, missing);
             }
