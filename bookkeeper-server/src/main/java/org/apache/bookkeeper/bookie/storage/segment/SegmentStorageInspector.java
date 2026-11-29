@@ -60,6 +60,12 @@ public final class SegmentStorageInspector {
         T observe(RecoveryDependencies dependencies) throws Exception;
     }
 
+    static final class RecoveryRowLimitException extends IOException {
+        RecoveryRowLimitException(String owner) {
+            super(owner + " recovery dependency observation exceeds its row limit");
+        }
+    }
+
     static final class RecoveryRows {
         private int remaining;
 
@@ -72,7 +78,7 @@ public final class SegmentStorageInspector {
 
         void charge(long rows, String owner) throws IOException {
             if (rows > remaining) {
-                throw new IOException(owner + " recovery dependency observation exceeds its row limit");
+                throw new RecoveryRowLimitException(owner);
             }
             remaining -= (int) rows;
         }

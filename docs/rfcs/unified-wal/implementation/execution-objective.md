@@ -122,7 +122,9 @@
 
 步骤 10 接通 [已接续 manifest 的 DATA 压力与整块回收](local-storage/README.md#已接续-manifest-的-data-压力与整块回收)。受压成员在邻居读仍在途时可以为一个同宽 extent 建立有界排空窗口。旧请求返回后由原 owner 完成证明并持久 FREE 全死 extent，随后正常 SDK 请求可用更高 generation 复用。预排空超时恢复邻居服务，近邻活块、原 writer 和健康冷启保留。
 
-步骤 10 接通 [已接续 manifest 的显式同 Arena 搬迁](local-storage/README.md#已接续-manifest-的显式同-arena-搬迁)。复用单 Arena 的 COPY、条件 MOVE、owned-shard coverage 与逐源 FREE，首写前核对净收益及整图恢复行数。实际成功回收后由原 writer 的正常 SDK refill 取得同宽新代。自动选组、部分搬迁自动接管及长期容量验收继续开放。
+步骤 10 接通 [已接续 manifest 的显式同 Arena 搬迁](local-storage/README.md#已接续-manifest-的显式同-arena-搬迁)。复用单 Arena 的 COPY、条件 MOVE、owned-shard coverage 与逐源 FREE，首写前核对净收益及整图恢复行数。实际成功回收后由原 writer 的正常 SDK refill 取得同宽新代。
+
+步骤 10 接通 [已接续 manifest 的 DATA 压力与自动搬迁](local-storage/README.md#已接续-manifest-的-data-压力与自动搬迁)。整块 FREE 正常扫尾后由原维护节拍选择一个同 stream 有界窗口并交接共用执行器，按实际前台 grant 能力结算。部分搬迁的重启自动接管及长期容量验收继续开放。
 
 步骤 10 接通 [已接续 manifest 的终态索引坐标回收](local-storage/README.md#已接续-manifest-的终态索引坐标回收)。受压 Arena 复用有期限的维护排空窗口，已有共同 Bookie 请求终结后交给原终态清理。原 G1 终态证明下归还 RocksDB 行和 owner occupied 坐标，按实际 shard 集合发布 coverage，并恢复现有 grant 上的 SDK 写入。长期容量验收继续开放。
 

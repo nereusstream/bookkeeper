@@ -1240,6 +1240,20 @@ Arena 身份查询回归、原 Bookie 身份查询回归和显式 Arena 轮转�
 
 最终 macOS APFS/JNI 同一 reactor 通过 5 项真实 socket 与 6 项原单 Arena 搬迁回归，零失败、错误、跳过和重试，Spotless 与 Checkstyle 通过。源码与回执位于 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-compaction-parent-d32c37ce`。
 
+### 已接续 manifest 的 DATA 压力与自动搬迁
+
+已发布的 adopted owner 通过原 G1 维护节拍处理仍未恢复的 DATA 容量压力。Bookie 和 Arena 轮转、终态索引清理与整块 FREE 保持优先。自动搬迁要求受压物理文件的整块扫描在当前 Arena 与 Bookie 切点正常走到末尾。容量诊断错误、控制门限拒绝、用完既有重试仍无法完成的 DATA 证明均不能提供这一资格。
+
+按原 shard→Arena 映射和 DATA 文件固定规则，每次选择一个同 stream 窗口，最多 16 个已应用的当前 grant。单一有界排空窗口内复查原候选、额度、期限及实际 owner。交接后在 storage gate 外启动原共用搬迁执行器。真实全量证明、正净收益、整图恢复行数和持久顺序沿用显式搬迁。成功后按所需宽度和维护预留再次判断前台是否可取得 grant，由正常 SDK refill 实际复用。
+
+明确的无净收益推进窗口。确定的恢复行数拒绝同时绑定所有成员的控制切点，共同 Bookie 和目标切点变化也可重新计量。同一稳定状态完成扫描后恢复邻居服务，普通维护节拍不会重复运行已判定窗口。未写入的暂忙或证明失败只留有限重试。持久部分结果按返回时的实际切点结算，本轮分配目的 grant 或随后回收这笔孤立目的地时不重启同一失败搬迁。真实不确定的 I/O 仍由原 owner 退休和排空。
+
+原 4 MiB 夹具在真实 refill 暂拒后释放 DATA pin，保留 G1 调度，无额外业务唤醒。父版在 15 秒观察窗口内没有自动搬迁。修复版整块扫描正常走完后只运行一次自动搬迁，实测 257 条、86 批 COPY、净回收 1 MiB。前台容量标记由维护流程清除，同一 writer 用尽目的尾部后在偏移 4096 取得 allocation 5、generation 3。健康关盘后下线两台 survivor，仅从冷启目标读回原、新 payload。
+
+固定 64 行实例在 Arena cut 18 只尝试一次，保持 DATA 与控制日志，随后的多个调度机会仍可服务邻居。对活源的实际定位读取注入两次失败时，整块扫描虽然走到物理末尾，证明仍不完整，自动搬迁启动次数为零。
+
+最终源码的三项定向 socket 用例在 macOS APFS/JNI 同一 reactor 通过，零失败、错误、跳过及重试。Spotless 与 Checkstyle 通过。源码与回执位于 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-auto-compaction-parent-b894d705`。
+
 ### 已接续 manifest 的终态索引坐标回收
 
 正常 ADD 在组批前遇到 shard 的 occupied 上限时暂拒，并标记坐标压力。已发布的 adopted owner 在原维护节拍，根据已本地持久应用的 G1 DELETE 选择单个受压 Arena。临时 locator 数量、索引故障及普通资源暂忙不触发此清理。控制轮转优先，清理与 FREE 及轮转互斥。已有 DATA、相关读、native Put 和 owner 回调排空后，复用原执行票据和 Bookie 终态快照。只删与准确 terminal context 匹配的 RocksDB 行，删除成功后才由原 shard owner 归还其 occupied 坐标。操作结果和全部票据实际归还后恢复准入。
