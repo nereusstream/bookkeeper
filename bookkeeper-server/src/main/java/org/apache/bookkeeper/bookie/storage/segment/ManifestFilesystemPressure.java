@@ -130,6 +130,7 @@ final class ManifestFilesystemPressure {
     private Map<Long, Band> bands = Map.of();
     private volatile Observation observation;
     private CompletableFuture<Void> flight = CompletableFuture.completedFuture(null);
+    private CompletableFuture<Void> terminal = flight;
     private ScheduledFuture<?> tick;
     private boolean retired;
 
@@ -179,6 +180,7 @@ final class ManifestFilesystemPressure {
     private void submit(long deadline) {
         var actual = new CompletableFuture<Void>();
         flight = actual;
+        terminal = actual.handle((ignored, failure) -> null);
         var bound = scope;
         try {
             cold.execute(() -> sample(bound, deadline, actual));
@@ -255,6 +257,6 @@ final class ManifestFilesystemPressure {
 
     /** The sampler result may fail; drain is interested in the actual cold operation returning. */
     synchronized CompletableFuture<Void> terminal() {
-        return flight.handle((ignored, failure) -> null);
+        return terminal;
     }
 }

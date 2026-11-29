@@ -1294,6 +1294,10 @@ Arena 身份查询回归、原 Bookie 身份查询回归和显式 Arena 轮转�
 
 当前已接续的 owned service 在发布前绑定本次打开的路径与设备，并从现有 cold executor 取得初次采样。按设备对 DATA、派生索引和所需控制根去重，按 shard 读取对应盘的状态。原 scheduler 只按 `diskCheckInterval` 提交一次有界 cold 工作。每个文件系统的使用率严格超过 `diskUsageThreshold` 才进入压力，之后严格低于 `diskUsageLwmThreshold` 才解除；`diskUsageWarnThreshold` 单独告警。文件系统查询失败、采样超期或状态过期时暂拒新的普通 DATA 坐标，已有压力状态保留到一次有效采样。停止服务后丢弃迟到结果，并等实际采样终结才释放原存储。新坐标的检查在重复和冲突处理后、普通组批前，已进入组批的写入以及实际恢复、读和维护继续沿原合同。此处实现使用率背压，RFC-0003 §13.1 的共享文件系统维护字节预留、并发 SST 和控制轮转峰值仍开放。
 
+独立的 256 MiB APFS 镜像再次运行三 Arena、四 DATA，配置警告线 85%、硬线 95%、恢复线 90% 和 100 ms 盘检周期。原 cold sampler 在 96.07% 进入压力。可用空间为 9,510,912 字节时，目标 socket 对新坐标返回 `TRANSIENT_UNAVAILABLE/NONE`，同时允许已有坐标点读和等价重复。DATA 摘要、grant 3/1、下一偏移 1056768、Bookie cut 19 和 Arena cuts [16, 15, 8] 均保持。另一个 SDK 客户端在压力中完成空 ledger 的正常 CLOSE，共同 cut 到 21，原注册不变。释放部分填充后，92.94% 时仍暂拒，相关控制及 DATA 保持。
+
+删除填充后，采样自动恢复同一注册下的准入。原 SDK writer 以 3/3/3 在同一 grant 完成 entry 1，目标读回原 payload，原偏移上出现序号 258 的完整 4096 字节帧。关停后正常注销，两种接收额度归零。临时探针与阈值及采样关停回归同一 reactor 共三项通过，零失败、错误、跳过和重试。关停回归在实际 cold 工作未返回时复用同一终态等待对象，并验证退休后的结果不能更新准入。镜像用例保留安全完成操作的空间，证据限于比例背压和该 APFS 布局。完整回执见 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-filesystem-pressure-parent-86a305dc`。
+
 #### 已接续 manifest 的目标物理删除回执
 
 已发布的 adopted owner 可独立协商 UIC8，G1 仍负责应用删除事件。查询经原 CONTROL 验权匹配已持久应用的准确事件及本地 tombstone。原维护排除和驱动预留保护共同 Bookie 与选中 Arena，派生索引按原终态清理及 coverage 合同推进。固定路由的 ledger ID 决定 shard 和唯一 Arena，shard 又决定 DATA 文件。恢复和写入验证同一放置规则，因此一次有界扫描可覆盖该 shard 的全部当前分配，并用该 Arena 的 cut 配合共同 Bookie cut 回报。扫描沿原分配身份和使用尾界验证实际记录，包括 COPY 和已复用位置的新代。超时或取消后，资源保留到实际操作终结。
