@@ -49,6 +49,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -589,6 +590,8 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
     private record LocalCuts(long bookie, List<ArenaCut> arenas, RollbackSafetyFacts rollback,
             ProfileControlRequest.DeleteBinding applied) { }
 
+    private record OnlineBookieHistory(RecoveryStartup startup, ManifestRecovery recovery, List<FileIdentity> paths) { }
+
     private static final Generation INITIAL_GENERATION = new Generation(1);
     private static final NativeFormats NATIVE_FORMATS = new NativeFormats(2, 1, List.of(1, 2), 2);
 
@@ -644,6 +647,8 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
     private IOException manifestWriterEndFailure;
     private boolean listenerBorrowed;
     private OwnedListener ownedListener;
+    private OnlineBookieHistory onlineBookieHistory;
+    private OnlineBookieRotation onlineBookieRotation;
     private PreflightEpisode startupPreflight;
     private SegmentManifestColdPublication coldPublication;
     private ZKProfileReservationStore.ManifestAdmissionMutation manifestAdmissionMutation;
@@ -2620,13 +2625,7 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
     }
 
     private static FileIdentity recoveryPathIdentity(Path path, boolean directory) throws IOException {
-        var attributes = Files.readAttributes(path, "unix:dev,ino,isDirectory,isRegularFile",
-                LinkOption.NOFOLLOW_LINKS);
-        if (!(Boolean) attributes.get(directory ? "isDirectory" : "isRegularFile")
-                || !path.equals(path.toRealPath())) {
-            throw new IOException("Manifest recovery path is no longer its canonical type: " + path);
-        }
-        return new FileIdentity((Long) attributes.get("dev"), (Long) attributes.get("ino"));
+        return SegmentOwnedFiles.pathIdentity(path, directory);
     }
 
     private void requireRecoveryObservationLive(long deadline) throws IOException, InterruptedException {
@@ -2844,17 +2843,22 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
                             () -> checkContinuationMaintenance(episode, checked, registry, paths));
                     var root = bookie.rotateManifestBookie(io, permit);
                     permit.live().check();
-                    var actual = inspectContinuationBookie(startup, checked.recovery(), false,
-                            new SegmentStorageInspector.RecoveryRows(startup.maximumRows()));
-                    requireOriginalSwitchBookie(checked.recovery().ready().admitted().admission(), paths,
-                            actual.original());
-                    if (actual.history() == null || actual.current().observedSequence() != root.through()
-                            || actual.current().physicalGeneration() != root.generation()
-                            || !actual.history().bytes().equals(checked.bookie().history().bytes())) {
-                        throw new IOException("Manifest Bookie rotation did not recover its root and history");
-                    }
+                    verifyContinuationBookieRotation(startup, checked.recovery(), paths, permit.history(), root);
                     return root;
                 });
+    }
+
+    private void verifyContinuationBookieRotation(RecoveryStartup startup, ManifestRecovery recovery,
+            List<FileIdentity> paths, SegmentBookieCutHistory history, SegmentControlRotation.Root root)
+            throws IOException {
+        var actual = inspectContinuationBookie(startup, recovery, false,
+                new SegmentStorageInspector.RecoveryRows(startup.maximumRows()));
+        requireOriginalSwitchBookie(recovery.ready().admitted().admission(), paths, actual.original());
+        if (actual.history() == null || actual.current().observedSequence() != root.through()
+                || actual.current().physicalGeneration() != root.generation()
+                || !actual.history().bytes().equals(history.bytes())) {
+            throw new IOException("Manifest Bookie rotation did not recover its root and history");
+        }
     }
 
     /** Explicit offline maintenance of one member, with the same locked native and local continuation proof. */
@@ -3018,6 +3022,238 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
                 validator, bookieGuard, bookieFiles, startup.maximumRows(), rows, recovery.ready().admitted(), retain);
     }
 
+    boolean rotatePressuredBookie(OwnedListener owner, SegmentManifestColdPublication publication,
+            Duration timeout, SegmentFileIo io) throws IOException, InterruptedException {
+        long deadline = SegmentClosedReconstruction.manifestClosedDeadline(timeout);
+        OnlineBookieRotation operation;
+        synchronized (gate) {
+            if (execution != null && execution.onOwnerThread()) {
+                throw new IllegalStateException("Online Bookie rotation requires an external thread");
+            }
+            if (!onlineBookieOwner(owner, publication) || onlineBookieHistory == null || onlineBookieRotation != null
+                    || freeing || !bookie.rotationRequired() || !bookie.quiescentForRotation()) {
+                return false;
+            }
+            for (int worker = 0; worker < settings.workers(); worker++) {
+                if (execution.owner(worker).hasPendingCommands()) {
+                    return false;
+                }
+            }
+            for (var member : members) {
+                if (!member.files.quiescentForControlRotation(member.arena)) {
+                    return false;
+                }
+            }
+            if (!controls.reserveMaintenance()) {
+                return false;
+            }
+            operation = new OnlineBookieRotation(owner, publication, onlineBookieHistory, deadline, io);
+            boolean submitted = false;
+            try {
+                for (var member : members) {
+                    if (!member.allocator.reserveMaintenance()) {
+                        return false;
+                    }
+                    operation.arenaReservations++;
+                }
+                onlineBookieRotation = operation;
+                submitted = execution.owner(0).submitControl(operation);
+                if (!submitted) {
+                    return false;
+                }
+            } finally {
+                if (!submitted) {
+                    operation.releaseReservations();
+                }
+            }
+        }
+        return operation.await();
+    }
+
+    private boolean onlineBookieOwner(OwnedListener owner, SegmentManifestColdPublication publication) {
+        return !stopping && owner != null && publication != null && ownedListener == owner
+                && coldPublication == publication && owner.listener.isListening()
+                && owner.admission.allows(manifest.bookieId().toString(), manifest.incarnation()) && isLive();
+    }
+
+    private final class OnlineBookieRotation implements SegmentOwnerLoop.Command {
+        private final OwnedListener owner;
+        private final SegmentManifestColdPublication publication;
+        private final OnlineBookieHistory history;
+        private final long deadline;
+        private final SegmentFileIo io;
+        private final CompletableFuture<Boolean> result = new CompletableFuture<>();
+        private final Runnable[] releaseData = new Runnable[members.size()];
+        private int arenaReservations;
+        private SegmentBookieControlLog.ReclamationLease lease;
+        private SegmentControlRotation.Root root;
+        private boolean authorityLost;
+        private boolean abandoned;
+
+        private OnlineBookieRotation(OwnedListener owner, SegmentManifestColdPublication publication,
+                OnlineBookieHistory history, long deadline, SegmentFileIo io) {
+            this.owner = owner;
+            this.publication = publication;
+            this.history = history;
+            this.deadline = deadline;
+            this.io = io;
+        }
+
+        @Override
+        public void run(SegmentOwnerLoop.Ticket ticket) {
+            execution.io().submitControl(ticket, this::rotate, this::finished);
+        }
+
+        private void rotate() throws IOException {
+            if (!bookie.quiescentForRotation()) {
+                return;
+            }
+            lease = bookie.protectReclamation(control, bookieIdentity);
+            for (int i = 0; i < members.size(); i++) {
+                var member = members.get(i);
+                releaseData[i] = member.files.pauseForBookieRotation(member.arena, bookie);
+                if (releaseData[i] == null) {
+                    return;
+                }
+            }
+            var permit = new BookieHistoryRotation(bookie, bookie.retainedManifestCut(), this::checkAuthority);
+            root = bookie.rotateManifestBookie(io, permit);
+            verifyContinuationBookieRotation(history.startup(), history.recovery(), history.paths(),
+                    permit.history(), root);
+            checkAuthority();
+        }
+
+        private void checkAuthority() throws IOException {
+            try {
+                requireLive();
+                var episode = startupPreflight;
+                var preflight = episode.preflight();
+                var head = episode.retained().nextProbe(deadline).readHead();
+                if (head.status() != ProfileControlStore.ReadStatus.FOUND
+                        || head.head().assignmentGeneration() != owner.admission.openedAssignmentGeneration()
+                        || !preflight.requirements.revalidateManifestSource(
+                                preflight.source, preflight.reservations, deadline)
+                        || !history.recovery().consumed().equals(preflight.reservations.readManifestWriterConsumption(
+                                history.recovery().ready(), deadline))) {
+                    throw new IOException("Online Bookie rotation lost its original native scope");
+                }
+                publication.requireOnlineRegistration(deadline);
+                if (!history.paths().equals(recoveryPathIdentities())) {
+                    throw new IOException("Online Bookie rotation lost its locked paths");
+                }
+                var nativeIo = new NativeIOImpl();
+                bookie.requireOwnedJournals(nativeIo);
+                for (var member : members) {
+                    if (!member.arena.permitsDataWriter(member.files)) {
+                        throw new IOException("Online Bookie rotation lost an original Arena writer");
+                    }
+                    member.arena.requireStartupRecovered(member.config, member.identity);
+                    member.arena.requireOwnedJournals(nativeIo);
+                    member.files.requireOwnedData(nativeIo);
+                    member.index.requireStartupRecovered(member.config, member.identity);
+                }
+                requireLive();
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                authorityLost = true;
+                throw new IOException("Online Bookie rotation authority check interrupted", interrupted);
+            } catch (IOException | RuntimeException failed) {
+                authorityLost = true;
+                throw failed;
+            }
+        }
+
+        private void requireLive() throws IOException {
+            synchronized (gate) {
+                if (abandoned || onlineBookieRotation != this || System.nanoTime() >= deadline
+                        || !onlineBookieOwner(owner, publication)) {
+                    throw new IOException("Online Bookie rotation no longer has its original live owner");
+                }
+            }
+        }
+
+        @Override
+        public void failed(Throwable failure) {
+            finished(failure);
+        }
+
+        private void finished(Throwable failure) {
+            execution.owner(0).requireOwner();
+            for (var release : releaseData) {
+                if (release != null) {
+                    release.run();
+                }
+            }
+            if (lease != null) {
+                lease.close();
+            }
+            boolean retire;
+            synchronized (gate) {
+                if (failure == null && (abandoned || System.nanoTime() >= deadline
+                        || !onlineBookieOwner(owner, publication))) {
+                    failure = new IOException("Online Bookie rotation retired before confirmation");
+                    authorityLost = true;
+                }
+                retire = failure != null && (authorityLost || root != null
+                        || !bookie.matchesScope(control, bookieIdentity));
+                if (retire) {
+                    accepting = false;
+                    execution.stopAdmission();
+                }
+                releaseReservations();
+                if (failure == null) {
+                    result.complete(root != null);
+                } else {
+                    result.completeExceptionally(failure);
+                }
+            }
+            if (retire) {
+                owner.service.stopReceiving();
+            }
+        }
+
+        private void releaseReservations() {
+            for (int i = 0; i < arenaReservations; i++) {
+                members.get(i).allocator.releaseMaintenance();
+            }
+            controls.releaseMaintenance();
+            if (onlineBookieRotation == this) {
+                onlineBookieRotation = null;
+            }
+        }
+
+        private boolean await() throws IOException, InterruptedException {
+            try {
+                try {
+                    return result.get(Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
+                } catch (TimeoutException expired) {
+                    if (abandon()) {
+                        throw new IOException("Online Bookie rotation did not confirm before its deadline", expired);
+                    }
+                    return result.get();
+                }
+            } catch (InterruptedException interrupted) {
+                abandon();
+                throw interrupted;
+            } catch (ExecutionException failed) {
+                throw new IOException("Online Bookie rotation failed", failed.getCause());
+            }
+        }
+
+        private boolean abandon() {
+            synchronized (gate) {
+                if (result.isDone()) {
+                    return false;
+                }
+                abandoned = true;
+                accepting = false;
+                execution.stopAdmission();
+            }
+            owner.service.stopReceiving();
+            return true;
+        }
+    }
+
     private void openContinuationBookie(RecoveryStartup startup, ContinuationInspection checked) throws IOException {
         bookie = SegmentBookieControlLog.openManifestWithHistory(control, bookieIdentity, limits.controlLogBytes(),
                 key, validator, new SegmentFileIo(), bookieGuard, bookieFiles, checked.recovery().ready().admitted(),
@@ -3094,6 +3330,9 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
         requireInstalledSwitch(observeSwitchPlacements(ready, checked.stages(), new HashSet<>(paths), nativeIo,
                 buffer, live, checked.continued()));
         requireContinuationCurrent(preflight, retained, recovery, registry, paths, deadline);
+        if (bookie.retainedManifestCut() != null) {
+            onlineBookieHistory = new OnlineBookieHistory(startup, recovery, List.copyOf(paths));
+        }
         return new PreflightEpisode(preflight, episode.metadata(), retained, deadline);
     }
 
@@ -3650,7 +3889,7 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
             String domain, int maxEvents, long deadline, BooleanSupplier live) {
         IsolatedSegmentStorage.DeleteReplayTarget local;
         synchronized (gate) {
-            if (ownedListener != original || startupPreflight != episode || !isLive()
+            if (ownedListener != original || startupPreflight != episode || onlineBookieRotation != null || !isLive()
                     || !original.admission.allows(bookieIdentity.bookieId().toString(), manifest.incarnation())) {
                 return new IsolatedSegmentStorage.DeleteCatchUpAttempt(
                         IsolatedSegmentStorage.DeleteCatchUpStatus.UNAVAILABLE, null,
@@ -3793,7 +4032,7 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
     }
 
     private boolean accepts(int shard) {
-        return isLive() && !freeing && !bookie.rotationRequired()
+        return isLive() && !freeing && onlineBookieRotation == null && !bookie.rotationRequired()
                 && !members.get(manifest.arenaForShard(shard)).arena.rotationRequired();
     }
 
@@ -3809,7 +4048,7 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
 
     private boolean controlAdmission() {
         synchronized (gate) {
-            return isLive();
+            return onlineBookieRotation == null && isLive();
         }
     }
 
@@ -3961,7 +4200,7 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
             IsolatedSegmentStorage.FreeRequest request) {
         synchronized (gate) {
             Member member = members.get(arena);
-            if (!isLive() || freeing || bookie.rotationRequired()
+            if (!isLive() || freeing || onlineBookieRotation != null || bookie.rotationRequired()
                     || member.arena.rotationRequired()) {
                 return false;
             }
@@ -4051,6 +4290,7 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
                     execution = null;
                     controls = null;
                     bookie = null;
+                    onlineBookieHistory = null;
                     bookieGuard = null;
                     for (Member member : members) {
                         member.files = null;

@@ -3255,6 +3255,11 @@ final class SegmentArenaControlLog implements AutoCloseable {
                 : SegmentControlRotation.path(config, SegmentControlFormat.Owner.ARENA, rotationRoot.generation());
     }
 
+    synchronized void requireOwnedJournals(NativeIOImpl nativeIo) throws IOException {
+        inspectionFiles.requireFileIdentity(originalChannel, config.directory().resolve("arena-control"), nativeIo);
+        inspectionFiles.requireFileIdentity(channel, manifestRestartJournal(), nativeIo);
+    }
+
     synchronized boolean manifestAccepting() {
         if (failed || closed || !sessionOpen || sessionOwner == null) {
             return false;

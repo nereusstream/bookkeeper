@@ -187,6 +187,11 @@ public final class ZKProfileEphemeralRegistrationStore implements EphemeralProfi
     /** Strict cold settlement only. The matching business admission stays pending. */
     public WritableRegistration reconcileManifestStartup(SegmentManifestColdPublication binding)
             throws InterruptedException, TimeoutException {
+        return writable(reconcileManifestRead(binding).envelope().projection());
+    }
+
+    private OwnedRead reconcileManifestRead(SegmentManifestColdPublication binding)
+            throws InterruptedException, TimeoutException {
         requireManifestBinding(binding);
         beginOperation();
         long deadline = manifestDeadline();
@@ -211,7 +216,25 @@ public final class ZKProfileEphemeralRegistrationStore implements EphemeralProfi
         binding.localProgress(deadline);
         requirePublishingSession();
         ZKProfileRegistrationStore.requireTime(deadline);
-        return writable(projection);
+        return observed;
+    }
+
+    /** Recheck the original online publication without requiring its cold local cut to remain current. */
+    public void requireLiveManifestRegistration(SegmentManifestColdPublication binding, Admission gate, long deadline) {
+        requireManifestBinding(binding);
+        beginOperation();
+        if (admission != gate || !gate.getAsBoolean()) {
+            throw new IllegalStateException("Original manifest registration is no longer open");
+        }
+        var observed = readOwned(bookieId, true, deadline, false).orElseThrow(
+                () -> new IllegalStateException("Original manifest writable registration is absent"));
+        var projection = observed.envelope().projection();
+        if (observed.birth() != gate.firstOpenedManifestBirth
+                || !writable(projection).equals(gate.firstOpenedRegistration)
+                || !projection.endpoint().equals(binding.input().profileEndpoint())
+                || !gate.getAsBoolean() || System.nanoTime() >= deadline) {
+            throw new IllegalStateException("Original manifest writable registration changed");
+        }
     }
 
     public boolean manifestMutationsDrained(SegmentManifestColdPublication binding) {
@@ -305,6 +328,7 @@ public final class ZKProfileEphemeralRegistrationStore implements EphemeralProfi
         private final AtomicInteger state = new AtomicInteger(); // 0 pending, 1 open, 2 permanently retired.
         private volatile WritableRegistration openedRegistration;
         private volatile WritableRegistration firstOpenedRegistration;
+        private volatile long firstOpenedManifestBirth;
         private volatile long openedAssignmentGeneration;
 
         private Admission(ZooKeeperWatcherBase watcherManager) {
@@ -418,7 +442,8 @@ public final class ZKProfileEphemeralRegistrationStore implements EphemeralProfi
                 throws InterruptedException, TimeoutException {
             requireManifestBinding(binding);
             binding.requireOwnedAdmission(this);
-            var confirmed = reconcileManifestStartup(binding);
+            var observed = reconcileManifestRead(binding);
+            var confirmed = writable(observed.envelope().projection());
             binding.requireOwnedAdmission(this);
             synchronized (firstOpenGate) {
                 if (!isPending()) {
@@ -429,6 +454,7 @@ public final class ZKProfileEphemeralRegistrationStore implements EphemeralProfi
                 openedAssignmentGeneration = 1;
                 openedRegistration = confirmed;
                 if (state.compareAndSet(0, 1) && getAsBoolean()) {
+                    firstOpenedManifestBirth = observed.birth();
                     firstOpenedRegistration = confirmed;
                     return true;
                 }
@@ -481,9 +507,13 @@ public final class ZKProfileEphemeralRegistrationStore implements EphemeralProfi
         return readOwned(bookieId, writable, deadline).map(OwnedRead::envelope);
     }
 
-    private record OwnedRead(Snapshot authority, Envelope envelope) { }
+    private record OwnedRead(Snapshot authority, Envelope envelope, long birth) { }
 
     private Optional<OwnedRead> readOwned(String bookieId, boolean writable, long deadline) {
+        return readOwned(bookieId, writable, deadline, true);
+    }
+
+    private Optional<OwnedRead> readOwned(String bookieId, boolean writable, long deadline, boolean startupChecks) {
         try {
             requireScope(bookieId);
             requireSession();
@@ -504,7 +534,7 @@ public final class ZKProfileEphemeralRegistrationStore implements EphemeralProfi
                 if (startupRequirements != null) {
                     startupRequirements.publicationChecks(startupObservation, authority.envelope().record(), deadline);
                 }
-                if (manifestStartup != null) {
+                if (startupChecks && manifestStartup != null) {
                     manifestChecks(authority.envelope().record(), deadline);
                 }
                 Envelope service = owned(node(authority.path() + "/service-info", deadline), bookieId);
@@ -516,7 +546,7 @@ public final class ZKProfileEphemeralRegistrationStore implements EphemeralProfi
             if (writable && retired) {
                 throw new IllegalStateException("Publisher was demoted during read");
             }
-            return Optional.of(new OwnedRead(authority, envelope));
+            return Optional.of(new OwnedRead(authority, envelope, node.stat().getCzxid()));
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
             throw new IllegalStateException("Interrupted registration read", interrupted);

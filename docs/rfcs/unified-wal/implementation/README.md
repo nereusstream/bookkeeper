@@ -271,7 +271,7 @@ DATA durable → hot locator → local result
 
 用户于 2026-10-28 冻结首版多 Arena 边界。固定 Arena/device 清单及显式 shard→Arena 映射纳入受保护 manifest。同一 storage incarnation 内的成员和映射固定，拓扑变更经新 incarnation bootstrap。已有显式 v2 身份、独立 Bookie 控制与 per-Arena DATA、control、index。
 
-[固定多 Arena 的统一本地 owner](local-storage/README.md#固定多-arena-的统一本地-owner) 接通一组全局 worker/I/O/input 和每 Arena 独立的分配、DATA、索引及恢复。整图预算在打开资源前检查，健康重开使用同一批持锁预检。受保护 FREE 限于本地能力。步骤 10 的长期压力、维护协同和共享 filesystem 预算仍待验收。
+[固定多 Arena 的统一本地 owner](local-storage/README.md#固定多-arena-的统一本地-owner) 接通一组全局 worker/I/O/input 和每 Arena 独立的分配、DATA、索引及恢复。整图预算在打开资源前检查，健康重开使用同一批持锁预检。受保护 FREE 限于本地能力。已采用且从 schema 3 冷启的图可[在线显式轮转共享 Bookie](local-storage/README.md#已接续共同-bookie-的在线显式轮转)，从原注册恢复 SDK 服务。步骤 10 的自动恢复、长期压力、维护协同和共享 filesystem 预算仍待验收。
 
 亲和性沿用B18的分离对照，worker数、batch、I/O、TLS范围、E/W/A和维护负载保持相同：
 

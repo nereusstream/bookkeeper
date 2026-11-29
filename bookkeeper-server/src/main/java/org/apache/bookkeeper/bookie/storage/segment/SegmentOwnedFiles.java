@@ -176,6 +176,21 @@ final class SegmentOwnedFiles {
         return owned.entry.fileIdentity(owned, nativeIo);
     }
 
+    void requireFileIdentity(FileChannel channel, Path path, NativeIO nativeIo) throws IOException {
+        if (!fileIdentity(channel, nativeIo).equals(pathIdentity(path, false))) {
+            throw new IOException("Owned descriptor differs from its current file: " + path);
+        }
+    }
+
+    static NativeIO.FileIdentity pathIdentity(Path path, boolean directory) throws IOException {
+        var attributes = Files.readAttributes(path, "unix:dev,ino,isDirectory,isRegularFile",
+                LinkOption.NOFOLLOW_LINKS);
+        if (!(Boolean) attributes.get(directory ? "isDirectory" : "isRegularFile") || !path.equals(path.toRealPath())) {
+            throw new IOException("Manifest recovery path is no longer its canonical type: " + path);
+        }
+        return new NativeIO.FileIdentity((Long) attributes.get("dev"), (Long) attributes.get("ino"));
+    }
+
     NativeIO.DirectoryFileSystem directoryFileSystem(FileChannel channel, NativeIO nativeIo) throws IOException {
         Channel owned = originalWrapper(channel, nativeIo);
         return owned.entry.directoryFileSystem(owned, nativeIo);

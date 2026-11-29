@@ -2,6 +2,8 @@
 
 2026-11-07 的实施入口为 [Unified WAL 实施会话](thread://01a1b602-1f60-7742-b241-93ad1c4ee260?hostId=local)，按用户指定使用 `gpt-6.1-sol` / `xhigh`，从 `f99be93f59` 及原工作区 WIP 接续。后续设计取舍和只读检查归 [Unified WAL 规划会话](thread://01a1b5ff-8d6e-7342-aa91-573846b31324?hostId=local)，按用户指定使用 `gpt-6-astra` / `xhigh`。此前规划结论继续适用，原实施会话和其他编码入口停用。
 
+2026-11-28 用户更新了当前配置。规划会话使用 `gpt-6.2-astra` / `xhigh` 负责设计取舍、自动决策和只读验收，原实施会话使用 `gpt-6.2-sol` / `xhigh` 负责源码、真实验证和文档交付。
+
 步骤 15 的离线镜像导入在原 DATA 排他锁内先检查 marker、外部 reference、manifest 摘要和预期 scope，来源无效时在可写控制 owner 和 DATA 恢复同步前拒绝。实际恢复仍复核控制 cut、实例清单、文件摘要和 marker。详见 [local-storage](local-storage/README.md#离线镜像来源预检)。
 
 步骤 15 已为显式新建的 G1 源 assignment 接入恢复接受下界。源出生事务创建零 revision，推进核验同一源的已提交删除坐标。首次 CLOSED 准入与推进按 floor 版本排序，空范围同样适用。已受理恢复凭同一镜像和原 revision 续接。同 head 版本的竞争反例与最终 35 项定向测试已归档，Spotless 和 Checkstyle 通过。旧 assignment 的升级、跨 assignment、旧目标终态和历史 GC 仍开放。详见 [profile-wire](profile-wire/README.md#g1-恢复接受下界)。
@@ -113,6 +115,8 @@
 步骤 12→14 接通 [完整健康 CLOSE 后的受控 owned 重启](local-storage/README.md#完整健康-close-后的受控-owned-重启)。全组认证原恢复历史后只开启新 epoch，沿正常 G1、索引、注册和 SDK 写读合同启动。健康关闭后以实际变化的 Bookie 控制与 DATA 冷启。
 
 步骤 8→14 接通 [已接续共同 Bookie 的离线轮转](local-storage/README.md#已接续共同-bookie-的离线轮转)。原 Bookie 已有物理轮转的图在回收旧活动日志后，两份新镜像各自重放原 cut 与当前控制。owned service 在轮转后经公开 SDK 继续写读。Arena 续接历史的轮转、运行期自动轮转和生产隔离仍待独立验收。
+
+步骤 10 接通 [已接续共同 Bookie 的在线显式轮转](local-storage/README.md#已接续共同-bookie-的在线显式轮转)。固定容量下，已从 schema 3 冷启的受控 owner 排空读写和共享控制，轮转后在原 listener 上恢复 SDK 服务及 G1 DELETE。Arena 在线维护、自动压力恢复和生产长期压力验收继续开放。
 
 步骤 14/16 补充公开 writer JVM 异常退出后的 OPEN 恢复验证。子进程经公开 SDK 确认 3/3/3 两条 DATA 后直接 `halt(23)`。三个原 Bookie 继续运行。新 ZK session、SDK、协调器与实际注册池从原 OPEN 状态恢复到 `CLOSED(1, 35)`，独立只读池通过公开 SDK 读回原字节并完成资源排空。最终五项定向回归通过。此证据限定于客户端进程退出，详见 [profile-wire](profile-wire/README.md#公开-writer-jvm-退出后的-open-账本恢复)。
 

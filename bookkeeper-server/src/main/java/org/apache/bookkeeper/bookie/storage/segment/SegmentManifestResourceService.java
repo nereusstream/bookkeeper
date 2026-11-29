@@ -172,6 +172,27 @@ public final class SegmentManifestResourceService implements AutoCloseable {
         }
     }
 
+    /**
+     * Explicitly rotate the pressured shared Bookie journal in an already serving recovered owner.
+     * A busy or ineligible owner returns false. An unconfirmed attempt retains its original resources until drained.
+     */
+    public boolean rotatePressuredBookie(Duration timeout) throws IOException, InterruptedException {
+        return rotatePressuredBookie(timeout, new SegmentFileIo());
+    }
+
+    boolean rotatePressuredBookie(Duration timeout, SegmentFileIo io) throws IOException, InterruptedException {
+        resources.requireExternalThread();
+        SegmentManifestOwnedService active;
+        synchronized (gate) {
+            requireLive();
+            if (!startupFinished || service == null) {
+                return false;
+            }
+            active = service;
+        }
+        return active.rotatePressuredBookie(timeout, io);
+    }
+
     private void retire() {
         retired = true;
         if (service == null) {

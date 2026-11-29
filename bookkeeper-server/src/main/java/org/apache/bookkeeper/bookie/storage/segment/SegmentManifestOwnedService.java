@@ -198,6 +198,21 @@ final class SegmentManifestOwnedService implements AutoCloseable {
         }
     }
 
+    boolean rotatePressuredBookie(Duration timeout, SegmentFileIo io) throws IOException, InterruptedException {
+        requireExternalThread();
+        ManifestSegmentStorage.OwnedListener listener;
+        SegmentManifestColdPublication original;
+        synchronized (gate) {
+            requireLive();
+            if (!startupFinished) {
+                return false;
+            }
+            listener = ownedListener;
+            original = publication;
+        }
+        return storage.rotatePressuredBookie(listener, original, timeout, io);
+    }
+
     private void requireLive() throws IOException {
         synchronized (gate) {
             if (retired) {

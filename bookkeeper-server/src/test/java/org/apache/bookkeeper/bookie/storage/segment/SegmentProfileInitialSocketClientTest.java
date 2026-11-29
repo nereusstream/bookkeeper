@@ -19804,13 +19804,19 @@ public class SegmentProfileInitialSocketClientTest {
         observeManifestNativeClosedCohort(ManifestClosedAudit.OWNED_ROTATION_CAPACITY);
     }
 
+    @Test
+    public void adoptedManifestRotatesPressuredBookieWithoutReplacingTheOwnedService() throws Exception {
+        observeManifestNativeClosedCohort(ManifestClosedAudit.OWNED_ONLINE_BOOKIE_ROTATION);
+    }
+
     private enum ManifestClosedAudit {
         OPEN, NATIVE, DATA, SOURCES, ADMISSION, ADMISSION_DELETE, ADMISSION_SOURCE, PREPARATION, PREPARATION_FORCE,
         READY, READY_SOURCE, SWITCH_PREFIX, SWITCH_DATA, SWITCH_RACE, SETTLE, SETTLE_ROTATE, SETTLE_ROTATE_REUSE,
         FIRST_OPEN_FACTS, FIRST_OPEN_WRITE, FIRST_OPEN_READ_OWNER,
         WRITER_CONSUME, WRITER_CONSUME_DELETE, WRITER_CONSUME_UNKNOWN,
         WRITER_BIND_REUSE, WRITER_BIND_RACE, WRITER_BIND_PARTIAL, OWNED_CONTINUATION, OWNED_CONTINUATION_PARTIAL,
-        OWNED_BOOKIE_ROTATION, OWNED_ARENA_ROTATION, OWNED_CROSS_JVM, OWNED_ROTATION_CAPACITY;
+        OWNED_BOOKIE_ROTATION, OWNED_ARENA_ROTATION, OWNED_CROSS_JVM, OWNED_ROTATION_CAPACITY,
+        OWNED_ONLINE_BOOKIE_ROTATION;
 
         boolean continuesWriter() {
             return this == OWNED_CONTINUATION || this == OWNED_CONTINUATION_PARTIAL || rotatesBookie();
@@ -19818,7 +19824,7 @@ public class SegmentProfileInitialSocketClientTest {
 
         boolean rotatesBookie() {
             return this == OWNED_BOOKIE_ROTATION || this == OWNED_ARENA_ROTATION || this == OWNED_CROSS_JVM
-                    || this == OWNED_ROTATION_CAPACITY;
+                    || this == OWNED_ROTATION_CAPACITY || this == OWNED_ONLINE_BOOKIE_ROTATION;
         }
 
         boolean usesReusedTailFixtures() {
@@ -19871,8 +19877,10 @@ public class SegmentProfileInitialSocketClientTest {
             long secondFileBytes = (audit.rotatesBookie() ? 4L : 3L) * 1024 * 1024;
             var standard = physicalAudit ? replaceWithManifest(fixture, 0, 2, secondFileBytes, true)
                     : replaceWithManifest(fixture, 0);
-            var layout = reused ? manifestReuseLayout(standard, audit == ManifestClosedAudit.OWNED_ROTATION_CAPACITY
-                    ? 32768 : standard.limits().controlLogBytes()) : standard;
+            boolean tight = audit == ManifestClosedAudit.OWNED_ROTATION_CAPACITY
+                    || audit == ManifestClosedAudit.OWNED_ONLINE_BOOKIE_ROTATION;
+            var layout = reused ? manifestReuseLayout(standard, tight ? 32768 : standard.limits().controlLogBytes())
+                    : standard;
             var manifest = layout.manifest();
             String bookie = manifest.bookieId().toString();
             try (var created = layout.owner(manifestWireBudget(layout.capacity()))) {
@@ -20089,7 +20097,8 @@ public class SegmentProfileInitialSocketClientTest {
                 assertNull(registry.readPeer(bookie).peer());
                 for (int i = 0; i < paths.size(); i++) {
                     if ((audit == ManifestClosedAudit.OWNED_BOOKIE_ROTATION
-                            || audit == ManifestClosedAudit.OWNED_ARENA_ROTATION) && i == paths.size() - 1) {
+                            || audit == ManifestClosedAudit.OWNED_ARENA_ROTATION
+                            || audit == ManifestClosedAudit.OWNED_ONLINE_BOOKIE_ROTATION) && i == paths.size() - 1) {
                         var deleted = readPublicProfileMetadata(fixture, paths.get(i));
                         assertEquals(nativeBefore.get(i).birthZxid(), deleted.birthZxid());
                         assertTrue(deleted.version() > nativeBefore.get(i).version());
@@ -20827,7 +20836,12 @@ public class SegmentProfileInitialSocketClientTest {
             assertThrows(IOException.class, ordinary::restart);
         }
         assertEquals(closedFiles, manifestTreeDigests(layout));
-        if (audit == ManifestClosedAudit.OWNED_ROTATION_CAPACITY) {
+        if (audit == ManifestClosedAudit.OWNED_ONLINE_BOOKIE_ROTATION) {
+            var root = rotateManifestControl(layout, firstOpen, nativeState, recovery,
+                    SegmentControlFormat.Owner.BOOKIE, ordinal, new SegmentFileIo());
+            assertOnlineManifestBookieRotation(fixture, layout, firstOpen, requirementsRoot, ready, nativeState,
+                    recovery, sdk, pool, registry, second, third, address, request, payload, root);
+        } else if (audit == ManifestClosedAudit.OWNED_ROTATION_CAPACITY) {
             assertManifestRotationAtCapacity(fixture, layout, firstOpen, requirementsRoot, ready, nativeState,
                     recovery, address, ordinal, journals.get(ordinal), cuts.get(ordinal).physicalGeneration());
             assertColdManifestContinuation(fixture, layout, firstOpen, requirementsRoot, recovery, address,
@@ -20905,10 +20919,29 @@ public class SegmentProfileInitialSocketClientTest {
             remaining -= batch;
         }
 
+        fillManifestBookieReserve(storage, layout, request, bookieGeneration, null);
+    }
+
+    private static ProtectedProfileStateStore.Transition fillManifestBookieReserve(ManifestSegmentStorage storage,
+            ManifestWireLayout layout, ProfileCreateRequest request, long bookieGeneration,
+            SegmentBookieControlDriver driver) throws Exception {
+        long limit = layout.limits().controlLogBytes();
         var bookie = manifestField(storage, "bookie", SegmentBookieControlLog.class);
         var owner = SegmentControlFormat.Owner.BOOKIE;
         Path journal = SegmentControlRotation.path(layout.runtime(), owner, bookieGeneration);
         var frames = ByteBuffer.wrap(Files.readAllBytes(journal));
+        var candidates = new ArrayList<ByteBuffer>();
+        var root = SegmentControlRotation.publication(layout.runtime(), owner, 0, null);
+        if (root != null && root.generation() == bookieGeneration) {
+            var image = SegmentControlCheckpoint.read(layout.runtime(), SegmentFileHeader.forBookie(layout.manifest()),
+                    owner, root.second(), limit);
+            image.operations().stream().map(SegmentControlCheckpoint.ImageRecord::record).forEach(candidates::add);
+        }
+        for (int offset = (int) SegmentControlRotation.FIRST_RECORD; offset < frames.limit();) {
+            int length = frames.getInt(offset + 20);
+            candidates.add(frames.slice(offset, length));
+            offset += length;
+        }
         var readyOp = ByteBuffer.wrap(request.readyOperationId());
         UUID activateId = new UUID(readyOp.getLong(), readyOp.getLong());
         var installOp = ByteBuffer.wrap(request.reservation().installs().get(0).operationId());
@@ -20917,10 +20950,8 @@ public class SegmentProfileInitialSocketClientTest {
         decoder.setAccessible(true);
         var transitions = new ArrayList<ProtectedProfileStateStore.Transition>();
         var lengths = new ArrayList<Integer>();
-        for (int offset = (int) SegmentControlRotation.FIRST_RECORD; offset < frames.limit();) {
-            int length = frames.getInt(offset + 20);
-            var record = frames.slice(offset, length);
-            var parsed = SegmentControlParser.parse(record, owner, new Generation(bookieGeneration),
+        for (var record : candidates) {
+            var parsed = SegmentControlParser.parse(record, owner, new Generation(record.getLong(72)),
                     record.getLong(24));
             boolean install = parsed.type() == SegmentControlFormat.Type.INSTALL
                     && parsed.operationId().equals(installId);
@@ -20936,9 +20967,8 @@ public class SegmentProfileInitialSocketClientTest {
                 transitions.add(new ProtectedProfileStateStore.Transition(command, new CommittedProfileAuthority(scope,
                         state, EngineProfile.SEGMENT_WAL_ENGINE, scope.authorityGeneration(), true),
                         install ? ProfileDescriptorCodec.decode(request.descriptor(), VALIDATOR) : null));
-                lengths.add(length);
+                lengths.add(record.remaining());
             }
-            offset += length;
         }
         assertEquals(2, transitions.size());
         long available = limit - Files.size(journal) - 416;
@@ -20952,16 +20982,151 @@ public class SegmentProfileInitialSocketClientTest {
                     while (records > 0) {
                         int batch = Math.min(records, layout.runtime().maxPendingEntries());
                         var repeated = java.util.Collections.nCopies(batch, transitions.get(i));
-                        for (var result : bookie.submitBatch(repeated)) {
+                        var results = driver == null ? bookie.submitBatch(repeated)
+                                : submitManifestBookieControls(driver, repeated);
+                        for (var result : results) {
                             assertEquals(SegmentBookieControlLog.Status.ALREADY_DURABLE, result.status());
                         }
                         records -= batch;
                     }
                 }
-                return;
+                return transitions.get(0);
             }
         }
         throw new AssertionError("Actual Bookie record sizes cannot reach the reserve: " + lengths + ", " + available);
+    }
+
+    private static List<SegmentBookieControlLog.Result> submitManifestBookieControls(SegmentBookieControlDriver driver,
+            List<ProtectedProfileStateStore.Transition> batch) throws Exception {
+        var completion = new CompletableFuture<List<SegmentBookieControlLog.Result>>();
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (!driver.submitBatch(batch, (results, failure) -> {
+            if (failure == null) {
+                completion.complete(results);
+            } else {
+                completion.completeExceptionally(failure);
+            }
+        })) {
+            assertTrue("Manifest control driver did not accept the batch", System.nanoTime() < deadline);
+            LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(1));
+        }
+        return completion.get(Math.max(1, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
+    }
+
+    private void assertOnlineManifestBookieRotation(Fixture fixture, ManifestWireLayout layout,
+            ManifestFirstOpenFixture firstOpen, String requirementsRoot, ProfileManifestClosedReady.Receipt ready,
+            ManifestSwitchNative nativeState, ManifestSegmentStorage.RecoveryStartup recovery, BookKeeper sdk,
+            ProfileRecoveryPeerPool pool, ZKProfileRegistrationStore registry, ServiceEpisode second,
+            ServiceEpisode third, InetSocketAddress address, ProfileCreateRequest request, byte[] payload,
+            SegmentControlRotation.Root original) throws Exception {
+        var manifest = layout.manifest();
+        String bookieId = manifest.bookieId().toString();
+        var consumed = nativeState.reservations().readManifestWriterConsumption(ready,
+                System.nanoTime() + TimeUnit.SECONDS.toNanos(5));
+        assertNotNull(consumed);
+        try (var active = configuredManifestContinuation(fixture, layout, requirementsRoot, firstOpen.policy(),
+                recovery, address, 4)) {
+            assertEquals(address, active.start());
+            long session = manifestContinuationSession(active);
+            assertRegisteredManifest(registry, bookieId, address, 4, session);
+            var storage = manifestField(active, "storage", ManifestSegmentStorage.class);
+            var bookie = manifestField(storage, "bookie", SegmentBookieControlLog.class);
+            assertNotNull(bookie.retainedManifestCut());
+            assertFalse(active.rotatePressuredBookie(Duration.ofSeconds(5)));
+            var epochs = new long[manifest.arenas().size()];
+            var oldGrantAppendable = new boolean[epochs.length];
+            for (int i = 0; i < epochs.length; i++) {
+                var arena = manifestMember(storage, i, "arena", SegmentArenaControlLog.class);
+                epochs[i] = arena.dataSessionEpoch();
+                oldGrantAppendable[i] =
+                        arena.permitsAllocationAppend(ready.admitted().admission().arenas().get(i).control().cut());
+                if (i < 2) {
+                    assertFalse(oldGrantAppendable[i]);
+                }
+            }
+            // Re-apply canonical durable INSTALL/ACTIVATE via the real CONTROL driver, then try a real G1 DELETE.
+            fillManifestBookieReserve(storage, layout, request, original.generation(), storage.controls());
+            var oldJournal = SegmentControlRotation.path(layout.runtime(), SegmentControlFormat.Owner.BOOKIE,
+                    original.generation());
+            long free = layout.limits().controlLogBytes() - Files.size(oldJournal);
+            assertTrue("Physical Bookie rotation reserve: " + free, free >= 416 && free < 624);
+            long cut = bookie.appliedThrough();
+            var cursor = bookie.deleteAppliedCursor();
+            firstOpen.deleteEmpty().call();
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+            while (!bookie.rotationRequired() && System.nanoTime() < deadline) {
+                LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(1));
+            }
+            assertTrue("Real retained G1 DELETE must hit writable capacity", bookie.rotationRequired());
+            assertEquals(cursor, bookie.deleteAppliedCursor());
+            assertEquals(cut, bookie.appliedThrough());
+            assertRegisteredManifest(registry, bookieId, address, 4, session);
+            var incarnation = manifest.incarnation().value();
+            try (var direct = ProfileNormalDataClient.connect(fixture.clientGroup, fixture.peerTls, address,
+                    "apache.bookkeeper.org", bookieId, incarnation, 2, 1060, Duration.ofSeconds(5))
+                    .get(5, TimeUnit.SECONDS)) {
+                var refused = direct.readEntry(publicProfileCreateContext(request), 0).get(5, TimeUnit.SECONDS);
+                assertEquals(ProfileStatus.StatusClass.TRANSIENT_UNAVAILABLE, refused.status().statusClass());
+            }
+            var data = manifestDataDigests(layout);
+            var files = manifestMember(storage, 0, "files", IsolatedSegmentFiles.class);
+            var io = new SegmentFileIo();
+            try (var pin = files.pinDataRead()) {
+                assertFalse(active.rotatePressuredBookie(Duration.ofSeconds(5), io));
+                assertEquals(0, io.writes);
+                assertEquals(original, SegmentControlRotation.publication(layout.runtime(),
+                        SegmentControlFormat.Owner.BOOKIE, original.second().slot(), null));
+            }
+            assertTrue(active.rotatePressuredBookie(Duration.ofSeconds(15)));
+            var rotated = SegmentControlRotation.publication(layout.runtime(), SegmentControlFormat.Owner.BOOKIE,
+                    original.second().slot(), null);
+            assertEquals(original.generation() + 1, rotated.generation());
+            assertEquals(cut + 2, rotated.through());
+            assertFalse(bookie.rotationRequired());
+            assertFalse(Files.exists(oldJournal));
+            var deleted = fixture.retainedReadContexts.stream().filter(context -> context.ledgerId() == 46)
+                    .findFirst().orElseThrow();
+            deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+            while (!bookie.hasTerminalTombstone(deleted) && System.nanoTime() < deadline) {
+                LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(1));
+            }
+            assertTrue(bookie.hasTerminalTombstone(deleted));
+            assertTrue(bookie.appliedThrough() > rotated.through());
+            assertNotEquals(cursor, bookie.deleteAppliedCursor());
+            assertEquals(session, manifestContinuationSession(active));
+            assertRegisteredManifest(registry, bookieId, address, 4, session);
+            System.out.printf("UW_MANIFEST_ONLINE_BOOKIE limit=%d free=%d old=%d new=%d session=%d root=%d delete=%d%n",
+                    layout.limits().controlLogBytes(), free, original.generation(), rotated.generation(), session,
+                    rotated.through(), bookie.appliedThrough());
+            assertEquals(data, manifestDataDigests(layout));
+            for (int i = 0; i < epochs.length; i++) {
+                var arena = manifestMember(storage, i, "arena", SegmentArenaControlLog.class);
+                assertEquals(epochs[i], arena.dataSessionEpoch());
+                assertEquals(oldGrantAppendable[i],
+                        arena.permitsAllocationAppend(ready.admitted().admission().arenas().get(i).control().cut()));
+            }
+            var postRotation = publicCreateRequest(fixture, 50);
+            var scoped = new HashSet<>(fixture.retainedReadContexts);
+            var context = publicProfileCreateContext(postRotation);
+            scoped.add(context);
+            fixture.retainedReadContexts = Set.copyOf(scoped);
+            byte[] postPayload = bytes(33, 50);
+            writeClosedPublicProfileLedger(sdk, postRotation, postPayload);
+            assertOwnedManifestRoute(storage, layout, context, 0);
+            second.service.close();
+            third.service.close();
+            for (int survivor = 1; survivor < 3; survivor++) {
+                assertNull(registry.readPeer(fixture.identities.get(survivor).bookieId().toString()).peer());
+            }
+            assertPublicProfilePayload(sdk, fixture, 44, bytes(900, 7));
+            assertPublicProfilePayload(sdk, fixture, 45, bytes(900, 7));
+            assertPublicProfilePayload(sdk, fixture, publicProfileCreateContext(request).ledgerId(), payload);
+            assertPublicProfilePayload(sdk, fixture, context.ledgerId(), postPayload);
+            assertPublicProfilePoolDrained(pool);
+            assertEquals(consumed, nativeState.reservations().readManifestWriterConsumption(ready,
+                    System.nanoTime() + TimeUnit.SECONDS.toNanos(5)));
+        }
+        assertNull(registry.readPeer(bookieId).peer());
     }
 
     private void assertManifestRotationAtCapacity(Fixture fixture, ManifestWireLayout layout,

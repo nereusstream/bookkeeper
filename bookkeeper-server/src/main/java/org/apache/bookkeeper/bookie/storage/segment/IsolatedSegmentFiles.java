@@ -63,7 +63,8 @@ final class IsolatedSegmentFiles implements AutoCloseable {
 
         void claim(SegmentArenaControlLog log) throws IOException {
             synchronized (owner) {
-                if (log != authority || finished || claims == members || owner.reclamation != this) {
+                if (bookieLease == null || log != authority || finished
+                        || claims == members || owner.reclamation != this) {
                     throw new IOException("FREE protection is unavailable or already submitted");
                 }
                 claimed = true;
@@ -108,7 +109,7 @@ final class IsolatedSegmentFiles implements AutoCloseable {
                 owner.failed[file] |= uncertain;
                 release = (claims == 0 || memberClaimed && ++completions == claims) && markFinished(false);
             }
-            if (release) {
+            if (release && bookieLease != null) {
                 bookieLease.close();
             }
         }
@@ -232,7 +233,7 @@ final class IsolatedSegmentFiles implements AutoCloseable {
                 }
                 release = markFinished(false);
             }
-            if (release) {
+            if (release && bookieLease != null) {
                 bookieLease.close();
             }
         }
@@ -1086,6 +1087,27 @@ final class IsolatedSegmentFiles implements AutoCloseable {
         }
         reclamation = new ReclamationGuard(this, authority, file, bookieLease);
         return reclamation;
+    }
+
+    /** Pause this entire DATA member. The caller owns the independent shared Bookie lease. */
+    synchronized Runnable pauseForBookieRotation(SegmentArenaControlLog arena, SegmentBookieControlLog bookie)
+            throws IOException {
+        if (activeIo != 0 || pendingReservations != 0 || reclamation != null) {
+            return null;
+        }
+        requireStartupRecovered(config, identity, arena, bookie);
+        if (!writerLock.lock().isValid()) {
+            throw new IOException("Manifest DATA writer lost its guard");
+        }
+        var guard = new ReclamationGuard(this, arena, 0, null);
+        reclamation = guard;
+        return guard::close;
+    }
+
+    synchronized void requireOwnedData(NativeIOImpl nativeIo) throws IOException {
+        for (int file = 0; file < data.size(); file++) {
+            ownedFiles.requireFileIdentity(data.get(file), dataPath(config, file), nativeIo);
+        }
     }
 
     /** Diagnostic only; the actual guard is acquired again in CONTROL I/O before rotation. */

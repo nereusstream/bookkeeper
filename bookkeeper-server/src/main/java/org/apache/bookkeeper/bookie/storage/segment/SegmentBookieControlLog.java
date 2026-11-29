@@ -1371,6 +1371,15 @@ final class SegmentBookieControlLog implements AutoCloseable {
         access.requireObservedFile(activeJournal(), ownedFiles.fileIdentity(channel, new NativeIOImpl()));
     }
 
+    synchronized SegmentBookieCutHistory retainedManifestCut() {
+        return cutHistory;
+    }
+
+    synchronized void requireOwnedJournals(NativeIOImpl nativeIo) throws IOException {
+        ownedFiles.requireFileIdentity(originalChannel, config.directory().resolve("bookie-control"), nativeIo);
+        ownedFiles.requireFileIdentity(channel, activeJournal(), nativeIo);
+    }
+
     static SegmentBookieControlLog openManifestWhileLocked(IsolatedSegmentConfig config, SegmentFileHeader identity,
             long maxLogBytes, SecretKey key, ProfileDescriptorValidator validator, SegmentFileIo io,
             SegmentDataFileLock guard, SegmentOwnedFiles files) throws IOException {

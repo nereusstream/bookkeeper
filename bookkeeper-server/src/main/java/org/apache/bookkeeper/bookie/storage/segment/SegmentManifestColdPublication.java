@@ -214,6 +214,17 @@ public final class SegmentManifestColdPublication {
         return owner.followOwnedG1(pending, episode, domain, maxEvents, probeDeadline, live);
     }
 
+    void requireOnlineRegistration(long operationDeadline) throws IOException {
+        if (retired || pending == null || !pending.listener.isListening()) {
+            throw new IOException("Original manifest listener is no longer serving");
+        }
+        try {
+            publisher.requireLiveManifestRegistration(this, admission, operationDeadline);
+        } catch (IllegalStateException unavailable) {
+            throw new IOException("Original online manifest registration is unavailable", unavailable);
+        }
+    }
+
     private void demoteAfterFailure(Throwable failure) {
         try {
             demote();

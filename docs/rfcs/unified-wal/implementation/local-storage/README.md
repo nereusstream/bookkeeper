@@ -1130,6 +1130,16 @@ Bookie 在原历史切点与当前末尾分别重放。Arena 在读到原健康 
 
 主体的两项 socket、四项 Bookie 与 47 项 Arena 回归全部通过。加入物理起点检查后，独立重跑 32 KiB 全图和小日志用例，各一项通过，零失败、错误、跳过与重试。Spotless 与 Checkstyle 通过。回执位于 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-rotation-resume-parent-c1316e79`。
 
+### 已接续共同 Bookie 的在线显式轮转
+
+`SegmentManifestResourceService.rotatePressuredBookie` 由已经注册服务、从持久 schema 3 镜像冷验原 cut 的同一个 owner 显式调用。它在同一 gate 预留共享 Bookie 和各 Arena allocator 的维护席位，沿原 owner(0) 提交一项 CONTROL。一个共享 Bookie lease 排除控制和数据准入，各成员的 DATA 暂停分别持有到真实回调终结。未排空的请求、refill、FREE、DATA I/O 或读 pin 可使调用返回暂不可用。首写前包括实际 descriptor、七把原锁、原生恢复链、原注册出生和 session、commissioned source 与同一 retained G1 的复核。原 G1 head 可继续推进。
+
+轮转沿用 schema 3 双槽验证、近满续接和发布回收。新根切换后继续保持外层暂停，直到原历史与当前状态已实际读回，原权限、listener 和本地对象仍有效。超时或真正失权停止本次服务准入，持续保留文件、锁和固定额度直到已发 I/O 与 CONTROL 回调实际结束，迟到结果不能重新开门。正常空间压力和可重试的排空检查期间保留原注册。待交付的 G1 DELETE 按原 cursor 等待，由同一 follower 在可用容量恢复后接续。
+
+三 Arena、四 DATA 的定向验证使用启用所有权的 macOS APFS/JNI、真实 ZooKeeper 和回环 mTLS。固定 32 KiB Bookie 日志剩余 600 字节时，实际 G1 DELETE 遇到压力门限，Profile 客户端的目标读取返回可重试拒绝。持有实际 DATA 读 pin 时拒绝轮转且写入计数为零。释放 pin 后 Bookie 从第 3 代切到第 4 代，DELETE 在新的根之后应用。目标保持原 listener、注册 session、Arena epoch 和 UWMC，公开 SDK 再写入 3/3/3 ledger，关闭两个 survivor 后从同一目标读回原有和新 ledger。
+
+该入口只轮转共享 Bookie。在线首次捕获历史区、Arena 在线轮转、自动触发、掉电及生产长期压力验收仍开放。
+
 ### 轮转图的跨 JVM 冷启动
 
 三 Arena 四 DATA 夹具使用独立服务进程从磁盘配置重建受控 owned recovery。首个进程注册后，经公开 SDK 以 3/3/3 写入并关闭一个新 ledger，然后健康关盘并实际退出。父进程确认注册撤销和目标 DATA 改变，再显式离线轮转共同 Bookie 与一个 Arena，验证 schema 3/4 镜像及两个旧活动日志已回收。
