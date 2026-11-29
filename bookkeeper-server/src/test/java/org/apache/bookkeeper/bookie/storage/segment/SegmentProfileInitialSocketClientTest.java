@@ -19809,6 +19809,11 @@ public class SegmentProfileInitialSocketClientTest {
         observeManifestNativeClosedCohort(ManifestClosedAudit.OWNED_ONLINE_BOOKIE_ROTATION);
     }
 
+    @Test
+    public void adoptedManifestWithdrawsItsPublicationWhenOnlineBookieRotationTimesOut() throws Exception {
+        observeManifestNativeClosedCohort(ManifestClosedAudit.OWNED_ONLINE_BOOKIE_TIMEOUT);
+    }
+
     private enum ManifestClosedAudit {
         OPEN, NATIVE, DATA, SOURCES, ADMISSION, ADMISSION_DELETE, ADMISSION_SOURCE, PREPARATION, PREPARATION_FORCE,
         READY, READY_SOURCE, SWITCH_PREFIX, SWITCH_DATA, SWITCH_RACE, SETTLE, SETTLE_ROTATE, SETTLE_ROTATE_REUSE,
@@ -19816,7 +19821,7 @@ public class SegmentProfileInitialSocketClientTest {
         WRITER_CONSUME, WRITER_CONSUME_DELETE, WRITER_CONSUME_UNKNOWN,
         WRITER_BIND_REUSE, WRITER_BIND_RACE, WRITER_BIND_PARTIAL, OWNED_CONTINUATION, OWNED_CONTINUATION_PARTIAL,
         OWNED_BOOKIE_ROTATION, OWNED_ARENA_ROTATION, OWNED_CROSS_JVM, OWNED_ROTATION_CAPACITY,
-        OWNED_ONLINE_BOOKIE_ROTATION;
+        OWNED_ONLINE_BOOKIE_ROTATION, OWNED_ONLINE_BOOKIE_TIMEOUT;
 
         boolean continuesWriter() {
             return this == OWNED_CONTINUATION || this == OWNED_CONTINUATION_PARTIAL || rotatesBookie();
@@ -19824,7 +19829,11 @@ public class SegmentProfileInitialSocketClientTest {
 
         boolean rotatesBookie() {
             return this == OWNED_BOOKIE_ROTATION || this == OWNED_ARENA_ROTATION || this == OWNED_CROSS_JVM
-                    || this == OWNED_ROTATION_CAPACITY || this == OWNED_ONLINE_BOOKIE_ROTATION;
+                    || this == OWNED_ROTATION_CAPACITY || rotatesBookieOnline();
+        }
+
+        boolean rotatesBookieOnline() {
+            return this == OWNED_ONLINE_BOOKIE_ROTATION || this == OWNED_ONLINE_BOOKIE_TIMEOUT;
         }
 
         boolean usesReusedTailFixtures() {
@@ -19878,7 +19887,7 @@ public class SegmentProfileInitialSocketClientTest {
             var standard = physicalAudit ? replaceWithManifest(fixture, 0, 2, secondFileBytes, true)
                     : replaceWithManifest(fixture, 0);
             boolean tight = audit == ManifestClosedAudit.OWNED_ROTATION_CAPACITY
-                    || audit == ManifestClosedAudit.OWNED_ONLINE_BOOKIE_ROTATION;
+                    || audit.rotatesBookieOnline();
             var layout = reused ? manifestReuseLayout(standard, tight ? 32768 : standard.limits().controlLogBytes())
                     : standard;
             var manifest = layout.manifest();
@@ -20098,7 +20107,7 @@ public class SegmentProfileInitialSocketClientTest {
                 for (int i = 0; i < paths.size(); i++) {
                     if ((audit == ManifestClosedAudit.OWNED_BOOKIE_ROTATION
                             || audit == ManifestClosedAudit.OWNED_ARENA_ROTATION
-                            || audit == ManifestClosedAudit.OWNED_ONLINE_BOOKIE_ROTATION) && i == paths.size() - 1) {
+                            || audit.rotatesBookieOnline()) && i == paths.size() - 1) {
                         var deleted = readPublicProfileMetadata(fixture, paths.get(i));
                         assertEquals(nativeBefore.get(i).birthZxid(), deleted.birthZxid());
                         assertTrue(deleted.version() > nativeBefore.get(i).version());
@@ -20836,11 +20845,12 @@ public class SegmentProfileInitialSocketClientTest {
             assertThrows(IOException.class, ordinary::restart);
         }
         assertEquals(closedFiles, manifestTreeDigests(layout));
-        if (audit == ManifestClosedAudit.OWNED_ONLINE_BOOKIE_ROTATION) {
+        if (audit.rotatesBookieOnline()) {
             var root = rotateManifestControl(layout, firstOpen, nativeState, recovery,
                     SegmentControlFormat.Owner.BOOKIE, ordinal, new SegmentFileIo());
             assertOnlineManifestBookieRotation(fixture, layout, firstOpen, requirementsRoot, ready, nativeState,
-                    recovery, sdk, pool, registry, second, third, address, request, payload, root);
+                    recovery, sdk, pool, registry, second, third, address, request, payload, root,
+                    audit == ManifestClosedAudit.OWNED_ONLINE_BOOKIE_TIMEOUT);
         } else if (audit == ManifestClosedAudit.OWNED_ROTATION_CAPACITY) {
             assertManifestRotationAtCapacity(fixture, layout, firstOpen, requirementsRoot, ready, nativeState,
                     recovery, address, ordinal, journals.get(ordinal), cuts.get(ordinal).physicalGeneration());
@@ -21018,7 +21028,7 @@ public class SegmentProfileInitialSocketClientTest {
             ManifestSwitchNative nativeState, ManifestSegmentStorage.RecoveryStartup recovery, BookKeeper sdk,
             ProfileRecoveryPeerPool pool, ZKProfileRegistrationStore registry, ServiceEpisode second,
             ServiceEpisode third, InetSocketAddress address, ProfileCreateRequest request, byte[] payload,
-            SegmentControlRotation.Root original) throws Exception {
+            SegmentControlRotation.Root original, boolean timeout) throws Exception {
         var manifest = layout.manifest();
         String bookieId = manifest.bookieId().toString();
         var consumed = nativeState.reservations().readManifestWriterConsumption(ready,
@@ -21123,7 +21133,8 @@ public class SegmentProfileInitialSocketClientTest {
             assertPublicProfilePayload(sdk, fixture, publicProfileCreateContext(request).ledgerId(), payload);
             assertPublicProfilePayload(sdk, fixture, context.ledgerId(), postPayload);
             assertPublicProfilePoolDrained(pool);
-            assertOnlineBookieRotationDrainsClose(active, storage, layout, postRotation, rotated);
+            assertOnlineBookieRotationDrainsClose(active, storage, layout, postRotation, rotated,
+                    timeout ? fixture.zk : null);
             assertEquals(consumed, nativeState.reservations().readManifestWriterConsumption(ready,
                     System.nanoTime() + TimeUnit.SECONDS.toNanos(5)));
         }
@@ -21132,7 +21143,7 @@ public class SegmentProfileInitialSocketClientTest {
 
     private static void assertOnlineBookieRotationDrainsClose(SegmentManifestResourceService service,
             ManifestSegmentStorage storage, ManifestWireLayout layout, ProfileCreateRequest request,
-            SegmentControlRotation.Root original) throws Exception {
+            SegmentControlRotation.Root original, ZooKeeper observer) throws Exception {
         var driver = storage.controls();
         var repeated = fillManifestBookieReserve(storage, layout, request, original.generation(), driver);
         var capacity = assertThrows(java.util.concurrent.ExecutionException.class,
@@ -21159,17 +21170,40 @@ public class SegmentProfileInitialSocketClientTest {
         var io = new SegmentFileIo(Integer.MAX_VALUE, -1, -1, false, null, null, () -> {
             if (forces.incrementAndGet() == 1) {
                 forced.countDown();
-                await(release);
+                try {
+                    assertTrue(release.await(25, TimeUnit.SECONDS));
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException(interrupted);
+                }
             }
         });
-        var rotation = new FutureTask<Boolean>(() -> service.rotatePressuredBookie(Duration.ofSeconds(20), io));
+        var publisher = manifestField(manifestField(service, "resources", SegmentProfileOwnedResources.class),
+                "zk", ZooKeeper.class);
+        long session = publisher.getSessionId();
+        String path = manifestRegistration(SOCKET_SERVICE_READINESS, layout);
+        if (observer != null) {
+            assertNotEquals(session, observer.getSessionId());
+            assertEquals(session, observer.exists(path + "/writable", false).getEphemeralOwner());
+            assertEquals(session, observer.exists(path + "/service-info", false).getEphemeralOwner());
+        }
+        var rotation = new FutureTask<Boolean>(() -> service.rotatePressuredBookie(
+                Duration.ofSeconds(observer == null ? 20 : 5), io));
         var caller = new Thread(rotation, "manifest-online-bookie-rotate");
         caller.start();
         try {
             assertTrue(forced.await(10, TimeUnit.SECONDS));
             assertFalse(rotation.isDone());
-            assertFalse(service.close(Duration.ofMillis(200)));
-            assertFalse(rotation.isDone());
+            if (observer == null) {
+                assertFalse(service.close(Duration.ofMillis(200)));
+                assertFalse(rotation.isDone());
+            } else {
+                var rejection = assertThrows(java.util.concurrent.ExecutionException.class,
+                        () -> rotation.get(8, TimeUnit.SECONDS));
+                assertTrue(rejection.toString(), rejection.getCause().getCause() instanceof TimeoutException);
+                assertFalse(storage.ownedStartupAllowsRequests());
+                awaitManifestRotationWithdrawal(observer, publisher, path, session);
+            }
             assertEquals(1, forces.get());
             assertEquals(before, Files.size(journal));
             assertTrue(budget.used(ProfileReceiveBudget.Lane.CONTROL) >= required.controlBytes());
@@ -21196,6 +21230,30 @@ public class SegmentProfileInitialSocketClientTest {
                 original.second().slot(), null));
         System.out.printf("UW_MANIFEST_ONLINE_BOOKIE_CLOSE generation=%d checkpointBytes=%d guards=%d%n",
                 original.generation(), Files.size(journal) - before, guards.size());
+    }
+
+    private static void awaitManifestRotationWithdrawal(ZooKeeper observer, ZooKeeper publisher, String path,
+            long session) throws Exception {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        Stat writable;
+        Stat info;
+        do {
+            assertEquals(ZooKeeper.States.CONNECTED, publisher.getState());
+            assertEquals(session, publisher.getSessionId());
+            writable = observer.exists(path + "/writable", false);
+            info = observer.exists(path + "/service-info", false);
+            if (writable == null && info == null) {
+                break;
+            }
+            LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(10));
+        } while (System.nanoTime() < deadline);
+        System.out.printf("UW_MANIFEST_ONLINE_WITHDRAWAL session=%d writable=%s serviceInfo=%s%n", session,
+                writable == null ? "absent" : writable.getEphemeralOwner(),
+                info == null ? "absent" : info.getEphemeralOwner());
+        assertNotNull(publisher.exists(path, false));
+        assertEquals(session, publisher.getSessionId());
+        assertNull("Timed-out rotation left its writable registration", writable);
+        assertNull("Timed-out rotation left its service-info registration", info);
     }
 
     private void assertManifestRotationAtCapacity(Fixture fixture, ManifestWireLayout layout,

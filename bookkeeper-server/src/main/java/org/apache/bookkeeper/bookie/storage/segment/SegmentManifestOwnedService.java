@@ -25,6 +25,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -37,9 +38,13 @@ import org.apache.bookkeeper.discover.profile.ZKProfileEphemeralRegistrationStor
 import org.apache.bookkeeper.discover.profile.ZKProfileRegistrationStore;
 import org.apache.bookkeeper.util.DiskChecker;
 import org.apache.bookkeeper.zookeeper.ZooKeeperWatcherBase;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /** One controlled fixed-manifest restart. The caller retains the network and metadata dependencies. */
 final class SegmentManifestOwnedService implements AutoCloseable {
+    private static final Logger LOG = LoggerFactory.getLogger(SegmentManifestOwnedService.class);
+
     record Startup(SegmentManifestStartupPolicy.PreOpen preflight, SegmentManifestAccessObservation access,
             ProfileLedgerMetadataStore metadata, ZKProfileRegistrationStore persistent,
             ZKProfileEphemeralRegistrationStore publisher, ZooKeeperWatcherBase watcher, String domain,
@@ -86,6 +91,7 @@ final class SegmentManifestOwnedService implements AutoCloseable {
     private boolean attempted;
     private boolean startupFinished;
     private boolean retired;
+    private boolean rotationWithdrawalStarted;
     private volatile boolean closed;
     private ZKProfileEphemeralRegistrationStore.Admission admission;
     private ManifestSegmentStorage.OwnedListener ownedListener;
@@ -238,13 +244,63 @@ final class SegmentManifestOwnedService implements AutoCloseable {
 
     void demoteFromFollower(SegmentManifestColdPublication original) {
         try {
-            original.demote();
+            original.demoteUntil(System.nanoTime() + startup.timeout().toNanos());
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
         } catch (RuntimeException failure) {
             if (!(failure.getCause() instanceof TimeoutException)) {
                 firstCleanupFailure.compareAndSet(null,
                         new IOException("Manifest follower demotion unconfirmed", failure));
             }
         }
+    }
+
+    /** Called from a rotation caller or CONTROL completion. Only the cold worker does native withdrawal. */
+    void retireAfterRotation(SegmentManifestColdPublication original) {
+        stopReceiving();
+        synchronized (gate) {
+            if (publication != original || rotationWithdrawalStarted) {
+                return;
+            }
+            rotationWithdrawalStarted = true;
+        }
+        scheduleWithdrawal(original, 0);
+    }
+
+    private void scheduleWithdrawal(SegmentManifestColdPublication original, long delay) {
+        if (original.drained()) {
+            return;
+        }
+        try {
+            startup.scheduler().schedule(() -> {
+                if (original.drained()) {
+                    return;
+                }
+                try {
+                    startup.cold().execute(() -> withdraw(original));
+                } catch (RejectedExecutionException full) {
+                    if (!startup.cold().isShutdown()) {
+                        scheduleWithdrawal(original, startup.pollInterval().toNanos());
+                    }
+                }
+            }, delay, TimeUnit.NANOSECONDS);
+        } catch (RejectedExecutionException stopped) {
+            // Owned executor shutdown follows the original publication drain.
+            LOG.debug("Manifest withdrawal scheduler stopped", stopped);
+        }
+    }
+
+    private void withdraw(SegmentManifestColdPublication original) {
+        try {
+            if (original.demoteUntil(System.nanoTime() + startup.timeout().toNanos())) {
+                return;
+            }
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+        } catch (IllegalStateException unconfirmed) {
+            LOG.debug("Original manifest withdrawal is unconfirmed", unconfirmed);
+        }
+        scheduleWithdrawal(original, startup.pollInterval().toNanos());
     }
 
     /** False retains this episode and all dependencies needed by the actual terminal work. */
@@ -295,7 +351,9 @@ final class SegmentManifestOwnedService implements AutoCloseable {
                 return false;
             }
             try {
-                publication.demoteUntil(deadline);
+                if (!publication.demoteUntil(deadline)) {
+                    return false;
+                }
             } catch (RuntimeException failure) {
                 if (failure.getCause() instanceof TimeoutException) {
                     return false;

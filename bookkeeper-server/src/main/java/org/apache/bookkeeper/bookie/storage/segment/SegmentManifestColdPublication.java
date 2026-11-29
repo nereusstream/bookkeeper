@@ -23,7 +23,9 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BooleanSupplier;
 import org.apache.bookkeeper.bookie.storage.segment.IsolatedSegmentStorage.DeleteCatchUpAttempt;
 import org.apache.bookkeeper.bookie.storage.segment.IsolatedSegmentStorage.DeleteCatchUpStatus;
@@ -57,6 +59,7 @@ public final class SegmentManifestColdPublication {
     private final ZKProfileRegistrationStore persistent;
     private final ZKProfileEphemeralRegistrationStore publisher;
     private final ZKProfileEphemeralRegistrationStore.Admission admission;
+    private final ReentrantLock demotion = new ReentrantLock();
     private boolean started;
     private volatile boolean running;
     private volatile boolean bound;
@@ -242,17 +245,34 @@ public final class SegmentManifestColdPublication {
 
     void demote() {
         retire();
-        if (bound && !demoted) {
-            publisher.demote(checked.facts().bookie().toString());
-            demoted = true;
+        demotion.lock();
+        try {
+            if (bound && !demoted) {
+                publisher.demote(checked.facts().bookie().toString());
+                demoted = true;
+            }
+        } finally {
+            demotion.unlock();
         }
     }
 
-    void demoteUntil(long closeDeadline) {
+    boolean demoteUntil(long closeDeadline) throws InterruptedException {
         retire();
-        if (bound && !demoted && !publisher.manifestSessionEnded(this)) {
-            publisher.demoteManifestUntil(this, closeDeadline);
-            demoted = true;
+        if (!demotion.tryLock(Math.max(0, closeDeadline - System.nanoTime()), TimeUnit.NANOSECONDS)) {
+            return false;
+        }
+        try {
+            if (bound && !demoted && !publisher.manifestSessionEnded(this)) {
+                // A timed-out original multi must return before anyone can reconcile or resubmit it.
+                if (!publisher.awaitManifestMutations(this, closeDeadline)) {
+                    return false;
+                }
+                publisher.demoteManifestUntil(this, closeDeadline);
+                demoted = true;
+            }
+            return true;
+        } finally {
+            demotion.unlock();
         }
     }
 

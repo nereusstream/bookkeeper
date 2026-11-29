@@ -3208,7 +3208,7 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
                 }
             }
             if (retire) {
-                owner.service.stopReceiving();
+                owner.service.retireAfterRotation(publication);
             }
         }
 
@@ -3249,7 +3249,7 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
                 accepting = false;
                 execution.stopAdmission();
             }
-            owner.service.stopReceiving();
+            owner.service.retireAfterRotation(publication);
             return true;
         }
     }
