@@ -1276,7 +1276,11 @@ Arena 身份查询回归、原 Bookie 身份查询回归和显式 Arena 轮转�
 
 全部 Arena 实际写出健康 CLOSE 后，fresh service 使用新的 ZooKeeper 会话、同一配置和同一 28 行额度。冷启在 `inspectContinuation` 逐 Arena 扣账时得到 `RecoveryRowLimitException`，没有新 OPEN、索引重建或目标注册，原文件摘要和 UWMC 保持。该用例刻画已经持久化的超额状态和现有 fail-closed 合同。固定配置下业务周转后的可恢复性仍有缺口，后续在线准入和历史保留语义另行确定。证据范围为 macOS APFS/JNI、同盘、健康 CLOSE 与同 JVM 新 service。源码及回执位于 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-churn-cold-row-parent-9cd80417`。
 
-定向用例确认预期冷启拒绝。另一个 reactor 的两个既有用例通过，分别验证整块 FREE 后的正常复用和独立的在线 Bookie 合计行数拒绝。两个 reactor 均零失败、错误、跳过和重试，Spotless 与 Checkstyle 通过。
+同一定向用例在 28 行拒启、确认全图无写后，再从同一盘调用 `fromRecoveryConfiguration`。两次冷启使用同一 endpoint、启动要求和资源预算上限，后一次显式把 `maximumRows` 改为夹具实测的 `14 + 6 + 4 + 6 + 0 = 30`。现有启动路径计算的工作集可由原预算容纳。新 ZooKeeper 会话成功注册，共同 Bookie 仍在 cut 45，各 Arena 仅追加下一 epoch 的正常 OPEN。全图比较核对原控制前缀、DATA、保留文件和 UWMC，派生索引与本地 readiness 按正常启动更新。目标 listener 读回 44、45、49、54，其中 54 的恢复索引仍指向偏移 1052672 的 allocation 5、generation 3。50、52 的本地 tombstone 保持，公开 SDK 对这两笔返回 ledger 不存在。
+
+30 来自夹具在运行中的分项读回，并在这次冷启后复核。现有拒启异常只报告超限账目类型，离线 `SegmentStorageInspector` 命令只观察单 Arena，无法从已停止的 adopted 图给出这笔完整恢复账。这个结果验证显式改配后恢复，28 行拒启仍有效。证据范围为 macOS APFS/JNI、健康 CLOSE、同盘及同 JVM 的新 service 与新 ZooKeeper 会话。
+
+本次在基线生产源码上运行一项定向用例，覆盖 28 行拒启及随后 30 行显式重开。零失败、错误、跳过和重试，Spotless 与 Checkstyle 通过。源码与回执位于 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-churn-explicit-reopen-parent-775e016b`。原 28 行用例的另一个 reactor 中，既有整块 FREE 后复用和在线 Bookie 合计行数拒绝各通过一次。
 
 ### 已接续 manifest 的终态索引坐标回收
 

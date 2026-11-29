@@ -273,7 +273,7 @@ DATA durable → hot locator → local result
 
 [固定多 Arena 的统一本地 owner](local-storage/README.md#固定多-arena-的统一本地-owner) 接通一组全局 worker/I/O/input 和每 Arena 独立的分配、DATA、索引及恢复。整图预算在打开资源前检查，健康重开使用同一批持锁预检。受保护 FREE 限于本地能力。已采用且从 schema 3 冷启的图可[自动或显式在线轮转受压的共享 Bookie](local-storage/README.md#已接续共同-bookie-的在线显式轮转)。已从 schema 4 恢复的 Arena 可[有界排空后自动或显式在线轮转控制日志](local-storage/README.md#已接续-arena-的在线显式轮转)。成功后均在原注册下恢复 SDK 服务。步骤 10 的长期压力、维护协同和共享 filesystem 预算仍待验收。
 
-[原恢复行数额度下的实际周转](local-storage/README.md#周转后按原恢复行数额度冷启) 验证同一已发布实例多轮 SDK 写读、G1 删除与同宽 DATA 复用。原 28 行配置在健康 CLOSE 后因整图合计 30 行拒绝冷启，各子账、日志和目标索引仍有余量。固定恢复额度下的持续可恢复性尚未达成。
+[周转后的恢复行数核验](local-storage/README.md#周转后按原恢复行数额度冷启) 验证同一已发布实例多轮 SDK 写读、G1 删除与同宽 DATA 复用。原 28 行配置在健康 CLOSE 后因整图合计 30 行拒绝冷启，各子账、日志和目标索引仍有余量。随后同盘显式配置 30 行，原受控启动入口成功注册并从目标读回存活数据。固定恢复额度下的持续可恢复性尚未达成。
 
 亲和性沿用B18的分离对照，worker数、batch、I/O、TLS范围、E/W/A和维护负载保持相同：
 
