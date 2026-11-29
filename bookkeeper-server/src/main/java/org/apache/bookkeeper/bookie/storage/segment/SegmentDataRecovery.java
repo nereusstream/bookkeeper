@@ -555,6 +555,16 @@ final class SegmentDataRecovery {
         return new CompactionEnd(writtenEnd, through);
     }
 
+    static final class DeadAllocationProofFailure extends IOException {
+        private DeadAllocationProofFailure() {
+            super("Whole-allocation FREE has a live record without an exact terminal exclusion or applied successor");
+        }
+
+        DeadAllocationProofFailure(IOException cause) {
+            super(cause.getMessage(), cause);
+        }
+    }
+
     /** Called only with the live writer's reclamation gate held; no index absence or caller-supplied liveness. */
     static SegmentArenaControlLog.FreeFacts proveDeadAllocation(IsolatedSegmentConfig config,
                                                                SegmentFileHeader identity,
@@ -625,9 +635,7 @@ final class SegmentDataRecovery {
                     } else if (record.origin() == SegmentBatchFormat.ENTRY_DATA
                             || authority.currentMoveLocation(record.context(), record.entryId())
                                     .filter(locations.get(i)::equals).isPresent()) {
-                        throw new IOException("Whole-allocation FREE has a live record"
-                                + " without an exact terminal exclusion"
-                                + " or applied successor");
+                        throw new DeadAllocationProofFailure();
                     }
                 }
             }

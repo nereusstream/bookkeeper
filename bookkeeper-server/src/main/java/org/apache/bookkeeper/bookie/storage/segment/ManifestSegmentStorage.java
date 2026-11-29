@@ -96,9 +96,12 @@ import org.apache.bookkeeper.proto.profile.ProfileReceiveBudget;
 import org.apache.bookkeeper.tls.SecurityException;
 import org.apache.bookkeeper.tls.TLSContextFactory;
 import org.apache.bookkeeper.util.DiskChecker;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /** Local Profile-only graph. The manifest fixes routing independently of execution placement. */
 final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHandler.DataOperations {
+    private static final Logger LOG = LoggerFactory.getLogger(ManifestSegmentStorage.class);
     private static final Set<PosixFilePermission> IMAGE_STAGE_MODE = PosixFilePermissions.fromString("rwx------");
 
     record Capacity(long dataBytes, long controlBytes) {
@@ -610,6 +613,7 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
         final IsolatedSegmentConfig config;
         final SegmentFileHeader identity;
         final SegmentOwnedFiles owned;
+        final FreeSweep[] freeSweeps;
         SegmentDataFileLock dataGuard;
         SegmentDataFileLock controlGuard;
         SegmentArenaControlLog arena;
@@ -622,6 +626,7 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
             this.config = config;
             this.identity = identity;
             owned = new SegmentOwnedFiles(locks);
+            freeSweeps = new FreeSweep[config.dataFiles()];
         }
     }
 
@@ -757,6 +762,8 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
                         SegmentDataRecovery.inventoryCapacity(config, limits.indexedEntries()),
                         SegmentDataRecovery.manifestScanCapacity(config, limits.controlLogBytes(),
                                 limits.indexedEntries()),
+                        layout.refs(config.dataFiles()), SegmentControlCapacity.times(config.dataFiles(),
+                                layout.object(FreeSweep.class)),
                         shardCounts[i] == 0 ? 0
                                 : SegmentHotDirectory.occupiedCapacity(shardCounts[i], limits.indexedEntries()));
             }
@@ -3061,7 +3068,8 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
             ScheduledExecutorService scheduler) {
         OnlineControlRotation operation;
         synchronized (gate) {
-            if (onlineControlRotation != null || onlineHistory == null || !onlineRotationOwner(owner, publication)) {
+            if (onlineControlRotation != null || freeing || onlineHistory == null
+                    || !onlineRotationOwner(owner, publication)) {
                 return;
             }
             long deadline = SegmentClosedReconstruction.manifestClosedDeadline(timeout);
@@ -3072,8 +3080,11 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
                 var drain = nextArenaRotationDrain(arenaDrainTimeout, pollInterval, scheduler,
                         () -> pollAutomaticRotation(owner, publication, timeout, arenaDrainTimeout, pollInterval,
                                 io, scheduler));
-                operation = drain == null ? null
-                        : tryStartOnlineRotation(owner, publication, drain.target, deadline, io, drain);
+                if (drain == null) {
+                    tryReclaimPressuredExtent(owner, publication);
+                    return;
+                }
+                operation = tryStartOnlineRotation(owner, publication, drain.target, deadline, io, drain);
             }
         }
         if (operation != null) {
@@ -3084,6 +3095,121 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
     private boolean canAutomaticallyRotateBookie() {
         return bookie.retainedManifestCut() != null && bookie.rotationRequired()
                 && (bookieRotationBlock == null || !bookieRotationBlock.cut().equals(bookie.rotationCut()));
+    }
+
+    private static final class FreeSweep {
+        final long arenaCut;
+        final long bookieCut;
+        long afterOffset = -1;
+
+        FreeSweep(long arenaCut, long bookieCut) {
+            this.arenaCut = arenaCut;
+            this.bookieCut = bookieCut;
+        }
+    }
+
+    /** Only selection runs on the scheduler. The existing owner performs proof and conditional CONTROL. */
+    private void tryReclaimPressuredExtent(OwnedListener owner, SegmentManifestColdPublication publication) {
+        if (bookie.rotationRequired() || !bookie.quiescentForRotation()) {
+            return;
+        }
+        long bookieCut = bookie.appliedThrough();
+        for (var member : members) {
+            if (member.arena.rotationRequired() || !member.arena.hasSpacePressure()) {
+                continue;
+            }
+            long arenaCut = member.arena.appliedThrough();
+            for (int file = 0; file < member.freeSweeps.length; file++) {
+                if (!member.arena.spacePressure(file)) {
+                    member.freeSweeps[file] = null;
+                    continue;
+                }
+                if (!member.files.canProtectReclamation(member.arena, file)) {
+                    continue;
+                }
+                var sweep = member.freeSweeps[file];
+                if (sweep == null || sweep.afterOffset == Long.MAX_VALUE
+                        && (sweep.arenaCut != arenaCut || sweep.bookieCut != bookieCut)) {
+                    sweep = new FreeSweep(arenaCut, bookieCut);
+                    member.freeSweeps[file] = sweep;
+                }
+                if (sweep.afterOffset == Long.MAX_VALUE) {
+                    continue;
+                }
+                try {
+                    if (member.arena.restoreForegroundCapacity(file, limits.poolBlocks(),
+                            limits.maintenanceBlocks())) {
+                        member.freeSweeps[file] = null;
+                        continue;
+                    }
+                } catch (IOException unavailable) {
+                    sweep.afterOffset = Long.MAX_VALUE;
+                    LOG.warn("Cannot check foreground capacity for Arena {} DATA {}", member.identity.arenaId(),
+                            file, unavailable);
+                    continue;
+                }
+                var candidate = member.arena.nextReclamationCandidate(file, sweep.afterOffset);
+                if (candidate == null) {
+                    sweep.afterOffset = Long.MAX_VALUE;
+                    continue;
+                }
+                if (candidate.blocks() != limits.poolBlocks()) {
+                    sweep.afterOffset = candidate.offset();
+                    return;
+                }
+                var original = sweep;
+                var request = new IsolatedSegmentStorage.FreeRequest((result, failure) ->
+                        automaticFreeCompleted(owner, publication, member, candidate, original, result, failure));
+                submitFree(member, UUID.randomUUID(), candidate.allocationId(), request, () -> { });
+                return;
+            }
+        }
+    }
+
+    private void automaticFreeCompleted(OwnedListener owner, SegmentManifestColdPublication publication,
+            Member member, SegmentArenaControlLog.Allocation candidate, FreeSweep sweep,
+            IsolatedSegmentStorage.FreeResult result, Throwable failure) {
+        boolean retire = false;
+        synchronized (gate) {
+            freeing = false;
+            if (stopping) {
+                return;
+            }
+            if (failure instanceof SegmentControlCapacityException) {
+                // The append was refused before I/O. A later control cut can permit another sweep.
+                sweep.afterOffset = Long.MAX_VALUE;
+            } else if (result.status() == IsolatedSegmentStorage.FreeStatus.UNKNOWN) {
+                LOG.warn("Unknown automatic FREE outcome for Arena {} allocation {}", member.identity.arenaId(),
+                        candidate.allocationId(), failure);
+                retire = true;
+            } else if (result.status() == IsolatedSegmentStorage.FreeStatus.APPLIED_DURABLE) {
+                sweep.afterOffset = candidate.offset();
+                try {
+                    if (member.arena.restoreForegroundCapacity(candidate.file(), limits.poolBlocks(),
+                            limits.maintenanceBlocks())) {
+                        member.freeSweeps[candidate.file()] = null;
+                    }
+                } catch (IOException unavailable) {
+                    LOG.warn("Cannot check foreground capacity after FREE in Arena {} DATA {}",
+                            member.identity.arenaId(), candidate.file(), unavailable);
+                    retire = true;
+                }
+            } else if (failure instanceof SegmentDataRecovery.DeadAllocationProofFailure
+                    || result.status() == IsolatedSegmentStorage.FreeStatus.CONDITION_FAILED) {
+                if (failure != null && failure.getCause() != null) {
+                    LOG.warn("Cannot prove that Arena {} allocation {} is dead", member.identity.arenaId(),
+                            candidate.allocationId(), failure);
+                }
+                sweep.afterOffset = candidate.offset();
+            }
+            if (retire) {
+                accepting = false;
+                execution.stopAdmission();
+            }
+        }
+        if (retire) {
+            owner.service.retireAfterLocalMaintenance(publication);
+        }
     }
 
     private static final class ArenaRotationDrain {
@@ -3423,7 +3549,7 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
                 }
             }
             if (retire) {
-                owner.service.retireAfterRotation(publication);
+                owner.service.retireAfterLocalMaintenance(publication);
             }
         }
 
@@ -3475,7 +3601,7 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
                 accepting = false;
                 execution.stopAdmission();
             }
-            owner.service.retireAfterRotation(publication);
+            owner.service.retireAfterLocalMaintenance(publication);
             return true;
         }
     }
@@ -4429,25 +4555,30 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
                     || member.arena.rotationRequired()) {
                 return false;
             }
-            var free = new IsolatedSegmentStorage.FreeOperation(Objects.requireNonNull(operation), allocationId,
-                    Objects.requireNonNull(request), execution, member.arena, member.files, bookie, member.allocator,
+            return submitFree(member, Objects.requireNonNull(operation), allocationId, Objects.requireNonNull(request),
                     () -> {
                         synchronized (gate) {
                             freeing = false;
                         }
                     });
-            freeing = true;
-            try {
-                if (execution.owner(0).submit(0, free)) {
-                    return true;
-                }
-            } catch (RuntimeException | Error failure) {
-                freeing = false;
-                throw failure;
-            }
-            freeing = false;
-            return false;
         }
+    }
+
+    private boolean submitFree(Member member, UUID operation, long allocationId,
+            IsolatedSegmentStorage.FreeRequest request, Runnable finished) {
+        var free = new IsolatedSegmentStorage.FreeOperation(operation, allocationId, request,
+                execution, member.arena, member.files, bookie, member.allocator, finished);
+        freeing = true;
+        try {
+            if (execution.owner(0).submit(0, free)) {
+                return true;
+            }
+        } catch (RuntimeException | Error failure) {
+            freeing = false;
+            throw failure;
+        }
+        freeing = false;
+        return false;
     }
 
     boolean close(Duration timeout) throws IOException, InterruptedException {

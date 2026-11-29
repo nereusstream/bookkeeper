@@ -120,6 +120,8 @@
 
 步骤 10 接通 [已接续 Arena 的在线轮转](local-storage/README.md#已接续-arena-的在线显式轮转)。选中 Arena 须已经实际从 schema 4 恢复。固定容量的控制压力经真实 refill 触发，原服务通过同一轮询自动选择并有界排空。原 scheduler 在当前排空期限内复查并尝试交接，无需等下一次 G1 轮询。提交 CONTROL 前超时恢复邻居服务，提交后按既有期限撤销并排空。成功后原 OPEN epoch 接续到新物理代，从新 grant 恢复 SDK 写读。任一有效 OPEN 镜像与健康 CLOSE 后缀可冷恢复，中途超时且缺健康 CLOSE 的图拒绝冷启。首写前确定超额的成员在同一控制 cut 停止自动重投，原 writer 仍可健康关盘。生产长期压力验收继续开放。
 
+步骤 10 接通 [已接续 manifest 的 DATA 压力与整块回收](local-storage/README.md#已接续-manifest-的-data-压力与整块回收)。真实 DATA 压力可由原 owner 证明并持久 FREE 一个同宽全死 extent，随后正常 SDK 请求可用更高 generation 复用。近邻活块、原 writer 和健康冷启保留，部分活块搬迁和长期容量验收继续开放。
+
 步骤 14/16 补充公开 writer JVM 异常退出后的 OPEN 恢复验证。子进程经公开 SDK 确认 3/3/3 两条 DATA 后直接 `halt(23)`。三个原 Bookie 继续运行。新 ZK session、SDK、协调器与实际注册池从原 OPEN 状态恢复到 `CLOSED(1, 35)`，独立只读池通过公开 SDK 读回原字节并完成资源排空。最终五项定向回归通过。此证据限定于客户端进程退出，详见 [profile-wire](profile-wire/README.md#公开-writer-jvm-退出后的-open-账本恢复)。
 
 正常 D2 的原 helper 依赖组新增可能复用检查。沿用实际读取的 ELF SONAME、逻辑名称与 dev/ino，在原候选可达范围内按每个 NEEDED ordinal 检查可能命中的全部原 context。真实文件反例先失败后通过，最终 107 项定向 JUnit 和 Java 样式通过。实际 glibc 加载与首次 diagnostics 执行仍待验收。详见 [startup-readiness](startup-readiness/README.md#正常-d2-launcher-的-helper-可能复用检查)。

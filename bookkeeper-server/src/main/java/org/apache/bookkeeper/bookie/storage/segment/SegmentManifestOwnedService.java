@@ -95,7 +95,7 @@ final class SegmentManifestOwnedService implements AutoCloseable {
     private boolean attempted;
     private boolean startupFinished;
     private boolean retired;
-    private boolean rotationWithdrawalStarted;
+    private boolean maintenanceWithdrawalStarted;
     private volatile boolean closed;
     private ZKProfileEphemeralRegistrationStore.Admission admission;
     private ManifestSegmentStorage.OwnedListener ownedListener;
@@ -292,14 +292,14 @@ final class SegmentManifestOwnedService implements AutoCloseable {
         }
     }
 
-    /** Called from a rotation caller or CONTROL completion. Only the cold worker does native withdrawal. */
-    void retireAfterRotation(SegmentManifestColdPublication original) {
+    /** Only the cold worker does native withdrawal. */
+    void retireAfterLocalMaintenance(SegmentManifestColdPublication original) {
         stopReceiving();
         synchronized (gate) {
-            if (publication != original || rotationWithdrawalStarted) {
+            if (publication != original || maintenanceWithdrawalStarted) {
                 return;
             }
-            rotationWithdrawalStarted = true;
+            maintenanceWithdrawalStarted = true;
         }
         scheduleWithdrawal(original, 0);
     }

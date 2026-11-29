@@ -1206,6 +1206,16 @@ Arena 身份查询回归、原 Bookie 身份查询回归和显式 Arena 轮转�
 
 另用合法的 10 秒 G1 间隔和 5 秒排空期限复现首次窗口内已释放 pin、父版仍未交接 CONTROL。父版在首个期限内保持原注册、控制 cut 和两槽字节。复查修复后，余 4993 ms 时释放 pin，约 51 ms 后进入实际轮转 I/O，无额外业务请求或显式维护调用。原 epoch、注册及邻居连接延续，SDK 通过新 grant 写读，健康 CLOSE 后仍可从两槽分别冷恢复。在同一 reactor 通过 4 项定向 socket 用例，零失败、错误、跳过及重试，Spotless 与 Checkstyle 通过。测试及源码校验位于 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-arena-drain-recheck-parent-e1364b00`。
 
+### 已接续 manifest 的 DATA 压力与整块回收
+
+已发布的 adopted owner 在原 G1 节拍处理正常 ALLOC_POOL 标记的 DATA 文件压力。符合条件的控制轮转优先，FREE 与原轮转及其他 FREE 互斥。每次至多选一个当前同宽 extent，实际证明在原有界 DATA I/O 路径执行。以文件内物理偏移逐个检查候选，活块和不能证明的块不会阻挡后续位置。检查完且 Arena 与共同 Bookie cut 均未变化时，不重复扫描。已有 pin 或在途 I/O 时暂缓。
+
+原受保护 FREE 仍持有共同 Bookie lease 和目标 DATA 排他，按实际 allocation、代、当前尾界和逐条物理记录证明全死，由原 Arena CONTROL 做条件持久提交。首写前的容量拒绝由原轮转条件处理。CONTROL 结果不确定时停止接收并走原注册撤销及终态排空。提交成功后按同宽 extent 和 maintenance reserve 确认可用容量，由下一次正常 SDK 请求取得新 grant。该过程复用原字节格式和 DATA 文件。
+
+三 Arena 四 DATA 夹具中，目标 4 MiB 文件还有活 ledger 44 和已接收 G1 DELETE 的 ledger 50。ADD 收到 DATA 空间暂拒时，两级控制日志仍有余量。父版放开读 pin 后仍无法回收。修复版在 pin 持有期间保持原切点和 DATA，放行后仅提交 ledger 50 extent 的 FREE。新 ledger 52 使用相同文件与偏移，allocation 3→4、generation 1→2。健康关闭后由独立 SDK 从冷启目标读回原 ledger 与新 payload。该回归覆盖现有整块回收，部分活块 MOVE、共享 filesystem/SST 预算和持续负载仍开放。
+
+最终 macOS APFS/JNI 同一 reactor 通过 3 项真实 socket 和 3 项原 FREE 回归，零失败、错误、跳过及重试。Spotless 与 Checkstyle 通过。共享 Bookie 和目标 Arena 日志分别余 1,034,920 和 1,039,328 字节，DATA 压力用例记录了唯一实际 FREE 帧。源码与回执位于 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-auto-free-parent-26112aef`。
+
 ### 轮转图的跨 JVM 冷启动
 
 三 Arena 四 DATA 夹具使用独立服务进程从磁盘配置重建受控 owned recovery。首个进程注册后，经公开 SDK 以 3/3/3 写入并关闭一个新 ledger，然后健康关盘并实际退出。父进程确认注册撤销和目标 DATA 改变，再显式离线轮转共同 Bookie 与一个 Arena，验证 schema 3/4 镜像及两个旧活动日志已回收。

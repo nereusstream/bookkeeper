@@ -132,10 +132,16 @@ final class IsolatedSegmentFiles implements AutoCloseable {
                 throw new IOException("Protected allocation proof belongs to another DATA file");
             }
             long cut = bookieLease.cut();
-            SegmentArenaControlLog.FreeFacts proof = SegmentDataRecovery.proveDeadAllocation(
-                    owner.config, owner.identity, authority, owner.data.get(file), allocation,
-                    allocationOrder, bookie, cut, workspace,
-                    owner.allocationEnd(allocation, authority));
+            SegmentArenaControlLog.FreeFacts proof;
+            try {
+                proof = SegmentDataRecovery.proveDeadAllocation(owner.config, owner.identity, authority,
+                        owner.data.get(file), allocation, allocationOrder, bookie, cut, workspace,
+                        owner.allocationEnd(allocation, authority));
+            } catch (SegmentDataRecovery.DeadAllocationProofFailure live) {
+                throw live;
+            } catch (IOException unavailable) {
+                throw new SegmentDataRecovery.DeadAllocationProofFailure(unavailable);
+            }
             if (bookie.recoveryReadCut(owner.config, owner.identity) != cut) {
                 throw new IOException("Bookie authority changed during whole-allocation verification");
             }
@@ -1077,12 +1083,16 @@ final class IsolatedSegmentFiles implements AutoCloseable {
         activeIo++;
     }
 
+    synchronized boolean canProtectReclamation(SegmentArenaControlLog authority, int file) {
+        return !closed && reclamation == null && activeIo == 0 && pendingReservations == 0
+                && writerLock.lock().isValid() && file >= 0 && file < data.size() && !failed[file]
+                && (sessionAuthority == null || sessionReady && sessionAuthority == authority);
+    }
+
     synchronized ReclamationGuard protectReclamation(SegmentArenaControlLog authority, int file,
                                                       SegmentBookieControlLog.ReclamationLease bookieLease)
             throws IOException {
-        if (closed || reclamation != null || activeIo != 0 || pendingReservations != 0
-                || !writerLock.lock().isValid() || file < 0 || file >= data.size() || failed[file]
-                || sessionAuthority != null && (!sessionReady || sessionAuthority != authority)) {
+        if (!canProtectReclamation(authority, file)) {
             throw new IOException("Whole-allocation verification has unresolved DATA I/O, reservations or read pins");
         }
         reclamation = new ReclamationGuard(this, authority, file, bookieLease);

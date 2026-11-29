@@ -1524,6 +1524,13 @@ final class SegmentArenaControlLog implements AutoCloseable {
         return Optional.ofNullable(latest);
     }
 
+    /** Seek one live grant in a physical file. This lookup supplies a candidate, never a FREE proof. */
+    synchronized Allocation nextReclamationCandidate(int file, long afterOffset) {
+        Slot from = afterOffset < FIRST_RECORD ? new Slot(file, -1) : slot(file, afterOffset);
+        var next = allocations.higherEntry(from);
+        return next == null || next.getKey().file() != file ? null : next.getValue().command();
+    }
+
     /** Fixed file and bounded control-order interval; this scan cut never authorizes MOVE or FREE. */
     synchronized CompactionWindow compactionCandidates(int shard, long afterOrder, long throughOrder)
             throws IOException {
