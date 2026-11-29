@@ -33,6 +33,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Supplier;
 import org.apache.bookkeeper.common.profile.startup.Generation;
 import org.apache.bookkeeper.discover.profile.ProfileLedgerMetadataStore;
 import org.apache.bookkeeper.discover.profile.ZKProfileEphemeralRegistrationStore;
@@ -81,6 +82,8 @@ final class SegmentManifestOwnedService implements AutoCloseable {
         }
     }
 
+    private record AutomaticBookieRotation(Duration timeout, Supplier<SegmentFileIo> io) { }
+
     private final Object gate = new Object();
     private final ReentrantLock closeGate = new ReentrantLock();
     private final ManifestSegmentStorage storage;
@@ -98,6 +101,7 @@ final class SegmentManifestOwnedService implements AutoCloseable {
     private ManifestSegmentStorage.OwnedListener ownedListener;
     private SegmentManifestColdPublication publication;
     private SegmentProfileDeleteFollower follower;
+    private AutomaticBookieRotation automaticBookieRotation;
     private CompletableFuture<Void> recoveryTerminal = CompletableFuture.completedFuture(null);
 
     SegmentManifestOwnedService(ManifestSegmentStorage storage, Startup startup,
@@ -108,6 +112,9 @@ final class SegmentManifestOwnedService implements AutoCloseable {
         this.diskChecker = Objects.requireNonNull(diskChecker, "diskChecker");
         storage.requireLoopbackTransport(transport);
         readiness = new Generation(transport.readinessGeneration());
+        if (startup.recovery() != null) {
+            automaticBookieRotation = new AutomaticBookieRotation(startup.timeout(), SegmentFileIo::new);
+        }
     }
 
     boolean owns(ManifestSegmentStorage candidate) {
@@ -219,6 +226,30 @@ final class SegmentManifestOwnedService implements AutoCloseable {
             original = publication;
         }
         return storage.rotatePressuredControl(listener, original, arenaId, timeout, io);
+    }
+
+    /** The existing service tick only attempts admission. Actual maintenance belongs to CONTROL I/O. */
+    void pollAutomaticBookieRotation() {
+        ManifestSegmentStorage.OwnedListener listener;
+        SegmentManifestColdPublication original;
+        AutomaticBookieRotation automation;
+        synchronized (gate) {
+            if (retired || !startupFinished || automaticBookieRotation == null) {
+                return;
+            }
+            listener = ownedListener;
+            original = publication;
+            automation = automaticBookieRotation;
+        }
+        storage.pollAutomaticBookieRotation(listener, original, automation.timeout(), automation.io(),
+                startup.scheduler());
+    }
+
+    /** Select which path wins in the controlled fixture, or inject an actual I/O deadline window. */
+    void configureAutomaticBookieRotationForTest(Duration timeout, Supplier<SegmentFileIo> io) {
+        synchronized (gate) {
+            automaticBookieRotation = io == null ? null : new AutomaticBookieRotation(timeout, io);
+        }
     }
 
     private void requireLive() throws IOException {

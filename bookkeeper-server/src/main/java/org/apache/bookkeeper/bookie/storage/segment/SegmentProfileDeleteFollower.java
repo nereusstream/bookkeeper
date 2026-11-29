@@ -148,6 +148,9 @@ final class SegmentProfileDeleteFollower {
                 }
                 active = true;
             }
+            if (manifestOwner != null) {
+                manifestOwner.pollAutomaticBookieRotation();
+            }
             cold.execute(this::probe);
         } catch (RejectedExecutionException busy) {
             synchronized (gate) {

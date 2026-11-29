@@ -51,11 +51,14 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.locks.LockSupport;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 import javax.crypto.SecretKey;
 import org.apache.bookkeeper.common.profile.ProfileDescriptorIdentity;
 import org.apache.bookkeeper.common.profile.ProfileDescriptorValidator;
@@ -655,6 +658,7 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
     private OwnedListener ownedListener;
     private OnlineHistory onlineHistory;
     private OnlineControlRotation onlineControlRotation;
+    private BookieRotationBlock bookieRotationBlock;
     private PreflightEpisode startupPreflight;
     private SegmentManifestColdPublication coldPublication;
     private ZKProfileReservationStore.ManifestAdmissionMutation manifestAdmissionMutation;
@@ -3036,56 +3040,80 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
     boolean rotatePressuredControl(OwnedListener owner, SegmentManifestColdPublication publication,
             UUID arenaId, Duration timeout, SegmentFileIo io) throws IOException, InterruptedException {
         long deadline = SegmentClosedReconstruction.manifestClosedDeadline(timeout);
+        var executing = execution;
+        if (executing != null && executing.onOwnerThread()) {
+            throw new IllegalStateException("Online manifest control rotation requires an external thread");
+        }
         var target = arenaId == null ? null : members.stream()
                 .filter(candidate -> candidate.identity.arenaId().equals(arenaId)).findFirst()
                 .orElseThrow(() -> new IllegalArgumentException("Arena rotation requires an original manifest member"));
-        OnlineControlRotation operation;
+        var operation = tryStartOnlineRotation(owner, publication, target, deadline, () -> io, false);
+        return operation != null && operation.await();
+    }
+
+    void pollAutomaticBookieRotation(OwnedListener owner, SegmentManifestColdPublication publication,
+            Duration timeout, Supplier<SegmentFileIo> io, ScheduledExecutorService scheduler) {
+        long deadline = SegmentClosedReconstruction.manifestClosedDeadline(timeout);
+        var operation = tryStartOnlineRotation(owner, publication, null, deadline, io, true);
+        if (operation != null) {
+            operation.expireOn(scheduler);
+        }
+    }
+
+    private record BookieRotationBlock(SegmentBookieControlLog.RotationCut cut, IOException failure) { }
+
+    IOException bookieRotationCapacityFailure() {
         synchronized (gate) {
-            if (execution != null && execution.onOwnerThread()) {
-                throw new IllegalStateException("Online manifest control rotation requires an external thread");
-            }
+            return bookieRotationBlock == null ? null : bookieRotationBlock.failure();
+        }
+    }
+
+    private OnlineControlRotation tryStartOnlineRotation(OwnedListener owner,
+            SegmentManifestColdPublication publication, Member target, long deadline, Supplier<SegmentFileIo> io,
+            boolean automatic) {
+        synchronized (gate) {
             if (!onlineRotationOwner(owner, publication) || onlineHistory == null || onlineControlRotation != null
                     || freeing || !bookie.quiescentForRotation()) {
-                return false;
+                return null;
             }
             if (target == null ? bookie.retainedManifestCut() == null || !bookie.rotationRequired()
                     : !target.arena.recoveredManifestImage() || !target.arena.rotationRequired()) {
-                return false;
+                return null;
+            }
+            if (automatic && bookieRotationBlock != null && bookieRotationBlock.cut().equals(bookie.rotationCut())) {
+                return null;
             }
             for (int worker = 0; worker < settings.workers(); worker++) {
                 if (execution.owner(worker).hasPendingCommands()) {
-                    return false;
+                    return null;
                 }
             }
             for (var member : members) {
                 if (!member.files.quiescentForControlRotation(member.arena)) {
-                    return false;
+                    return null;
                 }
             }
             if (!controls.reserveMaintenance()) {
-                return false;
+                return null;
             }
-            operation = new OnlineControlRotation(owner, publication, onlineHistory, target, deadline, io);
+            var operation = new OnlineControlRotation(owner, publication, onlineHistory, target, deadline, io);
             boolean submitted = false;
             try {
                 for (var member : members) {
                     if (!member.allocator.reserveMaintenance()) {
-                        return false;
+                        return null;
                     }
                     operation.arenaReservations++;
                 }
                 onlineControlRotation = operation;
                 submitted = execution.owner(0).submitControl(operation);
-                if (!submitted) {
-                    return false;
-                }
+                return submitted ? operation : null;
             } finally {
                 if (!submitted) {
                     operation.releaseReservations();
                 }
             }
         }
-        return operation.await();
     }
 
     private boolean onlineRotationOwner(OwnedListener owner, SegmentManifestColdPublication publication) {
@@ -3100,7 +3128,7 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
         private final OnlineHistory history;
         private final Member target;
         private final long deadline;
-        private final SegmentFileIo io;
+        private final Supplier<SegmentFileIo> rotationIo;
         private final CompletableFuture<Boolean> result = new CompletableFuture<>();
         private final IsolatedSegmentFiles.ReclamationGuard[] paused = new IsolatedSegmentFiles.ReclamationGuard[
                 members.size()];
@@ -3111,13 +3139,13 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
         private boolean abandoned;
 
         private OnlineControlRotation(OwnedListener owner, SegmentManifestColdPublication publication,
-                OnlineHistory history, Member target, long deadline, SegmentFileIo io) {
+                OnlineHistory history, Member target, long deadline, Supplier<SegmentFileIo> rotationIo) {
             this.owner = owner;
             this.publication = publication;
             this.history = history;
             this.target = target;
             this.deadline = deadline;
-            this.io = io;
+            this.rotationIo = rotationIo;
         }
 
         @Override
@@ -3137,6 +3165,7 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
                     return;
                 }
             }
+            var io = rotationIo.get();
             if (target == null) {
                 var permit = new BookieHistoryRotation(bookie, bookie.retainedManifestCut(), this::checkAuthority);
                 root = bookie.rotateManifestBookie(io, permit);
@@ -3250,6 +3279,12 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
                     accepting = false;
                     execution.stopAdmission();
                 }
+                if (target == null && !retire && !abandoned
+                        && failure instanceof SegmentBookieControlLog.RotationCapacityRefusal capacity) {
+                    bookieRotationBlock = new BookieRotationBlock(bookie.rotationCut(), capacity);
+                } else if (target == null && root != null && failure == null) {
+                    bookieRotationBlock = null;
+                }
                 releaseReservations();
                 if (failure == null) {
                     result.complete(root != null);
@@ -3291,9 +3326,19 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
             }
         }
 
+        private void expireOn(ScheduledExecutorService scheduler) {
+            try {
+                var alarm = scheduler.schedule(this::abandon, Math.max(0, deadline - System.nanoTime()),
+                        TimeUnit.NANOSECONDS);
+                result.whenComplete((confirmed, failure) -> alarm.cancel(false));
+            } catch (RejectedExecutionException stopped) {
+                abandon();
+            }
+        }
+
         private boolean abandon() {
             synchronized (gate) {
-                if (result.isDone()) {
+                if (abandoned || result.isDone() || onlineControlRotation != this) {
                     return false;
                 }
                 abandoned = true;
@@ -4340,6 +4385,7 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
                     controls = null;
                     bookie = null;
                     onlineHistory = null;
+                    bookieRotationBlock = null;
                     bookieGuard = null;
                     for (Member member : members) {
                         member.files = null;

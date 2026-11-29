@@ -2083,25 +2083,11 @@ final class SegmentBookieControlLog implements AutoCloseable {
                 throw new IOException("Bookie rotation requires a quiescent writer and two commit slots");
             }
             if (history != null) {
-                if (reclamation != null) {
-                    // The online lease freezes the same two cuts charged by the final cold readback.
-                    var rows = new SegmentStorageInspector.RecoveryRows(historyRowLimit);
-                    recoveryDependencies(rows);
-                    chargeOriginalCutRows(originalCut, rows);
-                }
                 if (resume == null && (cutHistory == null ? !Objects.equals(publishedCheckpoint, history.base)
                         : !cutHistory.bytes().equals(history.bytes()))) {
                     throw new IOException("First Bookie image would replace the only recoverable original cut");
                 }
-                if (missing > 0) {
-                    int bytes = SegmentControlCheckpoint.reference(1, 0, checkpointSnapshot(history), maxLogBytes)
-                            .payloadBytes();
-                    // A fresh pair adds at most its first 208-byte commit and the image row prefix.
-                    long secondBytes = bytes + (missing == 2 ? 224L : 0);
-                    if (secondBytes > Integer.MAX_VALUE || secondBytes - maxLogBytes > maxLogBytes) {
-                        throw new IOException("Both Bookie checkpoint images and original history exceed the bound");
-                    }
-                }
+                requireManifestRotationCapacity(history, originalCut, missing);
             }
             rotating = Thread.currentThread();
         }
@@ -2236,6 +2222,45 @@ final class SegmentBookieControlLog implements AutoCloseable {
                 }
             }
         }
+    }
+
+    private void requireManifestRotationCapacity(SegmentBookieCutHistory history,
+            RecoveryDependencies originalCut, int missing) throws IOException {
+        try {
+            if (reclamation != null) {
+                // The online lease freezes the same two cuts charged by the final cold readback.
+                var rows = new SegmentStorageInspector.RecoveryRows(historyRowLimit);
+                recoveryDependencies(rows);
+                chargeOriginalCutRows(originalCut, rows);
+            }
+            if (missing > 0) {
+                int bytes = SegmentControlCheckpoint.reference(1, 0, checkpointSnapshot(history), maxLogBytes)
+                        .payloadBytes();
+                // A fresh pair adds at most its first 208-byte commit and the image row prefix.
+                long secondBytes = bytes + (missing == 2 ? 224L : 0);
+                if (secondBytes > Integer.MAX_VALUE || secondBytes - maxLogBytes > maxLogBytes) {
+                    throw new IOException("Both Bookie checkpoint images and original history exceed the bound");
+                }
+            }
+        } catch (IOException capacity) {
+            if (reclamation == null) {
+                throw capacity;
+            }
+            throw new RotationCapacityRefusal(capacity);
+        }
+    }
+
+    /** Deterministic bounds checked without file I/O under the existing online reclamation lease. */
+    static final class RotationCapacityRefusal extends IOException {
+        private RotationCapacityRefusal(IOException cause) {
+            super(cause.getMessage(), cause);
+        }
+    }
+
+    record RotationCut(long physicalGeneration, long appliedSequence) { }
+
+    synchronized RotationCut rotationCut() {
+        return new RotationCut(physicalGeneration.value(), appliedThrough);
     }
 
     /** Retain the active physical roots and latest predecessors; business results remain unchanged. */

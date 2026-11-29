@@ -1138,6 +1138,8 @@ Bookie 在原历史切点与当前末尾分别重放。Arena 在读到原健康 
 
 启动后新增的 ledger 或 terminal 记录可使当前控制与原切点的合计行数超出恢复额度。同一共享 lease 和全图暂停下，轮转在首次写入前按最终回读的口径扣除当前行数，再扣除已验证的原切点行数。额度不足时保留原根、注册及各 Arena writer，共享容量压力继续按原策略暂拒请求。两槽的独立重放和切根后的最终回读仍用于验证成功。
 
+合格的 schema 3 恢复服务发布后，原轮询节拍检查共享 Bookie 的压力信号。自动与显式入口共用一次 CONTROL 准入，读 pin 或在途工作未排空时留待后续节拍。自动提交后由原 scheduler 计时，实际写入与终态排空仍由原 CONTROL 路径处理。合计行数或镜像容量在首写前确定不足时，原 owner 在同一物理代和控制 cut 保留原因并停止自动重投，显式调用仍能返回具体拒绝。自动轮转后，G1 follower 从原 cursor 继续，触发容量拒绝的 SDK 请求仍由调用方处理。
+
 在线轮转自行永久退休时，原 owned service 的 cold worker 通过原 publication 撤销同一 session、同一 nonce 的 `/writable` 和 `/service-info`，继续验证原 marker。该路径由维护失败触发。显式 close 与后台撤销共用原 publication 的互斥边界；原生 multi 回执未知时，等实际回调结束后才再次核验。撤销可以先于本地 I/O 排空完成。此时原控制票据、文件、锁、额度和 native 资源仍由原 owner 持有。
 
 三 Arena、四 DATA 的定向验证使用启用所有权的 macOS APFS/JNI、真实 ZooKeeper 和回环 mTLS。固定 32 KiB Bookie 日志剩余 600 字节时，实际 G1 DELETE 遇到压力门限，Profile 客户端的目标读取返回可重试拒绝。持有实际 DATA 读 pin 时拒绝轮转且写入计数为零。释放 pin 后 Bookie 从第 3 代切到第 4 代，DELETE 在新的根之后应用。目标保持原 listener、注册 session、Arena epoch 和 UWMC，公开 SDK 再写入 3/3/3 ledger，关闭两个 survivor 后从同一目标读回原有和新 ledger。
@@ -1154,7 +1156,7 @@ Bookie 在原历史切点与当前末尾分别重放。Arena 在读到原健康 
 
 行数用例单独通过。近邻 reactor 的 2 项在线 socket 和 2 项 Bookie 控制测试全部通过，覆盖正常轮转、自行超时撤销、轮转后的恢复依赖和 terminal 首次结果保留。两组均无失败、错误、跳过及重试，Spotless 与 Checkstyle 通过。源码和回执位于 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-bookie-row-budget-parent-2a5ec6d9`。
 
-该入口只轮转共享 Bookie。在线首次捕获 Bookie 历史区、自动触发、掉电及生产长期压力验收仍开放。
+该自动路径覆盖从 schema 3 恢复后受压的共享 Bookie。在线首次捕获 Bookie 历史区、掉电及生产长期压力验收仍开放。
 
 ### 已接续 Arena 的在线显式轮转
 
