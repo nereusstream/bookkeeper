@@ -82,7 +82,7 @@ final class SegmentManifestOwnedService implements AutoCloseable {
         }
     }
 
-    private record AutomaticBookieRotation(Duration timeout, Supplier<SegmentFileIo> io) { }
+    private record AutomaticRotation(Duration timeout, Duration arenaDrainTimeout, Supplier<SegmentFileIo> io) { }
 
     private final Object gate = new Object();
     private final ReentrantLock closeGate = new ReentrantLock();
@@ -101,7 +101,7 @@ final class SegmentManifestOwnedService implements AutoCloseable {
     private ManifestSegmentStorage.OwnedListener ownedListener;
     private SegmentManifestColdPublication publication;
     private SegmentProfileDeleteFollower follower;
-    private AutomaticBookieRotation automaticBookieRotation;
+    private AutomaticRotation automaticRotation;
     private CompletableFuture<Void> recoveryTerminal = CompletableFuture.completedFuture(null);
 
     SegmentManifestOwnedService(ManifestSegmentStorage storage, Startup startup,
@@ -113,7 +113,7 @@ final class SegmentManifestOwnedService implements AutoCloseable {
         storage.requireLoopbackTransport(transport);
         readiness = new Generation(transport.readinessGeneration());
         if (startup.recovery() != null) {
-            automaticBookieRotation = new AutomaticBookieRotation(startup.timeout(), SegmentFileIo::new);
+            automaticRotation = new AutomaticRotation(startup.timeout(), startup.timeout(), SegmentFileIo::new);
         }
     }
 
@@ -229,26 +229,30 @@ final class SegmentManifestOwnedService implements AutoCloseable {
     }
 
     /** The existing service tick only attempts admission. Actual maintenance belongs to CONTROL I/O. */
-    void pollAutomaticBookieRotation() {
+    void pollAutomaticRotation() {
         ManifestSegmentStorage.OwnedListener listener;
         SegmentManifestColdPublication original;
-        AutomaticBookieRotation automation;
+        AutomaticRotation automation;
         synchronized (gate) {
-            if (retired || !startupFinished || automaticBookieRotation == null) {
+            if (retired || !startupFinished || automaticRotation == null) {
                 return;
             }
             listener = ownedListener;
             original = publication;
-            automation = automaticBookieRotation;
+            automation = automaticRotation;
         }
-        storage.pollAutomaticBookieRotation(listener, original, automation.timeout(), automation.io(),
-                startup.scheduler());
+        storage.pollAutomaticRotation(listener, original, automation.timeout(), automation.arenaDrainTimeout(),
+                startup.pollInterval(), automation.io(), startup.scheduler());
     }
 
     /** Select which path wins in the controlled fixture, or inject an actual I/O deadline window. */
-    void configureAutomaticBookieRotationForTest(Duration timeout, Supplier<SegmentFileIo> io) {
+    void configureAutomaticRotationForTest(Duration timeout, Supplier<SegmentFileIo> io) {
+        configureAutomaticRotationForTest(timeout, timeout, io);
+    }
+
+    void configureAutomaticRotationForTest(Duration timeout, Duration arenaDrainTimeout, Supplier<SegmentFileIo> io) {
         synchronized (gate) {
-            automaticBookieRotation = io == null ? null : new AutomaticBookieRotation(timeout, io);
+            automaticRotation = io == null ? null : new AutomaticRotation(timeout, arenaDrainTimeout, io);
         }
     }
 

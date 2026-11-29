@@ -1182,6 +1182,10 @@ Arena 身份查询回归、原 Bookie 身份查询回归和显式 Arena 轮转�
 
 合法分配可使运行中的 Arena 超过启动时配置的恢复行数额度。全图暂停并取得原 writer 的排除权后，在线维护先按镜像验算的行数口径检查当前状态。额度不足时，在写镜像、提交 checkpoint 或写发布页前拒绝。原注册、writer 和 CLOSE 预留继续有效，受压成员仍按原策略暂拒请求。每份新镜像写成后仍独立重放并验算。后续离线维护使用其自身配置的额度重新验证。
 
+已发布服务的原轮询也会选择实际从 schema 4 恢复且控制日志受压的 Arena。共享 Bookie 有可处理压力时优先。Arena 选中前，健康邻居继续服务。选中后短暂停止接纳全图的新读写、冲突控制、G1 提交及 FREE，让已接纳的回调、refill、读 pin 和 I/O 排空。排空阶段不占用 CONTROL 票或保护 lease。满足排空条件时，在同一 gate 交接给原在线轮转并开始独立的操作期限。
+
+未提交 CONTROL 的排空达到期限时，原 scheduler 撤下暂停，至少留出一个轮询间隔服务健康邻居，并保留原注册和成员压力。后续节拍可再次检查。首写前确定的行数或镜像容量拒绝按成员及实际物理代、控制 cut 保留，同一 cut 停止自动重投，显式请求可取得原原因。已提交 CONTROL 后的期限沿用原注册撤销和真实终态排空。业务请求由调用方决定是否重发。
+
 在 macOS APFS/JNI、真实 ZooKeeper 与回环 mTLS 的三 Arena 四 DATA 夹具中，控制上限保持 32 KiB，实际 ADD 的 pool refill 在余 800 字节时触发容量门限，其他成员仍可读取。显式轮转将选中成员从第 3 代切至第 4 代，原 writer 的第 6 epoch 和注册 session 延续。公开 SDK 从同成员的新 grant 写入 3/3/3 ledger。关盘后物理后缀实有 ALLOC_POOL 和健康 CLOSE，交替屏蔽另一槽后可读回原、新 payload。
 
 首槽发布页真实 force 返回时挂起，第二槽未开始。轮转期限先到，独立连接在调用方 close 之前观察两处临时注册撤销，原 session 仍可读取持久路径。实际 I/O 未终结时保留七把锁和 DATA/CONTROL 额度。排空后释放资源，原根和一笔已发布 checkpoint 仍在。物理日志没有健康 CLOSE，新 owner 启动拒绝且不再写入。该窗口为同进程注入。
@@ -1191,6 +1195,12 @@ Arena 身份查询回归、原 Bookie 身份查询回归和显式 Arena 轮转�
 行数额度回归在同一 macOS APFS/JNI、ZooKeeper 与回环 mTLS 夹具中从磁盘恢复 schema 4，控制上限为 32 KiB，启动恢复额度固定为 32 行。正常 allocator 持久化 32 个额外 grant，再由真实 ALLOC_POOL 提交在余 608 字节时触发容量门限。父版在额度拒绝前从序号 143 推进到 145，writer 失去准入。修复版拒绝时无写入，原日志、两份镜像和发布页字节相同，原注册和 writer 持续有效，其他成员仍可读取。原 writer 随后写出 192 字节的健康 CLOSE，重新取得全图锁的离线 owner 使用 64 行额度完成物理代 3→4 的轮转。
 
 修复版的行数用例单独通过。近邻 reactor 中，在线 Arena 成功和中途超时的 2 项 socket 用例与 48 项 Arena 控制测试全部通过。两组均无失败、错误、跳过及重试，Spotless 与 Checkstyle 通过。源码和回执位于 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-arena-row-budget-parent-259c0891`。
+
+自动排空验证延续真实 32 KiB、三 Arena 四 DATA 夹具。余 800 字节的真实 ALLOC_POOL 压力触发后，健康邻居持读 pin 并持续发出 socket 读。父版邻居读持续成功，未进入全图排空。修复版先返回暂拒，测试的 600 ms 排空窗口到期后，同一 pin 仍持有，健康邻居又读成功。该阶段没有提交 CONTROL，两份镜像、日志切点 142 和原注册保持。放行 pin 后原轮询自动切换第 3→4 代，原 epoch 6、session 和 UWMC 保留，公开 SDK 从新 grant 写读，两个独立 OPEN 镜像均可配合健康 CLOSE 冷恢复。
+
+在固定 32 行场景，自动 Arena 经多个节拍只作一次确定性尝试，零写，显式调用仍返回原行数拒绝，邻居和原 writer 保持可用。原 writer 健康关闭后，由独立离线 owner 在自身额度下复验。
+
+最终源码在同一 reactor 通过 6 项定向 socket 用例，零失败、错误、跳过及重试，Spotless 与 Checkstyle 通过。回执位于 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-auto-arena-parent-66a6aa4d`。
 
 ### 轮转图的跨 JVM 冷启动
 

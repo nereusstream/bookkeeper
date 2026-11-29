@@ -1945,12 +1945,20 @@ final class SegmentArenaControlLog implements AutoCloseable {
                     throw new IOException("Arena quarantine notification is still in flight");
                 }
             }
-            if (protectedWriter != null && continuation != null) {
-                // The paused writer can outgrow its startup row bound. Reject before any checkpoint I/O.
-                chargeRecoveryRows(new SegmentStorageInspector.RecoveryRows(continuation.maximumRows()));
-            }
-            if (authority != null && missing > 0) {
-                requireManifestRotationImageSpace(continuation != null, missing);
+            boolean onlineContinuation = protectedWriter != null && continuation != null;
+            try {
+                if (onlineContinuation) {
+                    // The paused writer can outgrow its startup row bound. Reject before any checkpoint I/O.
+                    chargeRecoveryRows(new SegmentStorageInspector.RecoveryRows(continuation.maximumRows()));
+                }
+                if (authority != null && missing > 0) {
+                    requireManifestRotationImageSpace(continuation != null, missing);
+                }
+            } catch (IOException capacity) {
+                if (!onlineContinuation) {
+                    throw capacity;
+                }
+                throw new RotationCapacityRefusal(capacity);
             }
             rotating = Thread.currentThread();
         }
@@ -3400,6 +3408,19 @@ final class SegmentArenaControlLog implements AutoCloseable {
 
     synchronized long appliedThrough() {
         return appliedThrough;
+    }
+
+    /** Determinate refusal before reserving any checkpoint I/O for the paused writer. */
+    static final class RotationCapacityRefusal extends IOException {
+        private RotationCapacityRefusal(IOException cause) {
+            super(cause.getMessage(), cause);
+        }
+    }
+
+    record RotationCut(long physicalGeneration, long appliedSequence) { }
+
+    synchronized RotationCut rotationCut() {
+        return new RotationCut(physicalGeneration.value(), appliedThrough);
     }
 
     private void selectRotation() throws IOException {
