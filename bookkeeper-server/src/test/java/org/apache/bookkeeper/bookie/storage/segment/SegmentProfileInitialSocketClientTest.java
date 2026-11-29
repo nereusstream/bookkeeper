@@ -22533,7 +22533,7 @@ public class SegmentProfileInitialSocketClientTest {
             session = manifestContinuationSession(active);
             assertRegisteredManifest(registry, bookieId, bound, 3, session);
             var storage = manifestField(active, "storage", ManifestSegmentStorage.class);
-            churn = runManifestChurn(fixture, layout, recovery, sdk, storage, bound);
+            churn = runManifestChurn(fixture, layout, recovery, sdk, storage, bound, registry, nativeState);
             assertRegisteredManifest(registry, bookieId, bound, 3, session);
             for (int ordinal = 0; ordinal < manifest.arenas().size(); ordinal++) {
                 var arena = manifestMember(storage, ordinal, "arena", SegmentArenaControlLog.class);
@@ -22692,7 +22692,8 @@ public class SegmentProfileInitialSocketClientTest {
 
     private ChurnResult runManifestChurn(Fixture fixture, ManifestWireLayout layout,
             ManifestSegmentStorage.RecoveryStartup recovery, BookKeeper sdk, ManifestSegmentStorage storage,
-            InetSocketAddress address) throws Exception {
+            InetSocketAddress address, ZKProfileRegistrationStore registry, ManifestSwitchNative nativeState)
+            throws Exception {
         var manifest = layout.manifest();
         var bookie = manifestField(storage, "bookie", SegmentBookieControlLog.class);
         int ordinal = manifest.arenaForShard(0);
@@ -22714,6 +22715,8 @@ public class SegmentProfileInitialSocketClientTest {
         var metadata = new ProfileLedgerMetadataStore(fixture.zk, (AbstractZkLedgerManager) fixture.manager,
                 ZooDefs.Ids.OPEN_ACL_UNSAFE, Duration.ofSeconds(5));
         var deletes = new ProfileDeleteCoordinator(fixture.reservations, metadata, fixture.cold);
+        var target = new ProfileDeleteRecord.Target(manifest.bookieId().toString(), manifest.incarnation().value());
+        ProfileDeleteRecord.Manifest deleted52 = null;
         var samples = new ArrayList<ChurnRecoveryCut>();
         samples.add(observeChurnRecoveryCut("initial", layout, storage, bookie, maximum));
         assertTrue(samples.get(0).total() <= maximum);
@@ -22757,7 +22760,8 @@ public class SegmentProfileInitialSocketClientTest {
                 }
                 samples.add(observeChurnRecoveryCut("CLOSE-" + ledger, layout, storage, bookie, maximum));
                 if (!last) {
-                    assertEquals(context, commitManifestColdDelete(deletes, sdk, ledger).ledger());
+                    var deleted = commitManifestColdDelete(deletes, sdk, ledger);
+                    assertEquals(context, deleted.ledger());
                     long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
                     while (!bookie.hasTerminalTombstone(context) && System.nanoTime() < deadline) {
                         LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(5));
@@ -22765,11 +22769,19 @@ public class SegmentProfileInitialSocketClientTest {
                     assertTrue(bookie.hasTerminalTombstone(context));
                     assertNotNull(bookie.deleteAppliedCursor());
                     samples.add(observeChurnRecoveryCut("DELETE-" + ledger, layout, storage, bookie, maximum));
+                    if (ledger == 52) {
+                        deleted52 = deleted;
+                        assertEquals(previous, arena.currentAllocation(previous.allocationId()));
+                        assertChurnPhysicalDelete(fixture, registry, nativeState, sdk, deletes, target, deleted,
+                                bookie, arena, false);
+                    }
                 }
             }
             assertReadPayload(direct, anchor, bytes(900, 7));
             assertReadPayload(direct, neighbor, bytes(900, 7));
         }
+        assertNotNull(deleted52);
+        assertChurnPhysicalDelete(fixture, registry, nativeState, sdk, deletes, target, deleted52, bookie, arena, true);
         var hot = manifestHotCoordinates(storage, contexts.get(0), anchor);
         assertTrue(hot.occupied() < hot.maximum());
         long physical = bookie.rotationCut().physicalGeneration();
@@ -22791,6 +22803,88 @@ public class SegmentProfileInitialSocketClientTest {
                 maximum, hot.occupied(), hot.maximum(), physical,
                 layout.limits().controlLogBytes() - Files.size(bookieJournal));
         return new ChurnResult(result, previous);
+    }
+
+    private static void assertChurnPhysicalDelete(Fixture fixture, ZKProfileRegistrationStore registry,
+            ManifestSwitchNative nativeState, BookKeeper sdk, ProfileDeleteCoordinator deletes,
+            ProfileDeleteRecord.Target target, ProfileDeleteRecord.Manifest deleted, SegmentBookieControlLog bookie,
+            SegmentArenaControlLog arena, boolean reclaimed) throws Exception {
+        var registered = registry.readPeer(target.bookie()).peer();
+        assertNotNull(registered);
+        var connection = ProfileInitialControlClient.connectRegistered(fixture.clientGroup, fixture.peerTls, registry,
+                registered, fixture.cold, 2, Duration.ofSeconds(5));
+        try {
+            var client = connection.completion().get(5, TimeUnit.SECONDS);
+            boolean supported = client.hello().capabilities().contains(ProfilePhysicalDeleteCodec.CAPABILITY);
+            assertFalse(client.hello().capabilities().contains(ProfileInitialControlCodec.DELETE_APPLY_CAPABILITY));
+            var reader = nativeState.reservations();
+            var metadata = nativeState.metadata();
+            long bookieCut = bookie.appliedThrough();
+            long arenaCut = arena.appliedThrough();
+            if (reclaimed && supported) {
+                var limited = deletes.beginAwaitPhysicalDeletion(deleted, Map.of(target, client), sdk.getClientCtx(),
+                        1, 1, Duration.ofSeconds(15));
+                var refused = limited.result().get(20, TimeUnit.SECONDS);
+                limited.completion().get(5, TimeUnit.SECONDS);
+                assertEquals(ProfileDeleteCoordinator.PhysicalStatus.PENDING, refused.status());
+                assertEquals(ProfilePhysicalDeleteCodec.Outcome.LIMIT, refused.targets().get(target).outcome());
+                assertEquals(1, refused.targets().get(target).reply().scannedAllocations());
+                assertEquals(ZKProfileReservationStore.PhysicalReceiptStatus.ABSENT,
+                        reader.readPhysicalDeleteReceipt(metadata, deleted, target).status());
+                System.out.printf("UW_MANIFEST_UIC8_LIMIT allocations=1 receipt=ABSENT cuts=%d/%d%n", bookieCut,
+                        arenaCut);
+            }
+            var attempt = deletes.beginAwaitPhysicalDeletion(deleted, Map.of(target, client), sdk.getClientCtx(),
+                    64, 1, Duration.ofSeconds(15));
+            var result = attempt.result().get(20, TimeUnit.SECONDS);
+            attempt.completion().get(5, TimeUnit.SECONDS);
+            assertEquals(ProfileDeleteCoordinator.PhysicalStatus.PENDING, result.status());
+            var observed = result.targets().get(target);
+            var stored = reader.readPhysicalDeleteReceipt(metadata, deleted, target);
+            System.out.printf("UW_MANIFEST_UIC8 reclaimed=%b capability=%b outcome=%s receipt=%s cuts=%d/%d"
+                            + " scanned=%d%n", reclaimed, supported, observed.outcome(), stored.status(), bookieCut,
+                    arenaCut, observed.reply() == null ? 0 : observed.reply().scannedAllocations());
+            assertEquals(bookieCut, bookie.appliedThrough());
+            assertEquals(arenaCut, arena.appliedThrough());
+            if (!reclaimed) {
+                assertNotEquals(ProfilePhysicalDeleteCodec.Outcome.REUSABLE, observed.outcome());
+                assertEquals(ZKProfileReservationStore.PhysicalReceiptStatus.ABSENT, stored.status());
+                if (supported) {
+                    assertEquals(ProfilePhysicalDeleteCodec.Outcome.PENDING, observed.outcome());
+                    assertTrue(observed.reply().scannedAllocations() > 0);
+                }
+                return;
+            }
+            assertTrue("Published adopted target must advertise the existing UIC8 capability", supported);
+            assertEquals(ProfilePhysicalDeleteCodec.Outcome.REUSABLE, observed.outcome());
+            assertEquals(ZKProfileReservationStore.PhysicalReceiptStatus.FOUND, stored.status());
+            var event = reader.readLedgerDeleteDelivery(metadata, deleted.ledger().ledgerId(), target).event();
+            assertArrayEquals(event.encode(), stored.receipt().event().encode());
+            assertEquals(target, stored.receipt().event().target());
+            assertEquals(deleted.ledger(), stored.receipt().event().ledger());
+            assertFalse(Arrays.equals(new byte[16], stored.receipt().birthId()));
+            assertEquals(observed.reply(), stored.receipt().reply());
+            assertEquals(bookieCut, observed.reply().bookieCut());
+            assertEquals(arenaCut, observed.reply().arenaCut());
+            assertTrue(observed.reply().scannedAllocations() > 1);
+            assertEquals(0, observed.reply().compactions());
+            assertEquals(0, observed.reply().freedAllocations());
+            assertEquals(0, observed.reply().sourceBytesRetired());
+            assertEquals(0, observed.reply().destinationBytes());
+            for (var other : deleted.targets()) {
+                if (!other.equals(target)) {
+                    assertEquals(ZKProfileReservationStore.PhysicalReceiptStatus.ABSENT,
+                            reader.readPhysicalDeleteReceipt(metadata, deleted, other).status());
+                }
+            }
+            assertArrayEquals(deleted.encode(), reader.readLogicalDeletion(metadata, deleted.ledger().ledgerId(),
+                    deleted.seal().requestId()).manifest().encode());
+            System.out.printf("UW_MANIFEST_UIC8_NATIVE ledger=%d target=%s delivery=%d birth=%s aggregate=%s%n",
+                    deleted.ledger().ledgerId(), target.bookie(), event.sequence(),
+                    java.util.HexFormat.of().formatHex(stored.receipt().birthId()), result.status());
+        } finally {
+            connection.closeAsync().get(5, TimeUnit.SECONDS);
+        }
     }
 
     private static void awaitChurnExtentFree(Fixture fixture, SegmentArenaControlLog arena, IsolatedSegmentFiles files,

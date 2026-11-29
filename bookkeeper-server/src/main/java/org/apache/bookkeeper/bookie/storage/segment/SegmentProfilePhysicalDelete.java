@@ -17,6 +17,7 @@
  */
 package org.apache.bookkeeper.bookie.storage.segment;
 
+import java.io.IOException;
 import java.time.Duration;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
@@ -25,9 +26,10 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BooleanSupplier;
 import org.apache.bookkeeper.common.profile.wire.ProfileLedgerContext;
 
-/** Explicit local physical retirement through the original index/COPY/MOVE/FREE services.
+/** Local physical deletion observation and retirement through the original storage services.
  * REUSABLE reports Arena reuse, never filesystem shrink, secure erase, cluster completion or history GC. */
 public final class SegmentProfilePhysicalDelete {
     private SegmentProfilePhysicalDelete() { }
@@ -40,9 +42,50 @@ public final class SegmentProfilePhysicalDelete {
 
     public record Attempt(CompletableFuture<Result> result, CompletableFuture<Void> completion) { }
 
+    interface Target {
+        Status prepare(long deadline, BooleanSupplier stopped) throws IOException;
+
+        boolean cleanup(IsolatedSegmentStorage.IndexCheckpointRequest request);
+
+        CompletableFuture<IsolatedSegmentStorage.DeletedScan> scan(int maximum);
+
+        boolean compact(IsolatedSegmentStorage.DeletedScan scan, IsolatedSegmentStorage.CompactionRequest request)
+                throws IOException;
+
+        default void requireReusable() throws IOException { }
+
+        default void release() { }
+    }
+
     static Attempt begin(IsolatedSegmentStorage storage, ProfileLedgerContext context, ThreadPoolExecutor cold,
             AtomicBoolean active, int maximumAllocations, int maximumCompactions, Duration timeout) {
         Objects.requireNonNull(context, "context");
+        return begin(new Target() {
+            @Override
+            public Status prepare(long deadline, BooleanSupplier stopped) {
+                return storage.physicalDeletePrecondition(context);
+            }
+
+            @Override
+            public boolean cleanup(IsolatedSegmentStorage.IndexCheckpointRequest request) {
+                return storage.reclaimTerminalEntries(request);
+            }
+
+            @Override
+            public CompletableFuture<IsolatedSegmentStorage.DeletedScan> scan(int maximum) {
+                return storage.inspectDeletedInstance(context, maximum);
+            }
+
+            @Override
+            public boolean compact(IsolatedSegmentStorage.DeletedScan scan,
+                    IsolatedSegmentStorage.CompactionRequest request) throws IOException {
+                return storage.compactDeletedWindow(context, scan.victims(), request);
+            }
+        }, cold, active, maximumAllocations, maximumCompactions, timeout);
+    }
+
+    static Attempt begin(Target target, ThreadPoolExecutor cold, AtomicBoolean active,
+            int maximumAllocations, int maximumCompactions, Duration timeout) {
         Objects.requireNonNull(cold, "cold");
         Objects.requireNonNull(timeout, "timeout");
         if (maximumAllocations < 1 || maximumAllocations > 4096 || maximumCompactions < 1
@@ -71,8 +114,7 @@ public final class SegmentProfilePhysicalDelete {
         long deadline = System.nanoTime() + timeout.toNanos();
         try {
             cold.execute(() -> {
-                var operation = new Operation(storage, context, maximumAllocations, maximumCompactions,
-                        deadline, stopped);
+                var operation = new Operation(target, maximumAllocations, maximumCompactions, deadline, stopped);
                 Result value;
                 try {
                     value = operation.run();
@@ -81,14 +123,18 @@ public final class SegmentProfilePhysicalDelete {
                     value = operation.result(Status.PENDING, -1, -1);
                 } catch (TimeoutException timedOut) {
                     value = operation.result(Status.PENDING, -1, -1);
-                } catch (ExecutionException | RuntimeException failed) {
+                } catch (IOException | ExecutionException | RuntimeException failed) {
                     operation.failure = failed instanceof ExecutionException ? failed.getCause() : failed;
                     value = operation.result(Status.UNKNOWN, -1, -1);
                 } finally {
                     // Stop/cancel/deadline do not abort a queued index scan, COPY, force, owner apply or FREE.
                     operation.child.whenComplete((result, failure) -> {
-                        active.set(false);
-                        completion.complete(null);
+                        try {
+                            target.release();
+                        } finally {
+                            active.set(false);
+                            completion.complete(null);
+                        }
                     });
                 }
                 caller.complete(value);
@@ -106,8 +152,7 @@ public final class SegmentProfilePhysicalDelete {
     }
 
     private static final class Operation {
-        private final IsolatedSegmentStorage storage;
-        private final ProfileLedgerContext context;
+        private final Target target;
         private final int maximumAllocations;
         private final int maximumCompactions;
         private final long deadline;
@@ -120,18 +165,20 @@ public final class SegmentProfilePhysicalDelete {
         private long destinationBytes;
         private Throwable failure;
 
-        private Operation(IsolatedSegmentStorage storage, ProfileLedgerContext context, int maximumAllocations,
-                int maximumCompactions, long deadline, AtomicBoolean stopped) {
-            this.storage = storage;
-            this.context = context;
+        private Operation(Target target, int maximumAllocations, int maximumCompactions, long deadline,
+                AtomicBoolean stopped) {
+            this.target = target;
             this.maximumAllocations = maximumAllocations;
             this.maximumCompactions = maximumCompactions;
             this.deadline = deadline;
             this.stopped = stopped;
         }
 
-        private Result run() throws InterruptedException, ExecutionException, TimeoutException {
-            var precondition = storage.physicalDeletePrecondition(context);
+        private Result run() throws IOException, InterruptedException, ExecutionException, TimeoutException {
+            if (stop()) {
+                return result(Status.PENDING, -1, -1);
+            }
+            var precondition = target.prepare(deadline, this::stop);
             if (precondition != null) {
                 return result(precondition, -1, -1);
             }
@@ -141,7 +188,7 @@ public final class SegmentProfilePhysicalDelete {
             var cleanup = new CompletableFuture<IsolatedSegmentStorage.IndexCheckpointResult>();
             var cleanupTerminal = new CompletableFuture<Void>();
             child = cleanupTerminal;
-            if (!storage.reclaimTerminalEntries(new IsolatedSegmentStorage.IndexCheckpointRequest(
+            if (!target.cleanup(new IsolatedSegmentStorage.IndexCheckpointRequest(
                     (result, failure) -> complete(cleanup, result, failure), () -> cleanupTerminal.complete(null)))) {
                 cleanup.complete(null);
                 cleanupTerminal.complete(null);
@@ -158,11 +205,12 @@ public final class SegmentProfilePhysicalDelete {
                 if (stop()) {
                     return result(Status.PENDING, -1, -1);
                 }
-                var scanned = storage.inspectDeletedInstance(context, maximumAllocations - scannedAllocations);
+                var scanned = target.scan(maximumAllocations - scannedAllocations);
                 child = scanned;
                 var observed = await(scanned);
                 scannedAllocations = Math.addExact(scannedAllocations, observed.scanned());
                 if (observed.complete()) {
+                    target.requireReusable();
                     return result(Status.REUSABLE, observed.bookieCut(), observed.arenaCut());
                 }
                 if (observed.victims().isEmpty() || compactions == maximumCompactions) {
@@ -175,7 +223,7 @@ public final class SegmentProfilePhysicalDelete {
                 var compactTerminal = new CompletableFuture<Void>();
                 child = compactTerminal;
                 try {
-                    if (!storage.compactDeletedWindow(context, observed.victims(),
+                    if (!target.compact(observed,
                             new IsolatedSegmentStorage.CompactionRequest(
                                     (result, failure) -> complete(compacted, result, failure),
                                     () -> compactTerminal.complete(null)))) {
@@ -183,7 +231,7 @@ public final class SegmentProfilePhysicalDelete {
                         compactTerminal.complete(null);
                         return result(Status.PENDING, -1, -1);
                     }
-                } catch (java.io.IOException changed) {
+                } catch (IOException changed) {
                     compacted.complete(null);
                     compactTerminal.complete(null);
                     return result(Status.PENDING, -1, -1);

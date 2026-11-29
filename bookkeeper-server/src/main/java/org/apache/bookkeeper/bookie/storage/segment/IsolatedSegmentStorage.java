@@ -1543,6 +1543,7 @@ final class IsolatedSegmentStorage implements AutoCloseable, SegmentProfileAddHa
     }
 
     /** Explicit cold physical deletion; global completion/retention and strong access revocation are separate. */
+    @Override
     public SegmentProfilePhysicalDelete.Attempt reclaimDeletedLedger(ProfileLedgerContext context,
             ThreadPoolExecutor cold, int maxAllocations, int maxCompactions, Duration timeout) {
         return SegmentProfilePhysicalDelete.begin(this, context, cold, physicalDeleteRunning,
@@ -1562,7 +1563,8 @@ final class IsolatedSegmentStorage implements AutoCloseable, SegmentProfileAddHa
         }
     }
 
-    boolean hasAppliedDeleteEvent(org.apache.bookkeeper.common.profile.control.ProfileControlRequest request) {
+    @Override
+    public boolean hasAppliedDeleteEvent(ProfileControlRequest request) {
         synchronized (gate) {
             return accepting && execution != null && execution.accepting()
                     && bookie.matchesScope(config, identity) && bookie.hasAppliedDeleteEvent(request);

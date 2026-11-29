@@ -31,6 +31,7 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.apache.bookkeeper.common.profile.EngineProfile;
@@ -103,10 +104,14 @@ final class SegmentProfileAddHandler extends ChannelInboundHandlerAdapter {
 
         SegmentBookieControlLog.NormalRejection submitProfileLac(ProfileOperationCodec.WriteLac request,
                 SegmentBookieControlDriver.LacCompletion completion);
+
+        boolean hasAppliedDeleteEvent(ProfileControlRequest request);
+
+        SegmentProfilePhysicalDelete.Attempt reclaimDeletedLedger(ProfileLedgerContext context,
+                ThreadPoolExecutor cold, int maxAllocations, int maxCompactions, Duration timeout);
     }
 
     private final DataOperations data;
-    private final IsolatedSegmentStorage storage;
     private final TLSContextFactory tls;
     private final String trustDomain;
     private final ProfileHello.Server hello;
@@ -146,19 +151,7 @@ final class SegmentProfileAddHandler extends ChannelInboundHandlerAdapter {
         this(storage, tls, trustDomain, hello, maxEntryBytes, maxPending, control, null);
     }
 
-    SegmentProfileAddHandler(IsolatedSegmentStorage storage, TLSContextFactory tls, String trustDomain,
-                             ProfileHello.Server hello, int maxEntryBytes, int maxPending,
-                             SegmentProfileControlConfig control, SegmentProfileReadConfig read) {
-        this(storage, storage, tls, trustDomain, hello, maxEntryBytes, maxPending, control, read);
-    }
-
-    SegmentProfileAddHandler(ManifestSegmentStorage storage, TLSContextFactory tls, String trustDomain,
-                             ProfileHello.Server hello, int maxEntryBytes, int maxPending,
-                             SegmentProfileControlConfig control, SegmentProfileReadConfig read) {
-        this(storage, null, tls, trustDomain, hello, maxEntryBytes, maxPending, control, read);
-    }
-
-    private SegmentProfileAddHandler(DataOperations data, IsolatedSegmentStorage storage, TLSContextFactory tls,
+    SegmentProfileAddHandler(DataOperations data, TLSContextFactory tls,
                                      String trustDomain, ProfileHello.Server hello, int maxEntryBytes, int maxPending,
                                      SegmentProfileControlConfig control, SegmentProfileReadConfig read) {
         this.read = read;
@@ -168,7 +161,6 @@ final class SegmentProfileAddHandler extends ChannelInboundHandlerAdapter {
         this.control = control;
         this.data = Objects.requireNonNull(data, "data");
         physicalControl = control == null ? null : data.profileInstallStore(control.timeout());
-        this.storage = storage;
         this.tls = Objects.requireNonNull(tls, "tls");
         this.trustDomain = Objects.requireNonNull(trustDomain, "trustDomain");
         this.hello = Objects.requireNonNull(hello, "hello");
@@ -389,6 +381,11 @@ final class SegmentProfileAddHandler extends ChannelInboundHandlerAdapter {
 
     static ProfileHello.Server hello(SegmentFileHeader identity, long readinessGeneration, boolean control,
             boolean delete, SegmentProfileReadConfig read) {
+        return hello(identity, readinessGeneration, control, delete, delete, read);
+    }
+
+    static ProfileHello.Server hello(SegmentFileHeader identity, long readinessGeneration, boolean control,
+            boolean deleteApply, boolean physicalDelete, SegmentProfileReadConfig read) {
         var capabilities = new ArrayList<ProfileHello.Capability>();
         if (control) {
             capabilities.add(new ProfileHello.Capability(ProfileInitialControlCodec.CAPABILITY_ID,
@@ -401,8 +398,10 @@ final class SegmentProfileAddHandler extends ChannelInboundHandlerAdapter {
                     ProfileInitialControlCodec.RECOVERY_CLOSE_SCHEMA));
             capabilities.add(ProfileInitialControlCodec.TERMINAL_CLOSE_CAPABILITY);
             capabilities.add(ProfileInitialControlCodec.TERMINAL_BOUNDARY_CAPABILITY);
-            if (delete) {
+            if (deleteApply) {
                 capabilities.add(ProfileInitialControlCodec.DELETE_APPLY_CAPABILITY);
+            }
+            if (physicalDelete) {
                 capabilities.add(ProfilePhysicalDeleteCodec.CAPABILITY);
             }
         }
@@ -719,7 +718,7 @@ final class SegmentProfileAddHandler extends ChannelInboundHandlerAdapter {
                 if (admit && !admitControl(ctx, request)) {
                     return new TransitionResult(ProfileControlResult.Outcome.TRANSIENT_RECONCILING, 0, false);
                 }
-                boolean applied = storage.hasAppliedDeleteEvent(transition.request());
+                boolean applied = data.hasAppliedDeleteEvent(transition.request());
                 return new TransitionResult(applied
                         ? ProfileControlResult.Outcome.ALREADY_APPLIED : ProfileControlResult.Outcome.NOT_FOUND,
                         0, applied);
@@ -765,7 +764,7 @@ final class SegmentProfileAddHandler extends ChannelInboundHandlerAdapter {
                     var context = new ProfileLedgerContext(parsed.deletion().scope().ledgerId(),
                             parsed.deletion().scope().ledgerInstanceId(),
                             parsed.deletion().scope().descriptorIdentity().toBytes());
-                    var attempt = storage.reclaimDeletedLedger(context, control.executor(),
+                    var attempt = data.reclaimDeletedLedger(context, control.executor(),
                             parsed.maximumAllocations(), parsed.maximumCompactions(),
                             Duration.ofMillis(parsed.timeoutMillis()));
                     attempt.completion().whenComplete((ignored, failure) -> request.endControl());

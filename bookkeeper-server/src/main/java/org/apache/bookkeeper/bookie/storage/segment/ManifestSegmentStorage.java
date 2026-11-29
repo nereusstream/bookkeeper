@@ -54,8 +54,10 @@ import java.util.concurrent.FutureTask;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.LockSupport;
 import java.util.function.BooleanSupplier;
@@ -672,6 +674,8 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
     private OnlineControlRotation onlineControlRotation;
     private ManifestIndexCleanup indexCleanup;
     private ManifestCompaction manifestCompaction;
+    private ManifestPhysicalDelete physicalDelete;
+    private final AtomicBoolean physicalDeleteRunning = new AtomicBoolean();
     private BookieRotationBlock bookieRotationBlock;
     private MaintenanceDrain maintenanceDrain;
     private long automaticArenaRetryAt = System.nanoTime();
@@ -3355,6 +3359,7 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
                 }
             }
             if (onlineControlRotation != null || indexCleanup != null || manifestCompaction != null || freeing
+                    || physicalDelete != null
                     || onlineHistory == null
                     || !onlineRotationOwner(owner, publication)) {
                 clearMaintenanceDrain();
@@ -3944,7 +3949,7 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
 
     private boolean maintenancePausesAdmission() {
         return onlineControlRotation != null || maintenanceDrain != null || indexCleanup != null
-                || manifestCompaction != null;
+                || manifestCompaction != null || physicalDelete != null;
     }
 
     private record BookieRotationBlock(SegmentBookieControlLog.RotationCut cut, IOException failure) { }
@@ -3969,6 +3974,7 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
             MaintenanceDrain drain) {
         synchronized (gate) {
             if (onlineControlRotation != null || indexCleanup != null || manifestCompaction != null
+                    || physicalDelete != null
                     || maintenanceDrain != drain
                     || onlineHistory == null || freeing
                     || !onlineRotationOwner(owner, publication) || !bookie.quiescentForRotation()) {
@@ -4953,6 +4959,205 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
         return new SegmentProfileInstallStore(controls(), bookieIdentity, timeout);
     }
 
+    @Override
+    public boolean hasAppliedDeleteEvent(ProfileControlRequest request) {
+        synchronized (gate) {
+            return onlineHistory != null && onlineRotationOwner(ownedListener, coldPublication)
+                    && bookie.hasAppliedDeleteEvent(request);
+        }
+    }
+
+    @Override
+    public SegmentProfilePhysicalDelete.Attempt reclaimDeletedLedger(ProfileLedgerContext context,
+            ThreadPoolExecutor cold, int maxAllocations, int maxCompactions, Duration timeout) {
+        return SegmentProfilePhysicalDelete.begin(new ManifestPhysicalDelete(context), cold, physicalDeleteRunning,
+                maxAllocations, maxCompactions, timeout);
+    }
+
+    private final class ManifestPhysicalDelete implements SegmentProfilePhysicalDelete.Target {
+        private final ProfileLedgerContext context;
+        private final int shard;
+        private final Member member;
+        private final int file;
+        private OwnedListener owner;
+        private SegmentManifestColdPublication publication;
+        private long deadline;
+        private BooleanSupplier stopped;
+
+        ManifestPhysicalDelete(ProfileLedgerContext context) {
+            this.context = Objects.requireNonNull(context);
+            shard = shard(context);
+            member = members.get(manifest.arenaForShard(shard));
+            file = shard % member.config.dataFiles();
+        }
+
+        @Override
+        public SegmentProfilePhysicalDelete.Status prepare(long deadline, BooleanSupplier stopped) throws IOException {
+            synchronized (gate) {
+                if (stopped.getAsBoolean() || maintenancePausesAdmission() || freeing
+                        || !canCompact(ownedListener, coldPublication, member) || !bookie.quiescentForRotation()
+                        || !workersDrained() || !member.files.canProtectReclamation(member.arena, file)) {
+                    return SegmentProfilePhysicalDelete.Status.PENDING;
+                }
+                if (!bookie.hasTerminalTombstone(context)) {
+                    return SegmentProfilePhysicalDelete.Status.NOT_DELETED;
+                }
+                // The drivers also cover requests that passed admission before the gate closed.
+                if (!controls.reserveMaintenance()) {
+                    return SegmentProfilePhysicalDelete.Status.PENDING;
+                }
+                if (!member.allocator.reserveMaintenance()) {
+                    controls.releaseMaintenance();
+                    return SegmentProfilePhysicalDelete.Status.PENDING;
+                }
+                owner = ownedListener;
+                publication = coldPublication;
+                this.deadline = deadline;
+                this.stopped = stopped;
+                physicalDelete = this;
+            }
+            publication.requireOnlineRegistration(deadline);
+            return null;
+        }
+
+        @Override
+        public boolean cleanup(IsolatedSegmentStorage.IndexCheckpointRequest request) {
+            IsolatedSegmentStorage.IndexCheckpoint checkpoint;
+            synchronized (gate) {
+                if (!live()) {
+                    return false;
+                }
+                checkpoint = new IsolatedSegmentStorage.IndexCheckpoint(request, new SegmentFileIo(), true,
+                        execution, settings.workers(), member.files, member.arena, bookie, member.index, hot,
+                        ignored -> { });
+            }
+            checkpoint.start();
+            return true;
+        }
+
+        @Override
+        public CompletableFuture<IsolatedSegmentStorage.DeletedScan> scan(int maximum) {
+            var result = new CompletableFuture<IsolatedSegmentStorage.DeletedScan>();
+            synchronized (gate) {
+                if (!live() || !execution.owner(shard).submit(shard, new Scan(maximum, result))) {
+                    result.completeExceptionally(new IOException("Manifest physical deletion scan is unavailable"));
+                }
+            }
+            return result;
+        }
+
+        private final class Scan implements SegmentOwnerLoop.Command {
+            private final int maximum;
+            private final CompletableFuture<IsolatedSegmentStorage.DeletedScan> result;
+            private SegmentBufferPool.Lease buffer;
+            private IsolatedSegmentStorage.DeletedScan observed;
+            private Throwable failure;
+
+            Scan(int maximum, CompletableFuture<IsolatedSegmentStorage.DeletedScan> result) {
+                this.maximum = maximum;
+                this.result = result;
+            }
+
+            @Override
+            public void run(SegmentOwnerLoop.Ticket ticket) {
+                var pool = execution.owner(shard).pool();
+                buffer = pool.acquire(pool.bufferBytes());
+                if (buffer == null) {
+                    ticket.complete(() -> finish(new IOException("Manifest physical deletion scan buffer is busy")));
+                    return;
+                }
+                execution.io().submitContinuing(ticket, () -> observed = inspect(maximum, buffer.bytes()),
+                        cause -> ticket.complete(() -> finish(cause)));
+            }
+
+            private void finish(Throwable cause) {
+                if (buffer != null) {
+                    buffer.close();
+                    buffer = null;
+                }
+                failure = cause;
+            }
+
+            @Override
+            public void failed(Throwable cause) {
+                finish(cause);
+            }
+
+            @Override
+            public void terminal() {
+                if (failure == null && observed != null) {
+                    result.complete(observed);
+                } else {
+                    result.completeExceptionally(failure != null ? failure
+                            : new IOException("Manifest physical deletion has no scan result"));
+                }
+            }
+        }
+
+        private IsolatedSegmentStorage.DeletedScan inspect(int maximum, ByteBuffer workspace) throws IOException {
+            try (var lease = bookie.protectReclamation(member.config, member.identity);
+                    var data = member.files.protectReclamation(member.arena, file, lease)) {
+                if (!member.arena.dataFileAvailable(file) || !bookie.hasTerminalTombstone(context)) {
+                    throw new IOException("Manifest physical deletion lacks its current DATA or terminal context");
+                }
+                // Restart and all writers enforce ledger ID -> shard -> member and shard -> file.
+                // Include every current grant on that shard, including committed or orphan COPY data.
+                long cut = member.arena.appliedThrough();
+                long after = -1;
+                int scanned = 0;
+                while (!stopped.getAsBoolean()) {
+                    var window = member.arena.compactionCandidates(shard, after, cut);
+                    if (window.allocations().isEmpty()) {
+                        return new IsolatedSegmentStorage.DeletedScan(true, List.of(), scanned, lease.cut(), cut);
+                    }
+                    for (var allocation : window.allocations()) {
+                        if (scanned == maximum || stopped.getAsBoolean()) {
+                            return new IsolatedSegmentStorage.DeletedScan(false, List.of(), scanned, lease.cut(), cut);
+                        }
+                        scanned++;
+                        if (data.containsAllocatedInstance(allocation, bookie, context, workspace)) {
+                            return new IsolatedSegmentStorage.DeletedScan(false, List.of(allocation), scanned,
+                                    lease.cut(), cut);
+                        }
+                    }
+                    after = window.lastOrder();
+                }
+                throw new IOException("Manifest physical deletion scan expired");
+            }
+        }
+
+        @Override
+        public boolean compact(IsolatedSegmentStorage.DeletedScan scan,
+                IsolatedSegmentStorage.CompactionRequest request) {
+            return false;
+        }
+
+        @Override
+        public void requireReusable() throws IOException {
+            publication.requireOnlineRegistration(deadline);
+            synchronized (gate) {
+                if (!live() || !bookie.hasTerminalTombstone(context)) {
+                    throw new IOException("Manifest physical deletion lost its original live owner");
+                }
+            }
+        }
+
+        private boolean live() {
+            return physicalDelete == this && !stopped.getAsBoolean() && onlineRotationOwner(owner, publication);
+        }
+
+        @Override
+        public void release() {
+            synchronized (gate) {
+                if (physicalDelete == this) {
+                    member.allocator.releaseMaintenance();
+                    controls.releaseMaintenance();
+                    physicalDelete = null;
+                }
+            }
+        }
+    }
+
     /** One explicitly borrowed loopback listener. The borrower drains it before retiring this graph. */
     SegmentProfileListener listen(TLSContextFactory tls, SegmentProfileListener.Settings settings,
             InetSocketAddress address, EventLoopGroup acceptor, EventLoopGroup worker,
@@ -5021,8 +5226,10 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
                 }
                 boolean installed = false;
                 try {
+                    boolean physicalDeleteSupported = control.maxPendingEntries() >= 2 && onlineHistory != null
+                            && onlineRotationOwner(ownedListener, coldPublication);
                     var hello = SegmentProfileAddHandler.hello(bookieIdentity, listenerSettings.readinessGeneration(),
-                            true, false, read);
+                            true, false, physicalDeleteSupported, read);
                     var handler = new SegmentProfileAddHandler(ManifestSegmentStorage.this, tls,
                             listenerSettings.trustDomain(), hello, maxEntryBytes, control.maxPendingEntries(),
                             controlConfig, read);
@@ -5296,7 +5503,7 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
                     return false;
                 }
                 synchronized (gate) {
-                    if (manifestCompaction != null) {
+                    if (manifestCompaction != null || physicalDelete != null) {
                         return false;
                     }
                 }
