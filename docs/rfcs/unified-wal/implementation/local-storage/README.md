@@ -1156,6 +1156,12 @@ Bookie 在原历史切点与当前末尾分别重放。Arena 在读到原健康 
 
 行数用例单独通过。近邻 reactor 的 2 项在线 socket 和 2 项 Bookie 控制测试全部通过，覆盖正常轮转、自行超时撤销、轮转后的恢复依赖和 terminal 首次结果保留。两组均无失败、错误、跳过及重试，Spotless 与 Checkstyle 通过。源码和回执位于 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-bookie-row-budget-parent-2a5ec6d9`。
 
+自动轮转用例延续 32 KiB 夹具。真实 G1 DELETE 在余 600 字节时触压，读 pin 持有时两个镜像和注册保持。释放 pin 后由原轮询触发第 3→4 代轮转，根序号为 110，原 follower 在 111 应用 DELETE。原 session 和 Arena epoch 保持，公开 SDK 写入新 3/3/3 ledger，两台 survivor 退出后由原目标独自读回原有和新 payload。固定 28 行场景经过继续轮询只提交了一次自动尝试，零写，显式调用仍返回原切点行数拒绝。
+
+同一自动用例的下一轮在第一个镜像完成实际 force 后挂起。自动期限自行停止准入，由独立 ZooKeeper 连接确认原两处临时注册消失。放行前七把锁及 DATA/CONTROL 额度仍保留，放行后实际在途的一个 208 字节提交完成，原根保留，正常 close 归还资源。该证据来自 macOS APFS/JNI、真实 ZooKeeper、回环 mTLS 及同进程注入。
+
+主体 reactor 的两项自动轮转用例通过。近邻 reactor 的五项 socket 用例通过，覆盖显式 Bookie 成功及超时、指定 Arena 轮转及冷启、原 G1 follower 和 G2 退休。两组零失败、错误、跳过与重试，Spotless 与 Checkstyle 通过。源码与回执位于 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-auto-bookie-parent-b91eedc8`。
+
 该自动路径覆盖从 schema 3 恢复后受压的共享 Bookie。在线首次捕获 Bookie 历史区、掉电及生产长期压力验收仍开放。
 
 ### 已接续 Arena 的在线显式轮转
