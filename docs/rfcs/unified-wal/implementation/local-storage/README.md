@@ -1146,6 +1146,8 @@ Bookie 在原历史切点与当前末尾分别重放。Arena 在读到原健康 
 
 最终同一 reactor 的四项 socket 用例通过，覆盖在线显式轮转及 close、共同 Bookie 双镜像、固定容量离线续接和原单 Arena 轮转排空。无失败、错误、跳过与重试。Spotless 和 Checkstyle 通过。源码和测试回执位于 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-online-bookie-parent-d8e424c9`。
 
+自行退休撤销增量的两个定向 reactor 分别通过两项测试。第一组覆盖维护自行超时、成功轮转和显式 close 排空，第二组覆盖原 G1 follower 与 G2 生效后的退休。零失败、错误、跳过与重试，Spotless 和 Checkstyle 通过。基线反例和本增量回执位于 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-online-retirement-parent-839a85f9`。
+
 该入口只轮转共享 Bookie。在线首次捕获历史区、Arena 在线轮转、自动触发、掉电及生产长期压力验收仍开放。
 
 ### 轮转图的跨 JVM 冷启动
