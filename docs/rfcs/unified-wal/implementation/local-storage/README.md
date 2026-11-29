@@ -1294,6 +1294,8 @@ Arena 身份查询回归、原 Bookie 身份查询回归和显式 Arena 轮转�
 
 最终源码的主用例通过。前一组同一 reactor 的三项通过，包含该主用例、单 Arena UIC8 回执和原 manifest 持续 G1。两组均零失败、错误、跳过和重试，最终 Spotless 与 Checkstyle 通过。
 
+后续回归在新 ledger 52 的逻辑 DELETE 前发布原有 retention policy。先只持久化 adopted 目标回执，其余目标缺席时聚合为 `PENDING` 且无屏障。新协调器通过独立 ZooKeeper 会话，每次只连接一个实际单 Arena 历史目标。两个目标均先由自身 G1 持久应用该事件，再通过原 UIC8 实际回收各五笔 allocation。前两份回执齐全时屏障仍缺席，最后一份到账后才转为 `DURABLY_REUSABLE_EVERY_TARGET` 并建立 [全目标 retention 屏障](../profile-wire/README.md#全目标终结屏障与单调-retention-窗口)。adopted 服务期间保持原注册，新协调器通过 native 回执重用其原字节和出生锚。
+
 ### 已接续 manifest 的终态索引坐标回收
 
 正常 ADD 在组批前遇到 shard 的 occupied 上限时暂拒，并标记坐标压力。已发布的 adopted owner 在原维护节拍，根据已本地持久应用的 G1 DELETE 选择单个受压 Arena。临时 locator 数量、索引故障及普通资源暂忙不触发此清理。控制轮转优先，清理与 FREE 及轮转互斥。已有 DATA、相关读、native Put 和 owner 回调排空后，复用原执行票据和 Bookie 终态快照。只删与准确 terminal context 匹配的 RocksDB 行，删除成功后才由原 shard owner 归还其 occupied 坐标。操作结果和全部票据实际归还后恢复准入。
