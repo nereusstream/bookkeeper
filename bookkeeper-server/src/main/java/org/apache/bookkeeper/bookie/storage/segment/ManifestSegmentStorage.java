@@ -672,6 +672,7 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
     private MaintenanceDrain maintenanceDrain;
     private long automaticArenaRetryAt = System.nanoTime();
     private long automaticIndexRetryAt = System.nanoTime();
+    private long automaticFreeRetryAt = System.nanoTime();
     private PreflightEpisode startupPreflight;
     private SegmentManifestColdPublication coldPublication;
     private ZKProfileReservationStore.ManifestAdmissionMutation manifestAdmissionMutation;
@@ -760,7 +761,7 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
                     SegmentDataPhysicalDriver.metadataCapacity(global, settings),
                     IsolatedSegmentStorage.IndexCheckpoint.metadataCapacity(layout, settings.workers(),
                             global.logicalShards()), layout.object(ManifestIndexCleanup.class),
-                    layout.object(MaintenanceDrain.class),
+                    layout.object(MaintenanceDrain.class), layout.object(FreeCandidate.class),
                     layout.object(SegmentProfileListener.class), layout.object(Connection.class));
             for (int i = 0; i < shardCounts.length; i++) {
                 var config = manifest.arenaConfig(runtime, i);
@@ -3103,23 +3104,32 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
                 clearMaintenanceDrain();
                 operation = tryStartOnlineRotation(owner, publication, null, deadline, io, null);
             } else {
-                if (maintenanceDrain == null || maintenanceDrain.cleansIndex()) {
+                if (maintenanceDrain == null || !maintenanceDrain.rotatesArena()) {
                     var rotation = selectArenaRotationDrain(drainTimeout);
                     if (rotation != null) {
                         clearMaintenanceDrain();
                         maintenanceDrain = rotation;
                     }
                 }
+                if (maintenanceDrain == null || maintenanceDrain.freeCandidate != null) {
+                    var index = selectIndexCleanupDrain(drainTimeout);
+                    if (index != null) {
+                        clearMaintenanceDrain();
+                        maintenanceDrain = index;
+                    }
+                }
                 if (maintenanceDrain == null) {
-                    maintenanceDrain = selectIndexCleanupDrain(drainTimeout);
+                    maintenanceDrain = selectAutomaticFreeDrain(drainTimeout);
                 }
                 var drain = maintenanceDrain;
-                if (drain == null) {
-                    tryReclaimPressuredExtent(owner, publication);
-                } else if (drain.cleansIndex()) {
-                    cleanup = tryStartIndexCleanup(drain);
-                } else {
-                    operation = tryStartOnlineRotation(owner, publication, drain.target, deadline, io, drain);
+                if (drain != null) {
+                    if (drain.rotatesArena()) {
+                        operation = tryStartOnlineRotation(owner, publication, drain.target, deadline, io, drain);
+                    } else if (drain.cleansIndex()) {
+                        cleanup = tryStartIndexCleanup(drain);
+                    } else {
+                        tryStartAutomaticFree(owner, publication, drain, pollInterval);
+                    }
                 }
             }
             var pending = maintenanceDrain;
@@ -3145,7 +3155,7 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
             var member = members.get(manifest.arenaForShard(shard));
             if (hot[shard].coordinatePressure() && member.indexCleanupAttemptedThrough < deleted.sequence()
                     && !member.arena.rotationRequired()) {
-                return new MaintenanceDrain(member, deleted.sequence(), timeout);
+                return new MaintenanceDrain(member, deleted.sequence(), null, timeout);
             }
         }
         return null;
@@ -3242,10 +3252,12 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
         }
     }
 
-    /** Only selection runs on the scheduler. The existing owner performs proof and conditional CONTROL. */
-    private void tryReclaimPressuredExtent(OwnedListener owner, SegmentManifestColdPublication publication) {
-        if (bookie.rotationRequired() || !bookie.quiescentForRotation()) {
-            return;
+    private record FreeCandidate(SegmentArenaControlLog.Allocation allocation, FreeSweep sweep) { }
+
+    /** Select one candidate even if an accepted request still holds a common Bookie admission. */
+    private MaintenanceDrain selectAutomaticFreeDrain(Duration timeout) {
+        if (bookie.rotationRequired() || System.nanoTime() - automaticFreeRetryAt < 0) {
+            return null;
         }
         long bookieCut = bookie.appliedThrough();
         for (var member : members) {
@@ -3254,11 +3266,8 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
             }
             long arenaCut = member.arena.appliedThrough();
             for (int file = 0; file < member.freeSweeps.length; file++) {
-                if (!member.arena.spacePressure(file)) {
+                if (!member.arena.spacePressure(file) || !member.arena.dataFileAvailable(file)) {
                     member.freeSweeps[file] = null;
-                    continue;
-                }
-                if (!member.files.canProtectReclamation(member.arena, file)) {
                     continue;
                 }
                 var sweep = member.freeSweeps[file];
@@ -3289,14 +3298,45 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
                 }
                 if (candidate.blocks() != limits.poolBlocks()) {
                     sweep.afterOffset = candidate.offset();
-                    return;
+                    return null;
                 }
-                var original = sweep;
-                var request = new IsolatedSegmentStorage.FreeRequest((result, failure) ->
-                        automaticFreeCompleted(owner, publication, member, candidate, original, result, failure));
-                submitFree(member, UUID.randomUUID(), candidate.allocationId(), request, () -> { });
+                return new MaintenanceDrain(member, -1, new FreeCandidate(candidate, sweep), timeout);
+            }
+        }
+        return null;
+    }
+
+    private void tryStartAutomaticFree(OwnedListener owner, SegmentManifestColdPublication publication,
+            MaintenanceDrain drain, Duration pollInterval) {
+        var member = drain.target;
+        var candidate = drain.freeCandidate.allocation();
+        var sweep = drain.freeCandidate.sweep();
+        int file = candidate.file();
+        if (bookie.rotationRequired() || member.arena.rotationRequired() || !member.arena.spacePressure(file)
+                || !member.arena.dataFileAvailable(file) || member.freeSweeps[file] != sweep) {
+            expireMaintenanceDrain(pollInterval);
+            return;
+        }
+        if (!bookie.quiescentForRotation() || !member.files.canProtectReclamation(member.arena, file)) {
+            return;
+        }
+        for (int worker = 0; worker < settings.workers(); worker++) {
+            if (execution.owner(worker).hasPendingCommands()) {
                 return;
             }
+        }
+        if (!candidate.equals(member.arena.nextReclamationCandidate(file, sweep.afterOffset))
+                || System.nanoTime() - drain.deadline >= 0) {
+            expireMaintenanceDrain(pollInterval);
+            return;
+        }
+        // Keep the same gate closed across ticket submission and the transition to freeing.
+        var request = new IsolatedSegmentStorage.FreeRequest((result, failure) ->
+                automaticFreeCompleted(owner, publication, member, candidate, sweep, result, failure));
+        if (submitFree(member, UUID.randomUUID(), candidate.allocationId(), request, () -> { })) {
+            clearMaintenanceDrain();
+        } else {
+            expireMaintenanceDrain(pollInterval);
         }
     }
 
@@ -3355,13 +3395,15 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
     private static final class MaintenanceDrain {
         final Member target;
         final long deleteThrough;
+        final FreeCandidate freeCandidate;
         final long deadline;
         final long recheckNanos;
         ScheduledFuture<?> alarm;
 
-        MaintenanceDrain(Member target, long deleteThrough, Duration timeout) {
+        MaintenanceDrain(Member target, long deleteThrough, FreeCandidate freeCandidate, Duration timeout) {
             this.target = target;
             this.deleteThrough = deleteThrough;
+            this.freeCandidate = freeCandidate;
             deadline = SegmentClosedReconstruction.manifestClosedDeadline(timeout);
             recheckNanos = Math.min(MAX_MAINTENANCE_DRAIN_RECHECK_NANOS,
                     Math.max(TimeUnit.MILLISECONDS.toNanos(1), timeout.toNanos() / 4));
@@ -3369,6 +3411,10 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
 
         boolean cleansIndex() {
             return deleteThrough >= 0;
+        }
+
+        boolean rotatesArena() {
+            return !cleansIndex() && freeCandidate == null;
         }
 
         void cancelAlarm() {
@@ -3387,7 +3433,7 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
                     || member.rotationBlock != null && member.rotationBlock.cut().equals(member.arena.rotationCut())) {
                 continue;
             }
-            return new MaintenanceDrain(member, -1, timeout);
+            return new MaintenanceDrain(member, -1, null, timeout);
         }
         return null;
     }
@@ -3407,6 +3453,8 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
         long retryAt = System.nanoTime() + pollInterval.toNanos();
         if (maintenanceDrain.cleansIndex()) {
             automaticIndexRetryAt = retryAt;
+        } else if (maintenanceDrain.freeCandidate != null) {
+            automaticFreeRetryAt = retryAt;
         } else {
             automaticArenaRetryAt = retryAt;
         }
@@ -4534,7 +4582,7 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
 
     private boolean controlAdmission() {
         synchronized (gate) {
-            return !maintenancePausesAdmission() && isLive();
+            return !maintenancePausesAdmission() && !freeing && isLive();
         }
     }
 

@@ -1208,7 +1208,9 @@ Arena 身份查询回归、原 Bookie 身份查询回归和显式 Arena 轮转�
 
 ### 已接续 manifest 的 DATA 压力与整块回收
 
-已发布的 adopted owner 在原 G1 节拍处理正常 ALLOC_POOL 标记的 DATA 文件压力。符合条件的控制轮转优先，FREE 与原轮转及其他 FREE 互斥。每次至多选一个当前同宽 extent，实际证明在原有界 DATA I/O 路径执行。以文件内物理偏移逐个检查候选，证明有活记录时直接越过该块。未完成的证明在当前扫描轮为同一 allocation 留一次正常节拍的重试，重新取得保护并核对实际尾界与记录，仍无法完成时继续检查后续位置。检查完且 Arena 与共同 Bookie cut 均未变化时，不重复扫描。已有 pin 或在途 I/O 时暂缓。
+已发布的 adopted owner 在原 G1 节拍处理正常 ALLOC_POOL 标记的 DATA 文件压力。控制轮转与终态索引清理优先。FREE 与轮转、索引清理及其他 FREE 互斥。每次至多选一个当前同宽 extent，实际证明在原有界 DATA I/O 路径执行。以文件内物理偏移逐个检查候选，证明有活记录时直接越过该块。未完成的证明在当前扫描轮为同一 allocation 留一次正常节拍的重试，重新取得保护并核对实际尾界与记录，仍无法完成时继续检查后续位置。检查完且 Arena 与共同 Bookie cut 均未变化时，不再创建该文件的排空窗口。
+
+选择同宽候选时允许共同 Bookie 上已有请求在途。原有的单一维护窗口暂拒新冲突请求，并在原 scheduler 上有界复查共同 Bookie admission、owner 票据和目标 DATA 排他条件。当前窗口、期限、候选及 sweep 在同一 storage gate 下核对后才交给原 FreeOperation。交接前超时或候选变化时恢复服务，原注册和未取证候选的游标保留，冷却至少一个 G1 轮询间隔。已有请求按原流程终结，排空操作本身无 DATA 读取和控制写入。轮转或索引清理接替时，旧窗口的回调失去交接资格。
 
 原受保护 FREE 仍持有共同 Bookie lease 和目标 DATA 排他，按实际 allocation、代、当前尾界和逐条物理记录证明全死，由原 Arena CONTROL 做条件持久提交。首写前的容量拒绝由原轮转条件处理。CONTROL 结果不确定时停止接收并走原注册撤销及终态排空。提交成功后按同宽 extent 和 maintenance reserve 确认可用容量，由下一次正常 SDK 请求取得新 grant。该过程复用原字节格式和 DATA 文件。
 
@@ -1217,6 +1219,10 @@ Arena 身份查询回归、原 Bookie 身份查询回归和显式 Arena 轮转�
 最终 macOS APFS/JNI 同一 reactor 通过 3 项真实 socket 和 3 项原 FREE 回归，零失败、错误、跳过及重试。Spotless 与 Checkstyle 通过。共享 Bookie 和目标 Arena 日志分别余 1,034,920 和 1,039,328 字节，DATA 压力用例记录了唯一实际 FREE 帧。源码与回执位于 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-auto-free-parent-26112aef`。
 
 同一压力夹具在原 DATA 描述符的定位读取入口注入故障。前方候选持续报错，后方全死 extent 只在首读失败，原描述符随后完整读回相同的 1 MiB。父版保持 Arena cut 18、Bookie cut 34，目标仅尝试一次且零写入。修复版给前方候选两次读取机会后继续，在 Bookie cut 34 上重新证明后方 extent，仅提交 Arena 19 的一笔 FREE。后续 SDK 复用原偏移和 generation 2。同一 reactor 通过 2 项 socket 用例和 3 项原 FREE 回归，零失败、错误、跳过及重试，Spotless 与 Checkstyle 通过。源码与回执位于 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-free-proof-retry-parent-c9055e08`。
+
+邻居流量用例让未选中 Arena 的真实 mTLS READ 持有共同 Bookie admission 和 owner 票据，再在 I/O executor 的索引 GET 前挂起。目标 DATA 当时可以取得排他，父版依然持续接纳邻居读，停在 Arena cut 18、Bookie cut 34。修复版首轮 600 ms 排空到期后恢复邻居读，保留注册、日志和 DATA。第二轮仍选原候选，余 594 ms 时放行旧读。旧读成功后无额外业务唤醒，原证明保留活块 allocation 2，只为已终态的 allocation 3 追加一笔 FREE。公开 SDK 以 allocation 4、generation 2 复用文件 0 的 1052672 字节偏移，健康冷启后从恢复目标读回活数据和新 payload。
+
+最终 macOS APFS/JNI 同一 reactor 通过 6 项真实 socket 和 3 项控制日志回归，零失败、错误、跳过及重试。覆盖同 cut 证明重试、目标 pin、共享 Bookie 和 Arena 轮转、终态索引排空，以及单 Arena 全活扫描和 FREE force 不确定结果。Spotless 与 Checkstyle 通过。源码与回执位于 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-free-drain-parent-6d5f30d9`。
 
 ### 已接续 manifest 的终态索引坐标回收
 
