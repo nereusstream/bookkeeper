@@ -1278,9 +1278,11 @@ Arena 身份查询回归、原 Bookie 身份查询回归和显式 Arena 轮转�
 
 同一定向用例在 28 行拒启、确认全图无写后，再从同一盘调用 `fromRecoveryConfiguration`。两次冷启使用同一 endpoint、启动要求和资源预算上限，后一次显式把 `maximumRows` 改为夹具实测的 `14 + 6 + 4 + 6 + 0 = 30`。现有启动路径计算的工作集可由原预算容纳。新 ZooKeeper 会话成功注册，共同 Bookie 仍在 cut 45，各 Arena 仅追加下一 epoch 的正常 OPEN。全图比较核对原控制前缀、DATA、保留文件和 UWMC，派生索引与本地 readiness 按正常启动更新。目标 listener 读回 44、45、49、54，其中 54 的恢复索引仍指向偏移 1052672 的 allocation 5、generation 3。50、52 的本地 tombstone 保持，公开 SDK 对这两笔返回 ledger 不存在。
 
-30 来自夹具在运行中的分项读回，并在这次冷启后复核。现有拒启异常只报告超限账目类型，离线 `SegmentStorageInspector` 命令只观察单 Arena，无法从已停止的 adopted 图给出这笔完整恢复账。这个结果验证显式改配后恢复，28 行拒启仍有效。证据范围为 macOS APFS/JNI、健康 CLOSE、同盘及同 JVM 的新 service 与新 ZooKeeper 会话。
+30 来自夹具在运行中的分项读回，并在这次冷启后复核。启动调用方收到的 `RecoveryRowLimitException` 保留超限账目类型，并列出配置上限、已计入行数、本次扣账需要的行数及截至拒绝点所需行数的下界。28 行用例在计入 24 行后遇到 6 行扣账，因此报告的下界是 30。计费仍在该处停止。后续账目可能让整图所需行数更高，工作集也仍受原资源预算限制。离线 `SegmentStorageInspector` 命令只观察单 Arena，无法从已停止的 adopted 图给出完整恢复账。显式改配恢复的证据范围为 macOS APFS/JNI、健康 CLOSE、同盘及同 JVM 的新 service 与新 ZooKeeper 会话，28 行拒启仍有效。
 
-本次在基线生产源码上运行一项定向用例，覆盖 28 行拒启及随后 30 行显式重开。零失败、错误、跳过和重试，Spotless 与 Checkstyle 通过。源码与回执位于 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-churn-explicit-reopen-parent-775e016b`。原 28 行用例的另一个 reactor 中，既有整块 FREE 后复用和在线 Bookie 合计行数拒绝各通过一次。
+显式改配的基线用例覆盖 28 行拒启及随后 30 行显式重开，源码与回执位于 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-churn-explicit-reopen-parent-775e016b`。原 28 行用例的另一个 reactor 中，既有整块 FREE 后复用和在线 Bookie 合计行数拒绝各通过一次。
+
+诊断回归复用同一周转用例及已测分项。在 23 行的计数器上先遇到第一笔 Arena 扣账时，下界为 24，后续实际还有 6 行待计。另运行原在线 Bookie 与 Arena 的额度拒绝用例，核对自动与显式入口的拒绝行为。三项在同一 reactor 通过，零失败、错误、跳过和重试，Spotless 与 Checkstyle 通过。回执位于 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-recovery-row-diagnostic-parent-0a0bfc8d`。
 
 ### 已接续 manifest 的终态索引坐标回收
 
