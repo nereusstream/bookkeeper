@@ -22564,7 +22564,9 @@ public class SegmentProfileInitialSocketClientTest {
         try (var cold = configuredManifestContinuation(fixture, layout, requirementsRoot, firstOpen.policy(),
                 recovery, bound, 4, timeout, poll, manifestWireBudget(budgetCapacity))) {
             var refusal = assertThrows(SegmentStorageInspector.RecoveryRowLimitException.class, cold::start);
-            assertEquals("Arena recovery dependency observation exceeds its row limit", refusal.getMessage());
+            assertEquals("Arena recovery dependency observation exceeds its row limit (configured limit=28, "
+                    + "rows already counted=24, rows required by this charge=6, observed lower bound=30). "
+                    + "Later charges may increase the total.", refusal.getMessage());
             assertTrue(Arrays.stream(refusal.getStackTrace()).anyMatch(frame ->
                     frame.getClassName().equals(ManifestSegmentStorage.class.getName())
                             && frame.getMethodName().equals("inspectContinuation")));
@@ -22585,6 +22587,16 @@ public class SegmentProfileInitialSocketClientTest {
                 System.nanoTime() + TimeUnit.SECONDS.toNanos(5)));
 
         assertEquals(30, last.total());
+        // Reuse the measured row counts at an earlier refusal point, before the second Arena is charged.
+        var early = new SegmentStorageInspector.RecoveryRows(23);
+        early.charge(last.currentBookie(), "Bookie");
+        early.charge(last.originalBookie(), "Original Bookie cut");
+        var earlierRefusal = assertThrows(SegmentStorageInspector.RecoveryRowLimitException.class,
+                () -> early.charge(last.arenaRows().get(0), "Arena"));
+        assertEquals("Arena recovery dependency observation exceeds its row limit (configured limit=23, "
+                + "rows already counted=20, rows required by this charge=4, observed lower bound=24). "
+                + "Later charges may increase the total.", earlierRefusal.getMessage());
+        assertEquals(3, early.remaining());
         var explicit = new ManifestSegmentStorage.RecoveryStartup(recovery.scope(), recovery.operation(),
                 recovery.probe(), last.total(), recovery.maximumDataReadBytes(), recovery.arenaIo());
         var journals = new ArrayList<byte[]>();
@@ -23467,7 +23479,7 @@ public class SegmentProfileInitialSocketClientTest {
             LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(5));
         }
         assertNotNull(refusal);
-        assertEquals("Arena recovery dependency observation exceeds its row limit", refusal.getMessage());
+        assertTrue(refusal.getMessage().startsWith("Arena recovery dependency observation exceeds its row limit"));
         awaitManifestRotationPolls(active);
         assertSame(refusal, storage.arenaRotationCapacityFailure(ordinal));
         assertEquals(1, attempts.get());
@@ -23513,7 +23525,8 @@ public class SegmentProfileInitialSocketClientTest {
         long cut = arena.appliedThrough();
         var rejection = assertThrows(IOException.class, () -> active.rotatePressuredArena(
                 layout.manifest().arenas().get(ordinal).id(), Duration.ofSeconds(15), io));
-        assertEquals("Arena recovery dependency observation exceeds its row limit", rejection.getCause().getMessage());
+        assertTrue(rejection.getCause().getMessage()
+                .startsWith("Arena recovery dependency observation exceeds its row limit"));
         System.out.printf("UW_MANIFEST_ONLINE_ARENA_ROW_LIMIT rows=%d free=%d physical=%d cut=%d after=%d"
                         + " writes=%d accepting=%b%n",
                 maximumRows, layout.limits().controlLogBytes() - before.get(0).length, root.generation(), cut,
@@ -24087,8 +24100,8 @@ public class SegmentProfileInitialSocketClientTest {
             LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(5));
         }
         assertNotNull(refusal);
-        assertEquals("Original Bookie cut recovery dependency observation exceeds its row limit",
-                refusal.getMessage());
+        assertTrue(refusal.getMessage()
+                .startsWith("Original Bookie cut recovery dependency observation exceeds its row limit"));
         awaitManifestRotationPolls(active);
         assertSame(refusal, storage.bookieRotationCapacityFailure());
         assertEquals(1, attempts.get());
@@ -24128,10 +24141,10 @@ public class SegmentProfileInitialSocketClientTest {
         assertTrue(added > 0);
         assertTrue(originalRows <= maximumRows);
         assertTrue(current <= maximumRows);
-        var refused = assertThrows(IOException.class,
+        var refused = assertThrows(SegmentStorageInspector.RecoveryRowLimitException.class,
                 () -> inspectOnlineBookieRows(layout, storage, ready, maximumRows, maximumRows));
-        assertEquals("Original Bookie cut recovery dependency observation exceeds its row limit",
-                refused.getMessage());
+        assertTrue(refused.getMessage()
+                .startsWith("Original Bookie cut recovery dependency observation exceeds its row limit"));
         System.out.printf("UW_MANIFEST_ONLINE_BOOKIE_ROW_LIMIT_COUNTS limit=%d original=%d initial=%d current=%d"
                         + " closedLedgers=%d%n", maximumRows, originalRows, before, current, added);
     }
@@ -24173,8 +24186,8 @@ public class SegmentProfileInitialSocketClientTest {
         long cut = bookie.appliedThrough();
         var io = new SegmentFileIo();
         var rejection = assertThrows(IOException.class, () -> active.rotatePressuredBookie(Duration.ofSeconds(15), io));
-        assertEquals("Original Bookie cut recovery dependency observation exceeds its row limit",
-                rejection.getCause().getMessage());
+        assertTrue(rejection.getCause().getMessage()
+                .startsWith("Original Bookie cut recovery dependency observation exceeds its row limit"));
         var actual = SegmentControlRotation.publication(config, owner, root.second().slot(), null);
         System.out.printf("UW_MANIFEST_ONLINE_BOOKIE_ROW_LIMIT free=%d physical=%d/%d cut=%d/%d"
                         + " oldJournal=%b writes=%d accepting=%b%n",

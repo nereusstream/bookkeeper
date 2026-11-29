@@ -61,24 +61,28 @@ public final class SegmentStorageInspector {
     }
 
     static final class RecoveryRowLimitException extends IOException {
-        RecoveryRowLimitException(String owner) {
-            super(owner + " recovery dependency observation exceeds its row limit");
+        RecoveryRowLimitException(String owner, int maximum, int counted, long requested) {
+            super(owner + " recovery dependency observation exceeds its row limit (configured limit=" + maximum
+                    + ", rows already counted=" + counted + ", rows required by this charge=" + requested
+                    + ", observed lower bound=" + (counted + requested) + "). Later charges may increase the total.");
         }
     }
 
     static final class RecoveryRows {
+        private final int maximum;
         private int remaining;
 
         RecoveryRows(int maximum) {
             if (maximum < 1 || maximum > 65536) {
                 throw new IllegalArgumentException("Recovery dependency observation requires bounded rows");
             }
+            this.maximum = maximum;
             remaining = maximum;
         }
 
         void charge(long rows, String owner) throws IOException {
             if (rows > remaining) {
-                throw new RecoveryRowLimitException(owner);
+                throw new RecoveryRowLimitException(owner, maximum, maximum - remaining, rows);
             }
             remaining -= (int) rows;
         }
