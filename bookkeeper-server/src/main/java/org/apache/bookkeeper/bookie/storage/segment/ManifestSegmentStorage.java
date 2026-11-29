@@ -4286,6 +4286,8 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
             }
             if (retire) {
                 owner.service.retireAfterLocalMaintenance(publication);
+            } else if (failure instanceof SegmentBookieControlLog.RotationSpaceRefusal space) {
+                LOG.info("{}", space.getMessage());
             }
         }
 
