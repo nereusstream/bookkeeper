@@ -1214,7 +1214,7 @@ Arena 身份查询回归、原 Bookie 身份查询回归和显式 Arena 轮转�
 
 原受保护 FREE 仍持有共同 Bookie lease 和目标 DATA 排他，按实际 allocation、代、当前尾界和逐条物理记录证明全死，由原 Arena CONTROL 做条件持久提交。首写前的容量拒绝由原轮转条件处理。CONTROL 结果不确定时停止接收并走原注册撤销及终态排空。提交成功后按同宽 extent 和 maintenance reserve 确认可用容量，由下一次正常 SDK 请求取得新 grant。该过程复用原字节格式和 DATA 文件。
 
-三 Arena 四 DATA 夹具中，目标 4 MiB 文件还有活 ledger 44 和已接收 G1 DELETE 的 ledger 50。ADD 收到 DATA 空间暂拒时，两级控制日志仍有余量。父版放开读 pin 后仍无法回收。修复版在 pin 持有期间保持原切点和 DATA，放行后仅提交 ledger 50 extent 的 FREE。新 ledger 52 使用相同文件与偏移，allocation 3→4、generation 1→2。健康关闭后由独立 SDK 从冷启目标读回原 ledger 与新 payload。该回归覆盖现有整块回收，部分活块 MOVE、共享 filesystem/SST 预算和持续负载仍开放。
+三 Arena 四 DATA 夹具中，目标 4 MiB 文件还有活 ledger 44 和已接收 G1 DELETE 的 ledger 50。ADD 收到 DATA 空间暂拒时，两级控制日志仍有余量。父版放开读 pin 后仍无法回收。修复版在 pin 持有期间保持原切点和 DATA，放行后仅提交 ledger 50 extent 的 FREE。新 ledger 52 使用相同文件与偏移，allocation 3→4、generation 1→2。健康关闭后由独立 SDK 从冷启目标读回原 ledger 与新 payload。部分活块见[显式同 Arena 搬迁](#已接续-manifest-的显式同-arena-搬迁)。共享 filesystem/SST 预算和持续负载仍开放。
 
 最终 macOS APFS/JNI 同一 reactor 通过 3 项真实 socket 和 3 项原 FREE 回归，零失败、错误、跳过及重试。Spotless 与 Checkstyle 通过。共享 Bookie 和目标 Arena 日志分别余 1,034,920 和 1,039,328 字节，DATA 压力用例记录了唯一实际 FREE 帧。源码与回执位于 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-auto-free-parent-26112aef`。
 
@@ -1223,6 +1223,22 @@ Arena 身份查询回归、原 Bookie 身份查询回归和显式 Arena 轮转�
 邻居流量用例让未选中 Arena 的真实 mTLS READ 持有共同 Bookie admission 和 owner 票据，再在 I/O executor 的索引 GET 前挂起。目标 DATA 当时可以取得排他，父版依然持续接纳邻居读，停在 Arena cut 18、Bookie cut 34。修复版首轮 600 ms 排空到期后恢复邻居读，保留注册、日志和 DATA。第二轮仍选原候选，余 594 ms 时放行旧读。旧读成功后无额外业务唤醒，原证明保留活块 allocation 2，只为已终态的 allocation 3 追加一笔 FREE。公开 SDK 以 allocation 4、generation 2 复用文件 0 的 1052672 字节偏移，健康冷启后从恢复目标读回活数据和新 payload。
 
 最终 macOS APFS/JNI 同一 reactor 通过 6 项真实 socket 和 3 项控制日志回归，零失败、错误、跳过及重试。覆盖同 cut 证明重试、目标 pin、共享 Bookie 和 Arena 轮转、终态索引排空，以及单 Arena 全活扫描和 FREE force 不确定结果。Spotless 与 Checkstyle 通过。源码与回执位于 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-free-drain-parent-6d5f30d9`。
+
+### 已接续 manifest 的显式同 Arena 搬迁
+
+已发布的 adopted owner 可通过 owned service 内部维护入口，显式提交同一 Arena、DATA 文件和物理 stream 的有限当前源组。入口绑定原 publication、writer 和 shard 映射，沿同一个有界维护窗口排空旧请求。轮转、整块 FREE、终态索引清理及搬迁互斥。原 shard 已有的工作 buffer 和单次搬迁元数据额度在接手前检查，额度不足或排空超时只拒绝本次请求。
+
+复用单 Arena 原搬迁流程。前置派生检查点排空旧 Put。每笔源用共享 Bookie lease 和所选成员的 DATA 排他按真实记录测量。只有按全部对齐 COPY 帧和实际目的块计算有正净收益时，才可申请维护预留内的目的 grant。首个目的 ALLOC 或无新 grant 路径的首笔权威写入以前，共用冷启的恢复行账核算当前 Bookie、原 Bookie cut、全部 Arena 与计划增量。新 COPY 和首次 selector 分开计费，已有 selector 的替换只增新 COPY。该检查保留源仍占用的中间态额度，不预扣可能释放的源行。
+
+原 allocator 持久应用目的 grant 后，仍由原 shard 的 DATA driver 和 physical prefix 完成 COPY force。逐批重读两端并核对当前位置、grant、cut 与 digest，条件 MOVE 应用后才切换读源。全部搬迁完成后，所选成员刷新 native 定位并发布对应 owned shards 的 coverage。随后逐源重新证明并条件 FREE。回收结果使用实际成功释放的源块和新占的目的块计算，后续正常 SDK refill 才取得可复用空间。原禁续写下界仍适用于旧 grant。
+
+已持久 COPY、尚无 MOVE 的坐标仍读源。已有 MOVE 而未 FREE 时，已搬条目读当前 COPY，源仍占空间。健康冷启按持久控制与完整 DATA 重建索引，未被选中的 COPY 不发布为定位。MOVE 提交前的证明失败按已发生的分配和搬迁报告部分结果。不可确认的权威 I/O 沿原 owner 停止接收、撤销注册和真实终态排空。自动候选选择与重启后自动接管部分搬迁继续开放。
+
+真实三 Arena、四 DATA 夹具中，前台 refill 在两块活源和一块维护预留的布局上暂拒。单源返回 `NO_NET_GAIN`，日志与 DATA 无追加。两源搬迁实测 257 条、86 个 4 KiB COPY 批次，目的占 1 MiB，实际释放两源共 2 MiB。搬迁后整图用了 542/1024 行。实际 used end 留 170 个正常 ADD 页，填满后第 171 笔在同一 writer 复用文件 0 偏移 4096，新 allocation 5、generation 3。健康关盘后以同一额度冷启，将两台 survivor 下线，独立 SDK 从目标读回原、新 payload。
+
+固定 64 行实例可启动，搬迁前整图用了 27 行。计划超额在 Arena cut 18 拒绝，日志和 DATA 零写，原注册与源仍可用。独立失败用例在首个 COPY 实际 force 后，于 MOVE 证明读取的 executor 入口注入一次失败。目的 grant 与一个 4096 B COPY 批次实际占用，Arena 只追加目的 ALLOC，零 MOVE/FREE。正常关盘后冷启仍从原源读回。MOVE 后、FREE 前的失败另有原单 Arena 覆盖发布回归。
+
+最终 macOS APFS/JNI 同一 reactor 通过 5 项真实 socket 与 6 项原单 Arena 搬迁回归，零失败、错误、跳过和重试，Spotless 与 Checkstyle 通过。源码与回执位于 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-compaction-parent-d32c37ce`。
 
 ### 已接续 manifest 的终态索引坐标回收
 

@@ -1023,13 +1023,32 @@ final class SegmentArenaControlLog implements AutoCloseable {
         return SegmentControlCheckpoint.reference(1, 0, history, maxLogBytes).digest();
     }
 
-    private long chargeRecoveryRows(SegmentStorageInspector.RecoveryRows budget) throws IOException {
+    synchronized long chargeRecoveryRows(SegmentStorageInspector.RecoveryRows budget) throws IOException {
         long copyRows = committedCopies.values().stream().mapToLong(Map::size).sum();
         long tailRows = currentAllocations.values().stream()
                 .filter(grant -> grant.command().expectedGeneration() > 0).count();
         budget.charge((long) currentAllocations.size() + streamStarts.size() + selectedMoves.size()
                 + retiredSlots.size() + retiredRanges.size() + copyRows + tailRows, "Arena");
         return tailRows;
+    }
+
+    synchronized void chargeCompactionRows(SegmentStorageInspector.RecoveryRows budget,
+            SegmentDataRecovery.CompactionPlan plan, boolean newGrant) throws IOException {
+        // A reused destination exchanges its retired slot for a tail row. In either case ALLOC adds one row.
+        long additional = newGrant ? 1 : 0;
+        for (var batch : plan.batches()) {
+            for (var entry : batch.entries()) {
+                var source = entry.source().location();
+                additional++; // Newly committed COPY.
+                if (!selectedMoves.containsKey(new EntryKey(source.context(), source.entryId()))) {
+                    additional++; // New selector rather than a replacement.
+                }
+            }
+        }
+        // FREE exchanges each grant for a retired slot. Allow one additional range per original non-reused grant.
+        // Do not take credit for removing source COPY rows or for possible range coalescing.
+        additional += plan.victims().stream().filter(allocation -> allocation.expectedGeneration() == 0).count();
+        budget.charge(additional, "Manifest compaction");
     }
 
     /** The bootstrap child already holds both existing guards and owns every reader, including failed opens. */

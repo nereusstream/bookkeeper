@@ -866,7 +866,7 @@ final class SegmentBookieControlLog implements AutoCloseable {
     }
 
     record ManifestBookieInspection(RecoveryDependencies original, RecoveryDependencies current,
-                                    SegmentBookieCutHistory history) { }
+                                    SegmentBookieCutHistory history, int originalRows) { }
 
     static ManifestBookieInspection inspectManifestBookie(IsolatedSegmentConfig config, SegmentFileHeader identity,
             long maxLogBytes, SecretKey key, ProfileDescriptorValidator validator, SegmentDataFileLock guard,
@@ -874,6 +874,7 @@ final class SegmentBookieControlLog implements AutoCloseable {
             ProfileManifestClosedAdmission.Receipt admission, boolean retainEvidence) throws IOException {
         guard.requireHeld(config.directory().resolve("bookie-control.lock"));
         RecoveryDependencies current;
+        int remainingAfterCurrent;
         try (FileChannel original = SegmentOwnedFiles.openRegularReadOnly(files,
                 config.directory().resolve("bookie-control"))) {
             var log = new SegmentBookieControlLog(config, identity, maxLogBytes, new SegmentFileIo(),
@@ -884,10 +885,12 @@ final class SegmentBookieControlLog implements AutoCloseable {
                 log.validateStorageFiles();
                 log.recover();
                 current = log.recoveryDependencies(rows);
+                remainingAfterCurrent = rows.remaining();
                 if (log.cutHistory != null) {
                     var historical = log.recoveredOriginalCut;
                     chargeOriginalCutRows(historical, rows);
-                    return new ManifestBookieInspection(historical, current, log.cutHistory);
+                    return new ManifestBookieInspection(historical, current, log.cutHistory,
+                            remainingAfterCurrent - rows.remaining());
                 }
             } finally {
                 if (log.channel != original) {
@@ -922,7 +925,8 @@ final class SegmentBookieControlLog implements AutoCloseable {
                         throw new IOException("Captured Bookie evidence does not reconstruct the actual original cut");
                     }
                 }
-                return new ManifestBookieInspection(history, current, log.cutHistory);
+                return new ManifestBookieInspection(history, current, log.cutHistory,
+                        remainingAfterCurrent - rows.remaining());
             } finally {
                 if (log.channel != original) {
                     log.channel.close();
@@ -968,19 +972,24 @@ final class SegmentBookieControlLog implements AutoCloseable {
         return result;
     }
 
-    private RecoveryDependencies recoveryDependencies(SegmentStorageInspector.RecoveryRows budget)
-            throws IOException {
+    synchronized void chargeRecoveryRows(SegmentStorageInspector.RecoveryRows budget) throws IOException {
         long rows = (long) ledgers.size() + tombstones.size();
         for (LedgerState state : ledgers.values()) {
             rows += state.recoveryGrants.size();
         }
+        rows += operations.values().stream().filter(applied -> applied.outcome() == Status.APPLIED_DURABLE
+                && applied.command().type == SegmentControlFormat.Type.RECOVERY_TERMINAL_BOUNDARY).count();
         budget.charge(rows, "Bookie");
+    }
+
+    private RecoveryDependencies recoveryDependencies(SegmentStorageInspector.RecoveryRows budget)
+            throws IOException {
+        chargeRecoveryRows(budget);
         var terminals = new HashMap<ProfileLedgerContext, List<ObservedTerminalBoundary>>();
         for (var applied : operations.values()) {
             var command = applied.command();
             if (applied.outcome() == Status.APPLIED_DURABLE
                     && command.type == SegmentControlFormat.Type.RECOVERY_TERMINAL_BOUNDARY) {
-                budget.charge(1, "Bookie");
                 terminals.computeIfAbsent(command.scope.context, ignored -> new ArrayList<>())
                         .add(new ObservedTerminalBoundary(command.scope.observation(), command.terminal,
                                 applied.sequence()));

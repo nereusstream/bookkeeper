@@ -1059,6 +1059,10 @@ final class SegmentDataPhysicalDriver {
             this.limits = limits;
         }
 
+        SegmentDataPhysicalDriver physicalDriver() {
+            return SegmentDataPhysicalDriver.this;
+        }
+
         boolean submit(SegmentEntryInputs.Input input, SegmentBookieControlLog.Admission admission,
                        NormalRequest request) throws IOException {
             Objects.requireNonNull(request, "request");

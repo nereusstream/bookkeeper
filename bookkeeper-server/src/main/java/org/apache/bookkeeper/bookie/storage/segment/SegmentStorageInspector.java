@@ -76,6 +76,10 @@ public final class SegmentStorageInspector {
             }
             remaining -= (int) rows;
         }
+
+        int remaining() {
+            return remaining;
+        }
     }
 
     @FunctionalInterface

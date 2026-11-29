@@ -209,6 +209,22 @@ public final class SegmentManifestResourceService implements AutoCloseable {
         return active.rotatePressuredControl(arenaId, timeout, io);
     }
 
+    /** Admit one explicit compaction on the published continuation. The request reports its actual result. */
+    boolean compactAllocations(UUID arenaId, UUID operationId, List<Long> allocations, Duration drainTimeout,
+            IsolatedSegmentStorage.CompactionRequest request) throws IOException, InterruptedException {
+        resources.requireExternalThread();
+        SegmentManifestOwnedService active;
+        synchronized (gate) {
+            requireLive();
+            if (!startupFinished || service == null) {
+                return false;
+            }
+            active = service;
+        }
+        return active.compactAllocations(Objects.requireNonNull(arenaId), operationId, allocations,
+                drainTimeout, request, new SegmentFileIo());
+    }
+
     private void retire() {
         retired = true;
         if (service == null) {

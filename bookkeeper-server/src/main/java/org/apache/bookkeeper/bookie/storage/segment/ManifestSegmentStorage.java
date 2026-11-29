@@ -56,6 +56,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.LockSupport;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
@@ -603,7 +604,7 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
             ProfileControlRequest.DeleteBinding applied) { }
 
     private record OnlineHistory(RecoveryStartup startup, ManifestRecovery recovery, List<FileIdentity> paths,
-                                 byte[] openVector) { }
+                                 byte[] openVector, int originalBookieRows) { }
 
     private static final Generation INITIAL_GENERATION = new Generation(1);
     private static final NativeFormats NATIVE_FORMATS = new NativeFormats(2, 1, List.of(1, 2), 2);
@@ -668,6 +669,7 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
     private OnlineHistory onlineHistory;
     private OnlineControlRotation onlineControlRotation;
     private ManifestIndexCleanup indexCleanup;
+    private ManifestCompaction manifestCompaction;
     private BookieRotationBlock bookieRotationBlock;
     private MaintenanceDrain maintenanceDrain;
     private long automaticArenaRetryAt = System.nanoTime();
@@ -3070,6 +3072,229 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
         return operation != null && operation.await();
     }
 
+    boolean compactAllocations(OwnedListener owner, SegmentManifestColdPublication publication, UUID arenaId,
+            UUID operationId, List<Long> allocationIds, Duration timeout,
+            IsolatedSegmentStorage.CompactionRequest request, SegmentFileIo publicationIo)
+            throws IOException, InterruptedException {
+        var ids = IsolatedSegmentStorage.validateCompactionIds(operationId, allocationIds);
+        Objects.requireNonNull(request, "request");
+        Objects.requireNonNull(publicationIo, "publicationIo");
+        var group = execution;
+        if (group != null && group.onOwnerThread()) {
+            throw new IllegalStateException("Online manifest compaction requires an external thread");
+        }
+        var member = members.stream().filter(candidate -> candidate.identity.arenaId().equals(arenaId))
+                .findFirst().orElseThrow(() -> new IllegalArgumentException("Compaction requires a manifest Arena"));
+        ManifestCompaction admitted;
+        synchronized (gate) {
+            if (maintenancePausesAdmission() || freeing || !canCompact(owner, publication, member)) {
+                return false;
+            }
+            var victims = IsolatedSegmentStorage.compactionSources(member.arena, ids);
+            var first = victims.get(0);
+            int shard = first.ownerShard();
+            if (members.get(manifest.arenaForShard(shard)) != member
+                    || first.file() != shard % member.config.dataFiles()
+                    || !member.arena.dataFileAvailable(first.file())) {
+                throw new IOException("Compaction sources differ from their original manifest DATA stream");
+            }
+            var drain = new MaintenanceDrain(member, -1, null, timeout, true);
+            maintenanceDrain = drain;
+            try {
+                while (maintenanceDrain == drain && canCompact(owner, publication, member)) {
+                    long remaining = drain.deadline - System.nanoTime();
+                    if (remaining <= 0) {
+                        return false;
+                    }
+                    if (bookie.quiescentForRotation() && member.files.canProtectReclamation(member.arena, first.file())
+                            && workersDrained() && execution.owner(shard).hasMaintenanceBuffers(2)
+                            && execution.owner(0).hasMaintenanceBuffers(1)) {
+                        break;
+                    }
+                    TimeUnit.NANOSECONDS.timedWait(gate, Math.min(remaining, drain.recheckNanos));
+                }
+                if (maintenanceDrain != drain || !canCompact(owner, publication, member)
+                        || !victims.equals(IsolatedSegmentStorage.compactionSources(member.arena, ids))) {
+                    return false;
+                }
+                IsolatedSegmentStorage.requireUnusedCompactionOperation(member.arena, operationId);
+                if (System.nanoTime() - drain.deadline >= 0) {
+                    return false;
+                }
+                ProfileReceiveBudget.DataWorkingSet credit;
+                try {
+                    credit = budget.reserveDataWorkingSet(compactionWorkingBytes(member.config,
+                            limits.indexedEntries(), settings.bufferBytes()));
+                } catch (ProfileReceiveBudget.CapacityExceededException unavailable) {
+                    return false;
+                }
+                try {
+                    admitted = new ManifestCompaction(owner, publication, member, operationId, victims, request,
+                            publicationIo, credit);
+                } catch (RuntimeException | Error failure) {
+                    credit.close();
+                    throw failure;
+                }
+                manifestCompaction = admitted;
+            } finally {
+                if (maintenanceDrain == drain) {
+                    clearMaintenanceDrain();
+                }
+            }
+        }
+        admitted.start();
+        return true;
+    }
+
+    static long compactionWorkingBytes(IsolatedSegmentConfig config, int maximumEntries, int bufferBytes)
+            throws IOException {
+        var layout = SegmentControlCapacity.Layout.hotSpot();
+        return SegmentControlCapacity.sum(SegmentDataRecovery.compactionCapacity(config, maximumEntries, bufferBytes,
+                layout), layout.object(ManifestCompaction.class), layout.object(CompactionCheckpointDrain.class),
+                layout.object(IsolatedSegmentStorage.IndexCheckpointRequest.class),
+                layout.object(AtomicReference.class),
+                SegmentControlCapacity.times(4, layout.captured(2)));
+    }
+
+    private boolean canCompact(OwnedListener owner, SegmentManifestColdPublication publication, Member member) {
+        return onlineHistory != null && onlineRotationOwner(owner, publication)
+                && member.config.maxPendingEntries() >= 2 && !bookie.rotationRequired()
+                && !member.arena.rotationRequired();
+    }
+
+    private boolean workersDrained() {
+        for (int worker = 0; worker < settings.workers(); worker++) {
+            if (execution.owner(worker).hasPendingCommands()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private final class ManifestCompaction {
+        private final OwnedListener owner;
+        private final SegmentManifestColdPublication publication;
+        private final Member member;
+        private final IsolatedSegmentStorage.CompactionRequest request;
+        private final IsolatedSegmentStorage.CompactionOperation operation;
+        private IsolatedSegmentStorage.CompactionResult result;
+        private Throwable failure;
+
+        ManifestCompaction(OwnedListener owner, SegmentManifestColdPublication publication, Member member,
+                UUID operationId, List<SegmentArenaControlLog.Allocation> victims,
+                IsolatedSegmentStorage.CompactionRequest request, SegmentFileIo io,
+                ProfileReceiveBudget.DataWorkingSet credit) {
+            this.owner = owner;
+            this.publication = publication;
+            this.member = member;
+            this.request = request;
+            var completion = new IsolatedSegmentStorage.CompactionRequest(this::reported, this::drained);
+            var driver = writes[victims.get(0).ownerShard()].physicalDriver();
+            operation = new IsolatedSegmentStorage.CompactionOperation(operationId, victims, completion, io,
+                    false, null, credit, execution, member.files, member.arena, bookie, member.allocator, driver,
+                    limits, this::checkRows, (active, checkpoint, publicationIo) ->
+                            startCheckpoint(checkpoint, publicationIo, false), () -> { });
+        }
+
+        private void checkRows(SegmentDataRecovery.CompactionPlan plan, boolean newGrant) throws IOException {
+            synchronized (gate) {
+                if (manifestCompaction != this || !canCompact(owner, publication, member)) {
+                    throw new IOException("Manifest compaction lost its original owner before writing");
+                }
+            }
+            try (var lease = bookie.protectReclamation(member.config, member.identity)) {
+                if (lease.cut() != plan.bookieCut()) {
+                    throw new IOException("Manifest compaction Bookie cut changed before writing");
+                }
+                var history = onlineHistory;
+                var rows = new SegmentStorageInspector.RecoveryRows(history.startup().maximumRows());
+                bookie.chargeRecoveryRows(rows);
+                rows.charge(history.originalBookieRows(), "Original Bookie cut");
+                for (var arena : members) {
+                    arena.arena.chargeRecoveryRows(rows);
+                }
+                member.arena.chargeCompactionRows(rows, plan, newGrant);
+            }
+        }
+
+        void start() {
+            if (!startCheckpoint(new IsolatedSegmentStorage.IndexCheckpointRequest(operation::prepared),
+                    new SegmentFileIo(), true)) {
+                operation.prepared(new IsolatedSegmentStorage.IndexCheckpointResult(
+                        IsolatedSegmentStorage.IndexCheckpointStatus.TRANSIENT_UNAVAILABLE, null), null);
+            }
+        }
+
+        private boolean startCheckpoint(IsolatedSegmentStorage.IndexCheckpointRequest request,
+                SegmentFileIo io, boolean cleanup) {
+            IsolatedSegmentStorage.IndexCheckpoint checkpoint;
+            synchronized (gate) {
+                if (manifestCompaction != this || !canCompact(owner, publication, member)) {
+                    return false;
+                }
+                var terminal = new CompactionCheckpointDrain(request);
+                var observed = new IsolatedSegmentStorage.IndexCheckpointRequest(terminal::reported, terminal::drained);
+                checkpoint = new IsolatedSegmentStorage.IndexCheckpoint(observed, io, cleanup, execution,
+                        settings.workers(), member.files, member.arena, bookie, member.index, hot, ignored -> { });
+            }
+            checkpoint.start();
+            return true;
+        }
+
+        private void reported(IsolatedSegmentStorage.CompactionResult result, Throwable failure) {
+            this.result = result;
+            this.failure = failure;
+            if (result.status() == IsolatedSegmentStorage.CompactionStatus.UNKNOWN
+                    && !(failure instanceof SegmentControlCapacityException)) {
+                synchronized (gate) {
+                    accepting = false;
+                    execution.stopAdmission();
+                }
+                owner.service.retireAfterLocalMaintenance(publication);
+            }
+        }
+
+        private void drained() {
+            synchronized (gate) {
+                if (manifestCompaction == this) {
+                    manifestCompaction = null;
+                }
+            }
+            try {
+                request.complete(result, failure);
+            } finally {
+                request.terminal();
+            }
+        }
+    }
+
+    /** The next phase needs both the index result and the actual return of every worker ticket. */
+    private static final class CompactionCheckpointDrain {
+        private final IsolatedSegmentStorage.IndexCheckpointRequest request;
+        private IsolatedSegmentStorage.IndexCheckpointResult result;
+        private Throwable failure;
+        private boolean drained;
+
+        CompactionCheckpointDrain(IsolatedSegmentStorage.IndexCheckpointRequest request) {
+            this.request = request;
+        }
+
+        synchronized void reported(IsolatedSegmentStorage.IndexCheckpointResult result, Throwable failure) {
+            this.result = result;
+            this.failure = failure;
+            if (drained) {
+                request.complete(result, failure);
+            }
+        }
+
+        synchronized void drained() {
+            drained = true;
+            if (result != null) {
+                request.complete(result, failure);
+            }
+        }
+    }
+
     void pollAutomaticRotation(OwnedListener owner, SegmentManifestColdPublication publication, Duration timeout,
             Duration arenaDrainTimeout, Duration pollInterval, Supplier<SegmentFileIo> io,
             ScheduledExecutorService scheduler) {
@@ -3082,6 +3307,9 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
         OnlineControlRotation operation = null;
         ManifestIndexCleanup cleanup = null;
         synchronized (gate) {
+            if (maintenanceDrain != null && maintenanceDrain.explicitCompaction) {
+                return;
+            }
             if (expected != null) {
                 if (maintenanceDrain != expected) {
                     return;
@@ -3094,7 +3322,8 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
                     return;
                 }
             }
-            if (onlineControlRotation != null || indexCleanup != null || freeing || onlineHistory == null
+            if (onlineControlRotation != null || indexCleanup != null || manifestCompaction != null || freeing
+                    || onlineHistory == null
                     || !onlineRotationOwner(owner, publication)) {
                 clearMaintenanceDrain();
                 return;
@@ -3174,10 +3403,8 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
             return null;
         }
         // Old DATA, index Put/Get and owner callbacks must finish before the shared Bookie lease.
-        for (int worker = 0; worker < settings.workers(); worker++) {
-            if (execution.owner(worker).hasPendingCommands()) {
-                return null;
-            }
+        if (!workersDrained()) {
+            return null;
         }
         for (int file = 0; file < member.config.dataFiles(); file++) {
             if (!member.files.canProtectReclamation(member.arena, file)) {
@@ -3320,10 +3547,8 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
         if (!bookie.quiescentForRotation() || !member.files.canProtectReclamation(member.arena, file)) {
             return;
         }
-        for (int worker = 0; worker < settings.workers(); worker++) {
-            if (execution.owner(worker).hasPendingCommands()) {
-                return;
-            }
+        if (!workersDrained()) {
+            return;
         }
         if (!candidate.equals(member.arena.nextReclamationCandidate(file, sweep.afterOffset))
                 || System.nanoTime() - drain.deadline >= 0) {
@@ -3398,12 +3623,19 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
         final FreeCandidate freeCandidate;
         final long deadline;
         final long recheckNanos;
+        final boolean explicitCompaction;
         ScheduledFuture<?> alarm;
 
         MaintenanceDrain(Member target, long deleteThrough, FreeCandidate freeCandidate, Duration timeout) {
+            this(target, deleteThrough, freeCandidate, timeout, false);
+        }
+
+        MaintenanceDrain(Member target, long deleteThrough, FreeCandidate freeCandidate, Duration timeout,
+                boolean explicitCompaction) {
             this.target = target;
             this.deleteThrough = deleteThrough;
             this.freeCandidate = freeCandidate;
+            this.explicitCompaction = explicitCompaction;
             deadline = SegmentClosedReconstruction.manifestClosedDeadline(timeout);
             recheckNanos = Math.min(MAX_MAINTENANCE_DRAIN_RECHECK_NANOS,
                     Math.max(TimeUnit.MILLISECONDS.toNanos(1), timeout.toNanos() / 4));
@@ -3469,7 +3701,8 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
     }
 
     private boolean maintenancePausesAdmission() {
-        return onlineControlRotation != null || maintenanceDrain != null || indexCleanup != null;
+        return onlineControlRotation != null || maintenanceDrain != null || indexCleanup != null
+                || manifestCompaction != null;
     }
 
     private record BookieRotationBlock(SegmentBookieControlLog.RotationCut cut, IOException failure) { }
@@ -3493,7 +3726,8 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
             SegmentManifestColdPublication publication, Member target, long deadline, Supplier<SegmentFileIo> io,
             MaintenanceDrain drain) {
         synchronized (gate) {
-            if (onlineControlRotation != null || indexCleanup != null || maintenanceDrain != drain
+            if (onlineControlRotation != null || indexCleanup != null || manifestCompaction != null
+                    || maintenanceDrain != drain
                     || onlineHistory == null || freeing
                     || !onlineRotationOwner(owner, publication) || !bookie.quiescentForRotation()) {
                 return null;
@@ -3865,7 +4099,8 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
         requireInstalledSwitch(observeSwitchPlacements(ready, checked.stages(), new HashSet<>(paths), nativeIo,
                 buffer, live, checked.continued()));
         requireContinuationCurrent(preflight, retained, recovery, registry, paths, deadline);
-        onlineHistory = new OnlineHistory(startup, recovery, List.copyOf(paths), reopened.array());
+        onlineHistory = new OnlineHistory(startup, recovery, List.copyOf(paths), reopened.array(),
+                checked.bookie().originalRows());
         return new PreflightEpisode(preflight, episode.metadata(), retained, deadline);
     }
 
@@ -4817,6 +5052,11 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
             if (!cleanupAttempted) {
                 if (!drainExecution(nanos)) {
                     return false;
+                }
+                synchronized (gate) {
+                    if (manifestCompaction != null) {
+                        return false;
+                    }
                 }
                 for (Member member : members) {
                     closeMember(member);

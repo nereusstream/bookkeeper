@@ -228,6 +228,24 @@ final class SegmentManifestOwnedService implements AutoCloseable {
         return storage.rotatePressuredControl(listener, original, arenaId, timeout, io);
     }
 
+    boolean compactAllocations(UUID arenaId, UUID operationId, List<Long> allocations, Duration drainTimeout,
+            IsolatedSegmentStorage.CompactionRequest request, SegmentFileIo io)
+            throws IOException, InterruptedException {
+        requireExternalThread();
+        ManifestSegmentStorage.OwnedListener listener;
+        SegmentManifestColdPublication original;
+        synchronized (gate) {
+            requireLive();
+            if (!startupFinished) {
+                return false;
+            }
+            listener = ownedListener;
+            original = publication;
+        }
+        return storage.compactAllocations(listener, original, arenaId, operationId, allocations, drainTimeout,
+                request, io);
+    }
+
     /** The existing service tick only attempts admission. Actual maintenance belongs to CONTROL I/O. */
     void pollAutomaticRotation() {
         ManifestSegmentStorage.OwnedListener listener;
