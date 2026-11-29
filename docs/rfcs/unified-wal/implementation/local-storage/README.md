@@ -1298,6 +1298,12 @@ Arena 身份查询回归、原 Bookie 身份查询回归和显式 Arena 轮转�
 
 删除填充后，采样自动恢复同一注册下的准入。原 SDK writer 以 3/3/3 在同一 grant 完成 entry 1，目标读回原 payload，原偏移上出现序号 258 的完整 4096 字节帧。关停后正常注销，两种接收额度归零。临时探针与阈值及采样关停回归同一 reactor 共三项通过，零失败、错误、跳过和重试。关停回归在实际 cold 工作未返回时复用同一终态等待对象，并验证退休后的结果不能更新准入。镜像用例保留安全完成操作的空间，证据限于比例背压和该 APFS 布局。完整回执见 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-filesystem-pressure-parent-86a305dc`。
 
+#### 共享文件系统压力下的 Bookie 双槽轮转空间
+
+共同 Bookie 的 schema 3 在线轮转沿原 CONTROL 票据和排除执行。每一槽先用 `TRUNCATE_EXISTING` 覆盖旧 image，force 并回读，再在旧活动 journal 追加并 force 一条 208 字节 checkpoint commit，之后在该槽的既有 superblock 发布旧 root 配新 Reference。两槽独立验证后，新 journal 写入并 force 8192 字节的身份页和 root 页，再将两个既有 publication 页切到新 root。最后 force 原 `bookie-control` 标记，切换活动描述符并回收旧活动代。这段时期两份完整新 image、两个 publication 与新旧活动 journal 同时存在。
+
+按 codec，每份 image 长度至多为 `4224 + min(2 × controlLogBytes, Integer.MAX_VALUE)`。32 KiB 控制上限时，两份 image 各至多 69,760 字节。对已轮转且两份 publication 均存在的图，从轮转开始到旧活动代释放，新增逻辑文件长度至多 148,128 字节。该数计入两份完整 image、两个 208 字节 commit 和 8192 字节新 journal，未抵扣覆盖前的 image 长度。原标记和四次 publication 写入为既有页覆盖，不增加文件长度。加上这些页覆盖，正常完整一次轮转的编码写入量至多 168,608 字节，不含目录及文件系统元数据。两种数值都属于 codec 和逻辑文件边界。实际可用空间还受分配对齐、写时复制及同盘并发写入影响。
+
 #### 已接续 manifest 的目标物理删除回执
 
 已发布的 adopted owner 可独立协商 UIC8，G1 仍负责应用删除事件。查询经原 CONTROL 验权匹配已持久应用的准确事件及本地 tombstone。原维护排除和驱动预留保护共同 Bookie 与选中 Arena，派生索引按原终态清理及 coverage 合同推进。固定路由的 ledger ID 决定 shard 和唯一 Arena，shard 又决定 DATA 文件。恢复和写入验证同一放置规则，因此一次有界扫描可覆盖该 shard 的全部当前分配，并用该 Arena 的 cut 配合共同 Bookie cut 回报。扫描沿原分配身份和使用尾界验证实际记录，包括 COPY 和已复用位置的新代。超时或取消后，资源保留到实际操作终结。
