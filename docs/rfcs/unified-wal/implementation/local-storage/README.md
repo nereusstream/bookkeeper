@@ -1304,6 +1304,14 @@ Arena 身份查询回归、原 Bookie 身份查询回归和显式 Arena 轮转�
 
 按 codec，每份 image 长度至多为 `4224 + min(2 × controlLogBytes, Integer.MAX_VALUE)`。32 KiB 控制上限时，两份 image 各至多 69,760 字节。对已轮转且两份 publication 均存在的图，从轮转开始到旧活动代释放，新增逻辑文件长度至多 148,128 字节。该数计入两份完整 image、两个 208 字节 commit 和 8192 字节新 journal，未抵扣覆盖前的 image 长度。原标记和四次 publication 写入为既有页覆盖，不增加文件长度。加上这些页覆盖，正常完整一次轮转的编码写入量至多 168,608 字节，不含目录及文件系统元数据。两种数值都属于 codec 和逻辑文件边界。实际可用空间还受分配对齐、写时复制及同盘并发写入影响。
 
+基线 `7be742f34e` 在独立 256 MiB APFS 镜像上复用三 Arena、四 DATA 和共同 Bookie 32 KiB 控制上限。驱动使用已有显式轮转入口。SDK 预热完成后，同盘容量为 268,394,496 字节，可用 176,152,576 字节，测量范围内六个控制文件实占 94,208 字节。填充后原采样超过 95% 硬线。在控制门限尚未触发时，目标已对原 grant 的新坐标返回普通暂拒，已有坐标可读且未追加 DATA。之后原 CONTROL driver 接纳真实重放并持久写到 cut 108，末帧为重复 ACTIVATE，旧 journal 长度 32,344 字节，尚余 424 字节。新的 G1 DELETE 触发实际控制门限，游标等到轮转之后才推进。
+
+在实际 force 返回的时点采样。第一份 A image 的 canonical payload、文件长度和 `st_blocks` 分配字节分别为 20,248、24,472、24,576。第二份 B 为 20,472、24,696、28,672。两份各含 10,864 字节原历史区，第二份多一条 208 字节 commit 及其 16 字节 image 行前缀。两次 publication 之前，旧 journal 各多一条真实 commit，序号分别为 109、110。A/B image 和两个 publication 的 inode 在覆盖前后相同。
+
+候选新 journal force 后至原标记 force 时，旧 journal 长度 32,760、分配 32,768 字节，新 journal 长度和分配均为 8192，两个 publication 文件各为 12,288，原标记文件为 8192。含两份 image 的七个文件在采样中同时存在，分配量达到 126,976 字节。轮转前这组文件为 114,688 字节，同盘可用从 10,428,416 降至 10,416,128 字节，两个口径各观测到 12,288 字节变化。旧代回收后，这组文件降至 94,208 字节，盘可用升到 10,448,896。测量按同一设备记账一次。force 后的离散采样给出这次并存峰值的下界，文件分配对齐、APFS 写时复制、目录元数据和后台 RocksDB 的同时占用未分别测出。
+
+同一注册会话下实际完成第 3 代到第 4 代切换，root cut 110，原 G1 follower 在新 journal 以记录 111 持久应用删除。此时比例压力仍拦新普通坐标。移除填充并由原采样重新开放后，SDK 以 3/3/3 在原 grant 3/1 续写并从原 listener 读回。三 Arena 的 writer epoch 保持 6，服务正常 CLOSE、注销且接收额度归零。定向一项通过，零失败、错误、跳过和重试。真实卷、归档探针、逐 force 账及回执见 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-bookie-rotation-bytes-parent-7be742f3`。按字节的维护预留、并发 SST 总预算和 B17/B18 整体验收仍开放。
+
 #### 已接续 manifest 的目标物理删除回执
 
 已发布的 adopted owner 可独立协商 UIC8，G1 仍负责应用删除事件。查询经原 CONTROL 验权匹配已持久应用的准确事件及本地 tombstone。原维护排除和驱动预留保护共同 Bookie 与选中 Arena，派生索引按原终态清理及 coverage 合同推进。固定路由的 ledger ID 决定 shard 和唯一 Arena，shard 又决定 DATA 文件。恢复和写入验证同一放置规则，因此一次有界扫描可覆盖该 shard 的全部当前分配，并用该 Arena 的 cut 配合共同 Bookie cut 回报。扫描沿原分配身份和使用尾界验证实际记录，包括 COPY 和已复用位置的新代。超时或取消后，资源保留到实际操作终结。
