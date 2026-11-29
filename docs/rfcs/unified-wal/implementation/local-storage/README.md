@@ -1276,6 +1276,8 @@ Arena 身份查询回归、原 Bookie 身份查询回归和显式 Arena 轮转�
 
 全部 Arena 实际写出健康 CLOSE 后，fresh service 使用新的 ZooKeeper 会话、同一配置和同一 28 行额度。冷启在 `inspectContinuation` 逐 Arena 扣账时得到 `RecoveryRowLimitException`，没有新 OPEN、索引重建或目标注册，原文件摘要和 UWMC 保持。该用例刻画已经持久化的超额状态和现有 fail-closed 合同。固定配置下业务周转后的可恢复性仍有缺口，后续在线准入和历史保留语义另行确定。证据范围为 macOS APFS/JNI、同盘、健康 CLOSE 与同 JVM 新 service。源码及回执位于 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-churn-cold-row-parent-9cd80417`。
 
+定向用例确认预期冷启拒绝。另一个 reactor 的两个既有用例通过，分别验证整块 FREE 后的正常复用和独立的在线 Bookie 合计行数拒绝。两个 reactor 均零失败、错误、跳过和重试，Spotless 与 Checkstyle 通过。
+
 ### 已接续 manifest 的终态索引坐标回收
 
 正常 ADD 在组批前遇到 shard 的 occupied 上限时暂拒，并标记坐标压力。已发布的 adopted owner 在原维护节拍，根据已本地持久应用的 G1 DELETE 选择单个受压 Arena。临时 locator 数量、索引故障及普通资源暂忙不触发此清理。控制轮转优先，清理与 FREE 及轮转互斥。已有 DATA、相关读、native Put 和 owner 回调排空后，复用原执行票据和 Bookie 终态快照。只删与准确 terminal context 匹配的 RocksDB 行，删除成功后才由原 shard owner 归还其 occupied 坐标。操作结果和全部票据实际归还后恢复准入。
