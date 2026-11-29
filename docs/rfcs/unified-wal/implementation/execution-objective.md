@@ -116,7 +116,7 @@
 
 步骤 8→14 接通 [已接续共同 Bookie 的离线轮转](local-storage/README.md#已接续共同-bookie-的离线轮转)。原 Bookie 已有物理轮转的图在回收旧活动日志后，两份新镜像各自重放原 cut 与当前控制。owned service 在轮转后经公开 SDK 继续写读。Arena 续接历史的轮转、运行期自动轮转和生产隔离仍待独立验收。
 
-步骤 10 接通 [已接续共同 Bookie 的在线轮转](local-storage/README.md#已接续共同-bookie-的在线显式轮转)。从 schema 3 冷启的受控 owner 复用原轮询节拍自动处理可轮转的共享容量压力，显式调用共用同一控制票据。原读 pin 释放后可以继续，无需新请求。轮转后在原 listener 上恢复 SDK 服务及 G1 DELETE。合计恢复行数或镜像容量超额时在首写前拒绝，同一控制状态停止自动重投，原 writer 仍可健康关盘。维护自行永久退休后，原 publication 撤销同一注册，本地资源保留至实际排空。
+步骤 10 接通 [已接续共同 Bookie 的在线轮转](local-storage/README.md#已接续共同-bookie-的在线显式轮转)。从 schema 3 冷启的受控 owner 复用原轮询节拍自动处理可轮转的共享容量压力，显式调用共用同一控制票据。原读 pin 释放后可以继续，无需新请求。轮转后在原 listener 上恢复 SDK 服务及 G1 DELETE。合计恢复行数或镜像容量超额时在首写前拒绝，同一控制状态停止自动重投，原 writer 仍可健康关盘。Bookie 描述符身份查询由原 lease 保护，查询等待期间自动期限仍可撤销注册，本地资源保留至实际排空。
 
 步骤 10 接通 [已接续 Arena 的在线显式轮转](local-storage/README.md#已接续-arena-的在线显式轮转)。选中 Arena 须已经实际从 schema 4 恢复。固定容量的控制压力经真实 refill 触发，原服务将原 OPEN epoch 接续到新物理代，并从新 grant 恢复 SDK 写读。任一有效 OPEN 镜像与健康 CLOSE 后缀可冷恢复，中途超时且缺健康 CLOSE 的图拒绝冷启。运行中若超过恢复行数额度，在线轮转在首写前拒绝，原 writer 仍可健康关盘。自动压力恢复和生产长期压力验收继续开放。
 

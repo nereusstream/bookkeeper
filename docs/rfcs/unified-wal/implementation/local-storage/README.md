@@ -1164,6 +1164,10 @@ Bookie 在原历史切点与当前末尾分别重放。Arena 在读到原健康 
 
 主体 reactor 的两项自动轮转用例通过。近邻 reactor 的五项 socket 用例通过，覆盖显式 Bookie 成功及超时、指定 Arena 轮转及冷启、原 G1 follower 和 G2 退休。两组零失败、错误、跳过与重试，Spotless 与 Checkstyle 通过。源码与回执位于 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-auto-bookie-parent-b91eedc8`。
 
+身份查询回归在物理第 4 代的真实原描述符处持有文件 owner 的查询锁，使已接纳的 CONTROL 停在身份查询入口。父版下一次 poll 被阻塞。只将 flight 检查前移时，并发 socket 读进入 storage gate 等待原 Bookie 状态锁，期限仍无法撤销注册。两次独立观测都在调用方 close 和查询放行前读到同一健康 session 的两处注册。修复版在查询仍挂起时完成暂拒并撤销两处注册，原描述符、七把锁和额度保留。放行后实际排空，无轮转写入，原根保持。挂点位于真实查询的 monitor 入口，覆盖该锁竞争窗口。
+
+身份查询定向用例与另组四项近邻验证均通过。近邻覆盖正常自动轮转、同 cut 的合计行数拒绝、显式 Bookie 超时与指定 Arena 轮转冷启。两组零失败、错误、跳过及重试，Spotless 与 Checkstyle 通过。源码、两次反例及回执位于 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-auto-bookie-identity-parent-83fb1684`。
+
 该自动路径覆盖从 schema 3 恢复后受压的共享 Bookie。在线首次捕获 Bookie 历史区、掉电及生产长期压力验收仍开放。
 
 ### 已接续 Arena 的在线显式轮转
