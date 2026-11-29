@@ -1184,7 +1184,9 @@ Arena 身份查询回归、原 Bookie 身份查询回归和显式 Arena 轮转�
 
 已发布服务的原轮询也会选择实际从 schema 4 恢复且控制日志受压的 Arena。共享 Bookie 有可处理压力时优先。Arena 选中前，健康邻居继续服务。选中后短暂停止接纳全图的新读写、冲突控制、G1 提交及 FREE，让已接纳的回调、refill、读 pin 和 I/O 排空。排空阶段不占用 CONTROL 票或保护 lease。满足排空条件时，在同一 gate 交接给原在线轮转并开始独立的操作期限。
 
-未提交 CONTROL 的排空达到期限时，原 scheduler 撤下暂停，至少留出一个轮询间隔服务健康邻居，并保留原注册和成员压力。后续节拍可再次检查。首写前确定的行数或镜像容量拒绝按成员及实际物理代、控制 cut 保留，同一 cut 停止自动重投，显式请求可取得原原因。已提交 CONTROL 后的期限沿用原注册撤销和真实终态排空。业务请求由调用方决定是否重发。
+原 scheduler 为当前排空窗口保留一次有界复查，使用同一 gate、目标和原绝对期限。回调只复查仍有效的窗口，排空完成便可交接 CONTROL，即使下次 G1 轮询晚于期限。提交、取消或关闭都终止该窗口的复查，共享 Bookie 仍优先。
+
+未提交 CONTROL 的排空达到期限时，原 scheduler 撤下暂停，至少留出一个轮询间隔服务健康邻居，并保留原注册和成员压力。后续节拍可再次选择。首写前确定的行数或镜像容量拒绝按成员及实际物理代、控制 cut 保留，同一 cut 停止自动重投，显式请求可取得原原因。已提交 CONTROL 后的期限沿用原注册撤销和真实终态排空。业务请求由调用方决定是否重发。
 
 在 macOS APFS/JNI、真实 ZooKeeper 与回环 mTLS 的三 Arena 四 DATA 夹具中，控制上限保持 32 KiB，实际 ADD 的 pool refill 在余 800 字节时触发容量门限，其他成员仍可读取。显式轮转将选中成员从第 3 代切至第 4 代，原 writer 的第 6 epoch 和注册 session 延续。公开 SDK 从同成员的新 grant 写入 3/3/3 ledger。关盘后物理后缀实有 ALLOC_POOL 和健康 CLOSE，交替屏蔽另一槽后可读回原、新 payload。
 
@@ -1200,7 +1202,9 @@ Arena 身份查询回归、原 Bookie 身份查询回归和显式 Arena 轮转�
 
 在固定 32 行场景，自动 Arena 经多个节拍只作一次确定性尝试，零写，显式调用仍返回原行数拒绝，邻居和原 writer 保持可用。原 writer 健康关闭后，由独立离线 owner 在自身额度下复验。
 
-最终源码在同一 reactor 通过 6 项定向 socket 用例，零失败、错误、跳过及重试，Spotless 与 Checkstyle 通过。回执位于 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-auto-arena-parent-66a6aa4d`。
+自动轮转接入阶段在同一 reactor 通过 6 项定向 socket 用例，零失败、错误、跳过及重试，Spotless 与 Checkstyle 通过。回执位于 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-auto-arena-parent-66a6aa4d`。
+
+另用合法的 10 秒 G1 间隔和 5 秒排空期限复现首次窗口内已释放 pin、父版仍未交接 CONTROL。父版在首个期限内保持原注册、控制 cut 和两槽字节。复查修复后，余 4993 ms 时释放 pin，约 51 ms 后进入实际轮转 I/O，无额外业务请求或显式维护调用。原 epoch、注册及邻居连接延续，SDK 通过新 grant 写读，健康 CLOSE 后仍可从两槽分别冷恢复。在同一 reactor 通过 4 项定向 socket 用例，零失败、错误、跳过及重试，Spotless 与 Checkstyle 通过。测试及源码校验位于 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-arena-drain-recheck-parent-e1364b00`。
 
 ### 轮转图的跨 JVM 冷启动
 

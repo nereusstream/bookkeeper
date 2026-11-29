@@ -604,6 +604,7 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
 
     private static final Generation INITIAL_GENERATION = new Generation(1);
     private static final NativeFormats NATIVE_FORMATS = new NativeFormats(2, 1, List.of(1, 2), 2);
+    private static final long MAX_ARENA_DRAIN_RECHECK_NANOS = TimeUnit.MILLISECONDS.toNanos(50);
 
     private static final class Member {
         final IsolatedSegmentConfig config;
@@ -3068,7 +3069,9 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
                 clearArenaRotationDrain();
                 operation = tryStartOnlineRotation(owner, publication, null, deadline, io, null);
             } else {
-                var drain = nextArenaRotationDrain(arenaDrainTimeout, pollInterval, scheduler);
+                var drain = nextArenaRotationDrain(arenaDrainTimeout, pollInterval, scheduler,
+                        () -> pollAutomaticRotation(owner, publication, timeout, arenaDrainTimeout, pollInterval,
+                                io, scheduler));
                 operation = drain == null ? null
                         : tryStartOnlineRotation(owner, publication, drain.target, deadline, io, drain);
             }
@@ -3086,16 +3089,18 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
     private static final class ArenaRotationDrain {
         final Member target;
         final long deadline;
+        final long recheckNanos;
         ScheduledFuture<?> alarm;
 
-        ArenaRotationDrain(Member target, long deadline) {
+        ArenaRotationDrain(Member target, long deadline, long recheckNanos) {
             this.target = target;
             this.deadline = deadline;
+            this.recheckNanos = recheckNanos;
         }
     }
 
     private ArenaRotationDrain nextArenaRotationDrain(Duration timeout, Duration pollInterval,
-            ScheduledExecutorService scheduler) {
+            ScheduledExecutorService scheduler, Runnable retry) {
         if (arenaRotationDrain != null || System.nanoTime() - automaticArenaRetryAt < 0) {
             return arenaRotationDrain;
         }
@@ -3105,11 +3110,10 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
                 continue;
             }
             long deadline = SegmentClosedReconstruction.manifestClosedDeadline(timeout);
-            var drain = new ArenaRotationDrain(member, deadline);
-            try {
-                drain.alarm = scheduler.schedule(() -> expireArenaRotationDrain(drain, pollInterval),
-                        Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
-            } catch (RejectedExecutionException stopped) {
+            long recheck = Math.min(MAX_ARENA_DRAIN_RECHECK_NANOS,
+                    Math.max(TimeUnit.MILLISECONDS.toNanos(1), timeout.toNanos() / 4));
+            var drain = new ArenaRotationDrain(member, deadline, recheck);
+            if (!scheduleArenaDrainCheck(drain, pollInterval, scheduler, retry)) {
                 return null;
             }
             arenaRotationDrain = drain;
@@ -3118,11 +3122,33 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
         return null;
     }
 
-    private void expireArenaRotationDrain(ArenaRotationDrain drain, Duration pollInterval) {
+    private boolean scheduleArenaDrainCheck(ArenaRotationDrain drain, Duration pollInterval,
+            ScheduledExecutorService scheduler, Runnable retry) {
+        long delay = Math.max(0, Math.min(drain.recheckNanos, drain.deadline - System.nanoTime()));
+        try {
+            drain.alarm = scheduler.schedule(() -> recheckArenaRotationDrain(drain, pollInterval, scheduler, retry),
+                    delay, TimeUnit.NANOSECONDS);
+            return true;
+        } catch (RejectedExecutionException stopped) {
+            return false;
+        }
+    }
+
+    private void recheckArenaRotationDrain(ArenaRotationDrain drain, Duration pollInterval,
+            ScheduledExecutorService scheduler, Runnable retry) {
         synchronized (gate) {
-            if (arenaRotationDrain == drain) {
+            if (arenaRotationDrain != drain) {
+                return;
+            }
+            if (System.nanoTime() - drain.deadline >= 0) {
                 arenaRotationDrain = null;
                 automaticArenaRetryAt = System.nanoTime() + pollInterval.toNanos();
+                return;
+            }
+            // Retry the current drain under the same gate. A G1 poll can fall after its deadline.
+            retry.run();
+            if (arenaRotationDrain == drain && !scheduleArenaDrainCheck(drain, pollInterval, scheduler, retry)) {
+                clearArenaRotationDrain();
             }
         }
     }
