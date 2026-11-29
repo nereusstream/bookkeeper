@@ -1290,7 +1290,9 @@ Arena 身份查询回归、原 Bookie 身份查询回归和显式 Arena 轮转�
 
 发布后，仅在镜像上实际分配并 force 113,246,208 字节的测试填充文件。可用空间降至 10,428,416 字节，使用率为 96.11%。原服务的 `DiskChecker` 对该 Arena 根给出超过 0.95 的硬门限结果。同一 listener 和 ZooKeeper 注册会话仍接收普通 SDK ADD。Ledger 49 的 entry 1 获得 3/3/3 成功回执，目标直连读回原 payload。在原 DATA 的偏移 1056768 读到同一 grant 的完整 4096 字节帧，物理序号由上一帧的 257 续到 258。ADD 前后共同 Bookie cut 17 和 Arena cuts [16, 15, 8] 未变，因此该次 ADD 未触发 refill。SDK 随后在低余量下完成 ledger CLOSE，保持原注册。删除填充文件后可用空间回到 123,658,240 字节。服务正常关闭、注销，DATA 与 CONTROL 接收额度归零，临时镜像已卸载和移除。
 
-此运行刻画发布后已有 grant 的写入行为。Manifest 只在启动时接入原 `DiskChecker`，Classic 的定时满盘判定与低水位回升见 `LedgerDirsMonitor`。RFC-0003 §13.1 的运行中准入、共享文件系统维护字节预留、并发 SST 和控制轮转峰值仍待验证。此次保留了安全完成一笔 ADD 与 CLOSE 的余量，未触发 ENOSPC。定向运行一项通过，零失败、错误、跳过和重试。临时探针及源码绑定见 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-shared-filesystem-parent-21f16b91`。
+此运行刻画基线发布后已有 grant 的写入行为。当时 manifest 只在启动时接入原 `DiskChecker`。基线保留安全完成一笔 ADD 与 CLOSE 的余量，未触发 ENOSPC。定向一项通过，零失败、错误、跳过和重试。临时探针及源码绑定见 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-shared-filesystem-parent-21f16b91`。
+
+当前已接续的 owned service 在发布前绑定本次打开的路径与设备，并从现有 cold executor 取得初次采样。按设备对 DATA、派生索引和所需控制根去重，按 shard 读取对应盘的状态。原 scheduler 只按 `diskCheckInterval` 提交一次有界 cold 工作。每个文件系统的使用率严格超过 `diskUsageThreshold` 才进入压力，之后严格低于 `diskUsageLwmThreshold` 才解除；`diskUsageWarnThreshold` 单独告警。文件系统查询失败、采样超期或状态过期时暂拒新的普通 DATA 坐标，已有压力状态保留到一次有效采样。停止服务后丢弃迟到结果，并等实际采样终结才释放原存储。新坐标的检查在重复和冲突处理后、普通组批前，已进入组批的写入以及实际恢复、读和维护继续沿原合同。此处实现使用率背压，RFC-0003 §13.1 的共享文件系统维护字节预留、并发 SST 和控制轮转峰值仍开放。
 
 #### 已接续 manifest 的目标物理删除回执
 

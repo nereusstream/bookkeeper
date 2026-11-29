@@ -62,6 +62,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.LockSupport;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+import java.util.function.IntPredicate;
 import java.util.function.Supplier;
 import javax.crypto.SecretKey;
 import org.apache.bookkeeper.common.profile.ProfileDescriptorIdentity;
@@ -652,6 +653,7 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
     private final List<Member> members;
     private final int maxEntryBytes;
     private final SegmentDataPhysicalDriver.NormalBatcher[] writes;
+    private IntPredicate foregroundDataAdmission;
     private final SegmentPointRead.Reader[] reads;
     private final SegmentHotDirectory[] hot;
     private SegmentDataFileLock bookieGuard;
@@ -844,6 +846,53 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
                 // The original DiskChecker reports the advisory; its hard threshold still rejects startup.
             }
         }
+    }
+
+    void installForegroundDataAdmission(IntPredicate admission) {
+        synchronized (gate) {
+            if (execution != null || foregroundDataAdmission != null) {
+                throw new IllegalStateException("Manifest foreground DATA admission must be installed before startup");
+            }
+            foregroundDataAdmission = Objects.requireNonNull(admission);
+        }
+    }
+
+    /** The adopted startup has bound the graph and files before publication. Called only on the cold worker. */
+    ManifestFilesystemPressure.Scope foregroundFilesystemScope() throws IOException {
+        var paths = new ArrayList<ManifestFilesystemPressure.BoundPath>();
+        var journals = new ArrayList<ManifestFilesystemPressure.Journal>();
+        var shared = ManifestFilesystemPressure.BoundPath.bind(control.directory(), true);
+        paths.add(shared);
+        journals.add(new ManifestFilesystemPressure.Journal(shared, bookie::manifestRestartJournal));
+        var memberFiles = new ArrayList<List<Set<Long>>>(members.size());
+        var nativeIo = new NativeIOImpl();
+        for (var member : members) {
+            var root = ManifestFilesystemPressure.BoundPath.bind(member.config.directory(), true);
+            var index = ManifestFilesystemPressure.BoundPath.bind(SegmentDerivedIndex.directory(member.config), true);
+            paths.add(root);
+            paths.add(index);
+            journals.add(new ManifestFilesystemPressure.Journal(root, member.arena::manifestRestartJournal));
+            member.files.requireOwnedData(nativeIo);
+            var files = new ArrayList<Set<Long>>(member.config.dataFiles());
+            for (int file = 0; file < member.config.dataFiles(); file++) {
+                var data = ManifestFilesystemPressure.BoundPath.bind(
+                        IsolatedSegmentFiles.dataPath(member.config, file), false);
+                paths.add(data);
+                var devices = new HashSet<Long>();
+                devices.add(shared.identity().device());
+                devices.add(root.identity().device());
+                devices.add(index.identity().device());
+                devices.add(data.identity().device());
+                files.add(Set.copyOf(devices));
+            }
+            memberFiles.add(files);
+        }
+        var shardDevices = new ArrayList<Set<Long>>(writes.length);
+        for (int shard = 0; shard < writes.length; shard++) {
+            var files = memberFiles.get(manifest.arenaForShard(shard));
+            shardDevices.add(files.get(shard % files.size()));
+        }
+        return new ManifestFilesystemPressure.Scope(paths, journals, shardDevices);
     }
 
     void requireLoopbackTransport(SegmentProfileService.Transport transport) {
@@ -4605,7 +4654,7 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
                 directory.attachIndex(selected, member.index, execution.io());
                 var driver = new SegmentDataPhysicalDriver(selected, owner, execution.io(), member.files, member.arena,
                         new SegmentPhysicalPrefix(owner, selected, stream.generation(), stream.firstSequence(),
-                                member.config.maxPendingEntries()), directory);
+                                member.config.maxPendingEntries()), directory, foregroundDataAdmission);
                 writes[selected] = driver.enableNormalBatching(bookie, limits.batches(), member.allocator,
                         limits.poolBlocks());
                 reads[selected] = SegmentPointRead.Reader.live(owner, execution.io(), member.files, member.arena,

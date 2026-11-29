@@ -1,0 +1,260 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.bookkeeper.bookie.storage.segment;
+
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
+import org.apache.bookkeeper.common.util.nativeio.NativeIO.FileIdentity;
+import org.apache.bookkeeper.util.DiskChecker;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+/** One sampled, ratio-only foreground DATA gate for an adopted manifest service. */
+final class ManifestFilesystemPressure {
+    private static final Logger LOG = LoggerFactory.getLogger(ManifestFilesystemPressure.class);
+
+    record BoundPath(Path path, boolean directory, FileIdentity identity) {
+        static BoundPath bind(Path path, boolean directory) throws IOException {
+            return new BoundPath(path, directory, SegmentOwnedFiles.pathIdentity(path, directory));
+        }
+
+        void requireCurrent() throws IOException {
+            if (!identity.equals(SegmentOwnedFiles.pathIdentity(path, directory))) {
+                throw new IOException("Manifest filesystem path changed: " + path);
+            }
+        }
+    }
+
+    record Journal(BoundPath root, Supplier<Path> active) {
+        void requireCurrentDevice() throws IOException {
+            Path path = active.get();
+            if (!root.path().equals(path.getParent())
+                    || SegmentOwnedFiles.pathIdentity(path, false).device() != root.identity().device()
+                    || !path.equals(active.get())) {
+                throw new IOException("Manifest active journal changed filesystem or generation: " + path);
+            }
+        }
+    }
+
+    record Scope(List<BoundPath> paths, List<Journal> journals, List<Set<Long>> shardDevices) {
+        Scope {
+            paths = List.copyOf(paths);
+            journals = List.copyOf(journals);
+            shardDevices = List.copyOf(shardDevices);
+        }
+
+        Map<Long, Float> sample() throws IOException {
+            var devices = new LinkedHashMap<Long, BoundPath>();
+            for (BoundPath path : paths) {
+                path.requireCurrent();
+                devices.putIfAbsent(path.identity().device(), path);
+            }
+            for (Journal journal : journals) {
+                journal.requireCurrentDevice();
+            }
+            var usage = new HashMap<Long, Float>();
+            for (var device : devices.entrySet()) {
+                var path = device.getValue();
+                var store = Files.getFileStore(path.path());
+                long total = store.getTotalSpace();
+                long usable = store.getUsableSpace();
+                path.requireCurrent();
+                if (total <= 0 || usable < 0 || usable > total) {
+                    throw new IOException("Invalid manifest filesystem capacity: " + path.path());
+                }
+                usage.put(device.getKey(), 1f - (float) usable / (float) total);
+            }
+            return usage;
+        }
+    }
+
+    @FunctionalInterface
+    interface ScopeReader {
+        Scope read() throws IOException;
+    }
+
+    private record Observation(boolean[] admits, long expires) { }
+
+    enum Band {
+        NORMAL, WARNING, PRESSURED;
+
+        static Band observe(float used, float hard, float low, float warn, Band previous) {
+            if (used > hard || previous == PRESSURED && used >= low) {
+                return PRESSURED;
+            }
+            return used > warn ? WARNING : NORMAL;
+        }
+    }
+
+    private final ScopeReader scopeReader;
+    private final float hard;
+    private final float warn;
+    private final float low;
+    private final long period;
+    private final long timeout;
+    private final long freshness;
+    private final ScheduledExecutorService scheduler;
+    private final Executor cold;
+
+    private Scope scope;
+    private Map<Long, Band> bands = Map.of();
+    private volatile Observation observation;
+    private CompletableFuture<Void> flight = CompletableFuture.completedFuture(null);
+    private ScheduledFuture<?> tick;
+    private boolean retired;
+
+    ManifestFilesystemPressure(ScopeReader scopeReader, DiskChecker checker, float low, int periodMillis,
+            Duration timeout, ScheduledExecutorService scheduler, Executor cold) {
+        hard = checker.getDiskUsageThreshold();
+        warn = checker.getDiskUsageWarnThreshold();
+        if (!(hard > 0 && hard < 1 && low >= 0 && low - hard <= 1e-6) || periodMillis <= 0) {
+            throw new IllegalArgumentException("Invalid manifest filesystem hard threshold, low watermark or period");
+        }
+        this.scopeReader = scopeReader;
+        this.low = low;
+        this.period = TimeUnit.MILLISECONDS.toNanos(periodMillis);
+        this.timeout = timeout.toNanos();
+        freshness = Math.addExact(period, this.timeout);
+        this.scheduler = scheduler;
+        this.cold = cold;
+    }
+
+    boolean admits(int shard) {
+        var sampled = observation;
+        return sampled != null && sampled.expires() - System.nanoTime() > 0 && sampled.admits()[shard];
+    }
+
+    synchronized CompletableFuture<Void> initial(long deadline) {
+        if (retired) {
+            return CompletableFuture.failedFuture(new IOException("Manifest filesystem sampler retired"));
+        }
+        submit(deadline);
+        return flight;
+    }
+
+    synchronized void startRefresh() {
+        var initial = observation;
+        if (retired || tick != null || initial == null || initial.expires() - System.nanoTime() <= 0) {
+            throw new IllegalStateException("Manifest filesystem sampler has no current initial observation");
+        }
+        tick = scheduler.scheduleWithFixedDelay(this::refresh, period, period, TimeUnit.NANOSECONDS);
+    }
+
+    private synchronized void refresh() {
+        if (!retired && flight.isDone()) {
+            submit(System.nanoTime() + timeout);
+        }
+    }
+
+    private void submit(long deadline) {
+        var actual = new CompletableFuture<Void>();
+        flight = actual;
+        var bound = scope;
+        try {
+            cold.execute(() -> sample(bound, deadline, actual));
+        } catch (RejectedExecutionException unavailable) {
+            observation = null;
+            actual.completeExceptionally(unavailable);
+        }
+    }
+
+    private void sample(Scope bound, long deadline, CompletableFuture<Void> actual) {
+        Throwable failure = null;
+        try {
+            synchronized (this) {
+                if (retired || deadline - System.nanoTime() <= 0) {
+                    throw new IOException("Manifest filesystem sample expired or retired");
+                }
+            }
+            var selected = bound == null ? scopeReader.read() : bound;
+            var usage = selected.sample();
+            var previous = bands;
+            var next = new HashMap<Long, Band>();
+            usage.forEach((device, used) -> next.put(device,
+                    Band.observe(used, hard, low, warn, previous.getOrDefault(device, Band.NORMAL))));
+            var admits = new boolean[selected.shardDevices().size()];
+            for (int shard = 0; shard < admits.length; shard++) {
+                admits[shard] = selected.shardDevices().get(shard).stream()
+                        .allMatch(device -> next.containsKey(device) && next.get(device) != Band.PRESSURED);
+            }
+            synchronized (this) {
+                long now = System.nanoTime();
+                if (retired || deadline - now <= 0) {
+                    throw new IOException("Manifest filesystem sample expired or retired");
+                }
+                scope = selected;
+                bands = next;
+                observation = new Observation(admits, now + freshness);
+            }
+            next.forEach((device, band) -> {
+                if (band != previous.getOrDefault(device, Band.NORMAL)) {
+                    if (band == Band.WARNING) {
+                        LOG.warn("Manifest filesystem device {} above warning threshold at usage {}",
+                                device, usage.get(device));
+                    } else {
+                        LOG.info("Manifest filesystem device {} foreground DATA band {} at usage {}",
+                                device, band, usage.get(device));
+                    }
+                }
+            });
+        } catch (IOException | RuntimeException | Error unavailable) {
+            synchronized (this) {
+                observation = null;
+            }
+            failure = unavailable;
+        } finally {
+            if (failure == null) {
+                actual.complete(null);
+            } else {
+                actual.completeExceptionally(failure);
+                LOG.debug("Manifest filesystem sample not available", failure);
+            }
+        }
+        if (failure instanceof Error fatal) {
+            throw fatal;
+        }
+    }
+
+    synchronized void stop() {
+        retired = true;
+        observation = null;
+        if (tick != null) {
+            tick.cancel(false);
+        }
+    }
+
+    /** The sampler result may fail; drain is interested in the actual cold operation returning. */
+    synchronized CompletableFuture<Void> terminal() {
+        return flight.handle((ignored, failure) -> null);
+    }
+}

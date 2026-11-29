@@ -90,6 +90,7 @@ final class SegmentManifestOwnedService implements AutoCloseable {
     private final Startup startup;
     private final SegmentProfileService.Transport transport;
     private final DiskChecker diskChecker;
+    private final ManifestFilesystemPressure filesystemPressure;
     private final Generation readiness;
     private final AtomicReference<IOException> firstCleanupFailure = new AtomicReference<>();
     private boolean attempted;
@@ -105,7 +106,8 @@ final class SegmentManifestOwnedService implements AutoCloseable {
     private CompletableFuture<Void> recoveryTerminal = CompletableFuture.completedFuture(null);
 
     SegmentManifestOwnedService(ManifestSegmentStorage storage, Startup startup,
-            SegmentProfileService.Transport transport, DiskChecker diskChecker) {
+            SegmentProfileService.Transport transport, DiskChecker diskChecker, float diskLowWaterMark,
+            int diskCheckInterval) {
         this.storage = Objects.requireNonNull(storage, "storage");
         this.startup = Objects.requireNonNull(startup, "startup");
         this.transport = Objects.requireNonNull(transport, "transport");
@@ -113,7 +115,12 @@ final class SegmentManifestOwnedService implements AutoCloseable {
         storage.requireLoopbackTransport(transport);
         readiness = new Generation(transport.readinessGeneration());
         if (startup.recovery() != null) {
+            filesystemPressure = new ManifestFilesystemPressure(storage::foregroundFilesystemScope, diskChecker,
+                    diskLowWaterMark, diskCheckInterval, startup.timeout(), startup.scheduler(), startup.cold());
+            storage.installForegroundDataAdmission(filesystemPressure::admits);
             automaticRotation = new AutomaticRotation(startup.timeout(), startup.timeout(), SegmentFileIo::new);
+        } else {
+            filesystemPressure = null;
         }
     }
 
@@ -138,6 +145,7 @@ final class SegmentManifestOwnedService implements AutoCloseable {
             } else {
                 storage.restartConsumedManifest(startup.preflight(), startup.recovery(), startup.metadata(),
                         startup.persistent(), deadline);
+                filesystemPressure.initial(deadline).get(remaining(deadline), TimeUnit.NANOSECONDS);
             }
             requireLive();
             var recovered = storage.checkRecoveredStartup(startup.domain(), startup.maxEvents());
@@ -171,6 +179,9 @@ final class SegmentManifestOwnedService implements AutoCloseable {
                         startup.pollInterval());
             }
             follower.start();
+            if (filesystemPressure != null) {
+                filesystemPressure.startRefresh();
+            }
             if (!admission.openOwnedManifest(publication)) {
                 throw new IOException("Original fixed manifest admission retired before first open");
             }
@@ -289,6 +300,9 @@ final class SegmentManifestOwnedService implements AutoCloseable {
                 admission.close();
             }
             retired = true;
+            if (filesystemPressure != null) {
+                filesystemPressure.stop();
+            }
             listener = ownedListener;
         }
         transport.budget().closeAdmissionAndDrain();
@@ -422,6 +436,9 @@ final class SegmentManifestOwnedService implements AutoCloseable {
             }
         }
         if (ownedListener != null && !await(ownedListener.listener.closeAsync(), deadline)) {
+            return false;
+        }
+        if (filesystemPressure != null && !await(filesystemPressure.terminal(), deadline)) {
             return false;
         }
         long left = remaining(deadline);

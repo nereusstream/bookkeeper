@@ -1381,6 +1381,10 @@ final class SegmentBookieControlLog implements AutoCloseable {
                 : SegmentControlRotation.path(config, SegmentControlFormat.Owner.BOOKIE, rotationRoot.generation());
     }
 
+    synchronized Path manifestRestartJournal() {
+        return activeJournal();
+    }
+
     synchronized void requireObservedJournal(SegmentManifestAccessObservation access) throws IOException {
         access.requireObservedFile(activeJournal(), ownedFiles.fileIdentity(channel, new NativeIOImpl()));
     }

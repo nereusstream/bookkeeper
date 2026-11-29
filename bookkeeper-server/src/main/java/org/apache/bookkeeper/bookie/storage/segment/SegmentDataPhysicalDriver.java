@@ -34,6 +34,7 @@ import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
+import java.util.function.IntPredicate;
 import java.util.zip.CRC32C;
 import org.apache.bookkeeper.common.profile.startup.Generation;
 import org.apache.bookkeeper.common.profile.wire.ProfileLedgerContext;
@@ -328,6 +329,7 @@ final class SegmentDataPhysicalDriver {
     private final SegmentArenaControlLog authority;
     private final SegmentPhysicalPrefix prefix;
     private final SegmentHotDirectory hot;
+    private final IntPredicate foregroundDataAdmission;
     private final Map<IsolatedSegmentFiles.Reservation, Obligation> pending = new IdentityHashMap<>();
     private final Map<NormalKey, PendingNormal> pendingNormals = new HashMap<>();
     private NormalBatcher normalBatcher;
@@ -507,6 +509,13 @@ final class SegmentDataPhysicalDriver {
     SegmentDataPhysicalDriver(int shard, SegmentOwnerLoop owner, SegmentIoExecutor io,
                               IsolatedSegmentFiles files, SegmentArenaControlLog authority,
                               SegmentPhysicalPrefix prefix, SegmentHotDirectory hot) {
+        this(shard, owner, io, files, authority, prefix, hot, null);
+    }
+
+    SegmentDataPhysicalDriver(int shard, SegmentOwnerLoop owner, SegmentIoExecutor io,
+                              IsolatedSegmentFiles files, SegmentArenaControlLog authority,
+                              SegmentPhysicalPrefix prefix, SegmentHotDirectory hot,
+                              IntPredicate foregroundDataAdmission) {
         this.shard = shard;
         this.owner = Objects.requireNonNull(owner, "owner");
         this.io = Objects.requireNonNull(io, "io");
@@ -514,6 +523,7 @@ final class SegmentDataPhysicalDriver {
         this.authority = Objects.requireNonNull(authority, "authority");
         this.prefix = Objects.requireNonNull(prefix, "prefix");
         this.hot = Objects.requireNonNull(hot, "hot");
+        this.foregroundDataAdmission = foregroundDataAdmission;
         if (!files.identity().ownsShard(shard)) {
             throw new IllegalArgumentException("DATA driver shard belongs to another manifest Arena");
         }
@@ -1384,6 +1394,10 @@ final class SegmentDataPhysicalDriver {
                         duplicate(entry, indexed, null);
                     }
                 });
+                return;
+            }
+            if (entry.admission != null && foregroundDataAdmission != null && !foregroundDataAdmission.test(shard)) {
+                entry.refuse(NormalStatus.TRANSIENT_UNAVAILABLE, null);
                 return;
             }
             if (!hot.canAcceptEntries(assembling.size() + 1)) {

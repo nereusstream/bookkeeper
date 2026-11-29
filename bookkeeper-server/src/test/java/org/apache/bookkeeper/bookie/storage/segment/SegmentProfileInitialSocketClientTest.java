@@ -3314,7 +3314,8 @@ public class SegmentProfileInitialSocketClientTest {
         var config = new ServerConfiguration();
         var disk = new org.apache.bookkeeper.util.DiskChecker(config.getDiskUsageThreshold(),
                 config.getDiskUsageWarnThreshold());
-        return new SegmentManifestOwnedService(storage, startup, transport, disk);
+        return new SegmentManifestOwnedService(storage, startup, transport, disk,
+                config.getDiskLowWaterMarkUsageThreshold(), config.getDiskCheckInterval());
     }
 
     private void verifyOwnedManifestLifecycle(Fixture fixture, BookKeeper sdk, ManifestWireLayout layout,

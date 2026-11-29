@@ -54,6 +54,8 @@ public final class SegmentManifestResourceService implements AutoCloseable {
     private final List<Integer> hints;
     private final SegmentProfileOwnedResources resources;
     private final DiskChecker diskChecker;
+    private final float diskLowWaterMark;
+    private final int diskCheckInterval;
     private boolean attempted;
     private boolean startupFinished;
     private boolean retired;
@@ -65,7 +67,7 @@ public final class SegmentManifestResourceService implements AutoCloseable {
     private SegmentManifestResourceService(ManifestSegmentStorage storage, SegmentManifestStartupPolicy policy,
             IsolatedSegmentConfig runtime, SegmentManifestAccessObservation access, Generation capabilities,
             List<Integer> hints, SegmentProfileOwnedResources resources, DiskChecker diskChecker,
-            ManifestSegmentStorage.RecoveryStartup recovery) {
+            ManifestSegmentStorage.RecoveryStartup recovery, float diskLowWaterMark, int diskCheckInterval) {
         this.storage = Objects.requireNonNull(storage, "storage");
         this.policy = Objects.requireNonNull(policy, "policy");
         this.runtime = Objects.requireNonNull(runtime, "runtime");
@@ -75,6 +77,8 @@ public final class SegmentManifestResourceService implements AutoCloseable {
         this.hints = List.copyOf(hints);
         this.resources = Objects.requireNonNull(resources, "resources");
         this.diskChecker = Objects.requireNonNull(diskChecker, "diskChecker");
+        this.diskLowWaterMark = diskLowWaterMark;
+        this.diskCheckInterval = diskCheckInterval;
     }
 
     /** Freeze local bounds for the supplied manifest scope. Actual startup owns all file and metadata I/O. */
@@ -132,7 +136,7 @@ public final class SegmentManifestResourceService implements AutoCloseable {
                 staticAuthorizer, exactAuthorizer, read, validator);
         var disk = new DiskChecker(frozen.getDiskUsageThreshold(), frozen.getDiskUsageWarnThreshold());
         return new SegmentManifestResourceService(storage, policy, runtime, access, capabilities, hints,
-                resources, disk, recovery);
+                resources, disk, recovery, frozen.getDiskLowWaterMarkUsageThreshold(), frozen.getDiskCheckInterval());
     }
 
     InetSocketAddress start() throws IOException, InterruptedException {
@@ -149,7 +153,7 @@ public final class SegmentManifestResourceService implements AutoCloseable {
             synchronized (gate) {
                 requireLive();
                 service = new SegmentManifestOwnedService(storage, environment.startup(), environment.transport(),
-                        diskChecker);
+                        diskChecker, diskLowWaterMark, diskCheckInterval);
             }
             var address = service.start();
             synchronized (gate) {
