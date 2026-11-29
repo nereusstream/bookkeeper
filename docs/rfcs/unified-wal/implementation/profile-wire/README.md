@@ -1923,6 +1923,8 @@ ProfileReceiveBudget.workspaceBytes(lane)公开当前预留的parse/cold/codec�
 
 2026-10-13 [固定存储池与网络共享 DATA 预算](../startup-readiness/README.md#固定存储池与网络共享-data-预算)已在原ProfileReceiveBudget中于storage open前保留固定对齐池全部root容量，网络背压不能侵占这份完成工作集；listener只等待实际connection/cold/output排空，service在实际storage owner释放池后归还reservation。最终5类67项中62项实际通过、5项Linux条件跳过，17原有限模型配置结果符合预期；未闭合索引/控制/长期对象/opaque依赖/cohort总账、正式性能与16步综合Gate，默认OFF/SYSTEM/PARK及disabled不变。
 
+已发布的 adopted manifest 支持 [目标物理删除回执](../local-storage/README.md#已接续-manifest-的目标物理删除回执)。该入口独立协商 UIC8，用原准确 G1 event 核验及当前分配扫描观察已完成的回收，回执沿用现有 codec、原生持久化和出生校验。
+
 ## 全目标终结屏障与单调 retention 窗口
 
 2026-10-13，接续父提交`b06790333046134e672f9ce56960a5009e8ba0ec`。原retention receipt只在logical tombstone同commit冻结policy windows，ctime作诊断；现在原ZKProfileReservationStore/ProfileDeleteCoordinator另接真实all-target终结起点，不把logical删除时间、offline、caller timeout或单目标结果当作全目标终结。当前支持原collector持久的matching REUSABLE receipt；无policy的旧删除继续PROTECTED_WITHOUT_POLICY，不按后来policy补填，缺任一历史target保持PENDING_TARGETS。accepted decommission/unrecoverable终结仍未接入此cut。

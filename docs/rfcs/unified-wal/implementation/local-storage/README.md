@@ -1284,6 +1284,16 @@ Arena 身份查询回归、原 Bookie 身份查询回归和显式 Arena 轮转�
 
 诊断回归复用同一周转用例及已测分项。在 23 行的计数器上先遇到第一笔 Arena 扣账时，下界为 24，后续实际还有 6 行待计。另运行原在线 Bookie 与 Arena 的额度拒绝用例，核对自动与显式入口的拒绝行为。三项在同一 reactor 通过，零失败、错误、跳过和重试，Spotless 与 Checkstyle 通过。回执位于 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-recovery-row-diagnostic-parent-0a0bfc8d`。
 
+#### 已接续 manifest 的目标物理删除回执
+
+已发布的 adopted owner 可独立协商 UIC8，G1 仍负责应用删除事件。查询经原 CONTROL 验权匹配已持久应用的准确事件及本地 tombstone。原维护排除和驱动预留保护共同 Bookie 与选中 Arena，派生索引按原终态清理及 coverage 合同推进。固定路由的 ledger ID 决定 shard 和唯一 Arena，shard 又决定 DATA 文件。恢复和写入验证同一放置规则，因此一次有界扫描可覆盖该 shard 的全部当前分配，并用该 Arena 的 cut 配合共同 Bookie cut 回报。扫描沿原分配身份和使用尾界验证实际记录，包括 COPY 和已复用位置的新代。超时或取消后，资源保留到实际操作终结。
+
+目标仍有该实例的物理记录时保持未终结，扫描额度不足时返回 `LIMIT`。UIC8 本身只观察已完成的 Arena 回收，返回的搬迁、FREE 及空间变化计数为零。成功的 exact `REUSABLE` 可由既有 coordinator 持久化为该目标、该 incarnation 的回执。retained、stage 和备份文件留在 allocator 的证明范围之外。原全历史目标义务、retention 与控制历史保留合同继续有效。
+
+三 Arena 实测的 ledger 52 在 G1 已 apply、原 extent 仍占用时返回 `PENDING`。原维护 FREE 后，同一偏移 1052672 由 ledger 54 以 allocation 5、generation 3 实际复用。1 笔扫描额度仍返回 `LIMIT`。完整核验扫描两笔当前分配，在 Bookie/Arena cut 45/20 返回 `REUSABLE`，独立 ZooKeeper 客户端读回原目标回执和出生锚，其他历史目标回执仍缺席，聚合结果保持 `PENDING`。父版在 FREE 前后均未协商 UIC8。证据来自 macOS APFS/JNI 的真实 socket、DATA 和 ZooKeeper 路径，详见 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-uic8-parent-13f8a8a3`。
+
+最终源码的主用例通过。前一组同一 reactor 的三项通过，包含该主用例、单 Arena UIC8 回执和原 manifest 持续 G1。两组均零失败、错误、跳过和重试，最终 Spotless 与 Checkstyle 通过。
+
 ### 已接续 manifest 的终态索引坐标回收
 
 正常 ADD 在组批前遇到 shard 的 occupied 上限时暂拒，并标记坐标压力。已发布的 adopted owner 在原维护节拍，根据已本地持久应用的 G1 DELETE 选择单个受压 Arena。临时 locator 数量、索引故障及普通资源暂忙不触发此清理。控制轮转优先，清理与 FREE 及轮转互斥。已有 DATA、相关读、native Put 和 owner 回调排空后，复用原执行票据和 Bookie 终态快照。只删与准确 terminal context 匹配的 RocksDB 行，删除成功后才由原 shard owner 归还其 occupied 坐标。操作结果和全部票据实际归还后恢复准入。
