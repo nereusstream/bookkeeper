@@ -273,7 +273,7 @@ DATA durable → hot locator → local result
 
 [固定多 Arena 的统一本地 owner](local-storage/README.md#固定多-arena-的统一本地-owner) 接通一组全局 worker/I/O/input 和每 Arena 独立的分配、DATA、索引及恢复。整图预算在打开资源前检查，健康重开使用同一批持锁预检。受保护 FREE 限于本地能力。已采用且从 schema 3 冷启的图可[自动或显式在线轮转受压的共享 Bookie](local-storage/README.md#已接续共同-bookie-的在线显式轮转)。已从 schema 4 恢复的 Arena 可[有界排空后自动或显式在线轮转控制日志](local-storage/README.md#已接续-arena-的在线显式轮转)。成功后均在原注册下恢复 SDK 服务。步骤 10 的长期压力、维护协同和共享 filesystem 预算仍待验收。
 
-已接续的 owned manifest 启动时用 `DiskChecker` 检查实际根，警告阈值只告警，超过硬使用率阈值会拒绝启动。Classic 的 `LedgerDirsMonitor` 定时巡检及低水位恢复属于 Classic 运行链。当前 manifest 发布后，普通 ADD 和 allocator refill 均未接入该监控。Arena 内部维护块和控制日志预留各自约束对应资源。RFC-0003 §13.1 要求按实际文件系统另行核算并发 SST/flush/compaction 和控制轮转的可用字节。
+已接续的 owned manifest 启动时用 `DiskChecker` 检查实际根，警告阈值只告警，超过硬使用率阈值会拒绝启动。Classic 的 `LedgerDirsMonitor` 定时巡检及低水位恢复属于 Classic 运行链。当前 manifest 发布后，普通 ADD 和 allocator refill 均未接入该监控。Arena 内部维护块和控制日志预留各自约束对应资源。RFC-0003 §13.1 要求按实际文件系统另行核算并发 SST/flush/compaction 和控制轮转的可用字节。[独立限容卷基线](local-storage/README.md#已接续-manifest-的共享文件系统低余量基线)已观察到原硬门限判满时，已有 grant 中的普通 SDK ADD 仍实际落盘。
 
 [周转后的恢复行数核验](local-storage/README.md#周转后按原恢复行数额度冷启) 验证同一已发布实例多轮 SDK 写读、G1 删除与同宽 DATA 复用。原 28 行配置在健康 CLOSE 后因整图合计 30 行拒绝冷启，各子账、日志和目标索引仍有余量。随后同盘显式配置 30 行，原受控启动入口成功注册并从目标读回存活数据。固定恢复额度下的持续可恢复性尚未达成。
 

@@ -1284,6 +1284,14 @@ Arena 身份查询回归、原 Bookie 身份查询回归和显式 Arena 轮转�
 
 诊断回归复用同一周转用例及已测分项。在 23 行的计数器上先遇到第一笔 Arena 扣账时，下界为 24，后续实际还有 6 行待计。另运行原在线 Bookie 与 Arena 的额度拒绝用例，核对自动与显式入口的拒绝行为。三项在同一 reactor 通过，零失败、错误、跳过和重试，Spotless 与 Checkstyle 通过。回执位于 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-recovery-row-diagnostic-parent-0a0bfc8d`。
 
+#### 已接续 manifest 的共享文件系统低余量基线
+
+基线 `21f16b917c` 在 macOS 的独立 256 MiB APFS 磁盘镜像上运行三 Arena、四 DATA 的已发布 adopted owner。共同 Bookie 和各 Arena 的 DATA、控制根、RocksDB 与 coverage 使用同一 FileStore 和设备号，文件系统容量只计一次。目标文件有两个未分配的 1 MiB 整块，其中一个可给前台，另一个由 Arena 留给维护。已有的 grant 3/1 还能追加 1,044,480 字节，三个索引连同 coverage 实占 616 KiB。共同 Bookie 和各 Arena 的控制日志上限为 1 MiB，测量时均未触及轮转门限。这些内部分配与控制限制独立于文件系统可用字节。
+
+发布后，仅在镜像上实际分配并 force 113,246,208 字节的测试填充文件。可用空间降至 10,428,416 字节，使用率为 96.11%。原服务的 `DiskChecker` 对该 Arena 根给出超过 0.95 的硬门限结果。同一 listener 和 ZooKeeper 注册会话仍接收普通 SDK ADD。Ledger 49 的 entry 1 获得 3/3/3 成功回执，目标直连读回原 payload。在原 DATA 的偏移 1056768 读到同一 grant 的完整 4096 字节帧，物理序号由上一帧的 257 续到 258。ADD 前后共同 Bookie cut 17 和 Arena cuts [16, 15, 8] 未变，因此该次 ADD 未触发 refill。SDK 随后在低余量下完成 ledger CLOSE，保持原注册。删除填充文件后可用空间回到 123,658,240 字节。服务正常关闭、注销，DATA 与 CONTROL 接收额度归零，临时镜像已卸载和移除。
+
+此运行刻画发布后已有 grant 的写入行为。Manifest 只在启动时接入原 `DiskChecker`，Classic 的定时满盘判定与低水位回升见 `LedgerDirsMonitor`。RFC-0003 §13.1 的运行中准入、共享文件系统维护字节预留、并发 SST 和控制轮转峰值仍待验证。此次保留了安全完成一笔 ADD 与 CLOSE 的余量，未触发 ENOSPC。定向运行一项通过，零失败、错误、跳过和重试。临时探针及源码绑定见 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-shared-filesystem-parent-21f16b91`。
+
 #### 已接续 manifest 的目标物理删除回执
 
 已发布的 adopted owner 可独立协商 UIC8，G1 仍负责应用删除事件。查询经原 CONTROL 验权匹配已持久应用的准确事件及本地 tombstone。原维护排除和驱动预留保护共同 Bookie 与选中 Arena，派生索引按原终态清理及 coverage 合同推进。固定路由的 ledger ID 决定 shard 和唯一 Arena，shard 又决定 DATA 文件。恢复和写入验证同一放置规则，因此一次有界扫描可覆盖该 shard 的全部当前分配，并用该 Arena 的 cut 配合共同 Bookie cut 回报。扫描沿原分配身份和使用尾界验证实际记录，包括 COPY 和已复用位置的新代。超时或取消后，资源保留到实际操作终结。
