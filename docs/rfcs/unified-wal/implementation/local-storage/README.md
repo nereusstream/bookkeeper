@@ -1182,7 +1182,7 @@ Arena 身份查询回归、原 Bookie 身份查询回归和显式 Arena 轮转�
 
 指定 schema 4 Arena 的显式与自动在线轮转共用控制写计划和 FileStore 核验。计划使用选中成员带原 OPEN 上下文的 checkpoint image、未完成的 commit 及待发布页，并计入新 journal 和原标记。writer 的 CLOSE 预留继续限定旧 journal 可用的 commit 空间，且不作为轮转写入计费。其它成员及共同 Bookie 的输出不计入该计划。CONTROL I/O 在线程状态锁以外查询选中 Arena 控制目录的可用字节，重新核对原路径设备和 inode、全图权限及期限，再核对原 writer、epoch、CLOSE 预留和控制前驱。确定不足时在第一次可能的截断或发布前暂拒，保留原注册与 writer，已发 I/O 的未知结果仍走原排空和退让流程。这个检查比较一次编码计划与当前可用字节，未预订后续 force 的物理空间。
 
-自动入口对同一控制 cut 的此类暂拒，等选中设备有一份在拒绝观测之后开始的有效采样且显示足额，再进入全图排空。稳定不足时健康邻居继续服务，既有固定行数或镜像上限拒绝继续按原 cut 抑制，共同 Bookie 仍优先。Arena 离线轮转、其它写入准入和并发维护预留沿原合同。
+自动入口对同一控制 cut 的此类暂拒，等选中设备有一份在拒绝之后开始的有效采样且显示足额，再进入全图排空。稳定不足时健康邻居继续服务，既有固定行数或镜像上限拒绝继续按原 cut 抑制，共同 Bookie 仍优先。Arena 离线轮转、其它写入准入和并发维护预留沿原合同。
 
 合法分配可使运行中的 Arena 超过启动时配置的恢复行数额度。全图暂停并取得原 writer 的排除权后，在线维护先按镜像验算的行数口径检查当前状态。额度不足时，在写镜像、提交 checkpoint 或写发布页前拒绝。原注册、writer 和 CLOSE 预留继续有效，受压成员仍按原策略暂拒请求。每份新镜像写成后仍独立重放并验算。后续离线维护使用其自身配置的额度重新验证。
 
@@ -1209,6 +1209,8 @@ Arena 身份查询回归、原 Bookie 身份查询回归和显式 Arena 轮转�
 自动轮转接入阶段在同一 reactor 通过 6 项定向 socket 用例，零失败、错误、跳过及重试，Spotless 与 Checkstyle 通过。回执位于 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-auto-arena-parent-66a6aa4d`。
 
 另用合法的 10 秒 G1 间隔和 5 秒排空期限复现首次窗口内已释放 pin、父版仍未交接 CONTROL。父版在首个期限内保持原注册、控制 cut 和两槽字节。复查修复后，余 4993 ms 时释放 pin，约 51 ms 后进入实际轮转 I/O，无额外业务请求或显式维护调用。原 epoch、注册及邻居连接延续，SDK 通过新 grant 写读，健康 CLOSE 后仍可从两槽分别冷恢复。在同一 reactor 通过 4 项定向 socket 用例，零失败、错误、跳过及重试，Spotless 与 Checkstyle 通过。测试及源码校验位于 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-arena-drain-recheck-parent-e1364b00`。
+
+按字节暂拒用例把选中 Arena 放在独立的 128 MiB APFS 测试镜像，其他 Arena 与共同 Bookie 留在另一设备。真实 refill 在 32 KiB 控制日志余 800 字节时触压。仅选中设备返回受控的 4,096 字节，低于 46,976 字节编码计划。原日志、标记、两槽、发布页和 DATA 保持，控制 cut 142、epoch 6 及原注册延续。后续两次低值采样期间健康邻居通过 mTLS 读回，自动入口未建立排空窗口。恢复真实 FileStore 读值后，无需外部推进 cut 或再次调用显式入口，同一 owner 自动切代 3→4。公开 SDK 随后在原 epoch 通过新 grant 写读，健康 CLOSE 后从两槽各自冷读原、新 payload。低值由测试提供，其时实际 FileStore 的可用量独立读得 111,443,968 字节。源码及回执位于 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-arena-byte-admission-parent-4a83c642`。
 
 ### 已接续 manifest 的 DATA 压力与整块回收
 

@@ -64,7 +64,6 @@ final class SegmentControlRotation {
                 SegmentControlCheckpoint.path(config, owner, 1), path(config, owner, generation + 1));
         var identities = rotationFileIdentities(required, optional, filesystem.device());
         long usable = reader.usableBytes(Files.getFileStore(directory));
-        long observedAt = System.nanoTime();
         if (usable < 0) {
             throw new IOException("Invalid usable bytes for the manifest control filesystem");
         }
@@ -75,7 +74,7 @@ final class SegmentControlRotation {
         }
         predecessor.check();
         if (usable < plannedBytes) {
-            throw new SpaceRefusal(owner, filesystem.device(), usable, plannedBytes, observedAt);
+            throw new SpaceRefusal(owner, filesystem.device(), usable, plannedBytes);
         }
     }
 
@@ -107,15 +106,15 @@ final class SegmentControlRotation {
     static final class SpaceRefusal extends IOException {
         final long device;
         final long plannedBytes;
-        final long observedAt;
+        final long refusedAt;
 
-        private SpaceRefusal(Owner owner, long device, long usable, long plannedBytes, long observedAt) {
+        private SpaceRefusal(Owner owner, long device, long usable, long plannedBytes) {
             super("Manifest " + (owner == Owner.BOOKIE ? "Bookie" : "Arena")
                     + " rotation filesystem usable bytes " + usable
                     + " are below planned bytes " + plannedBytes + " on device " + device);
             this.device = device;
             this.plannedBytes = plannedBytes;
-            this.observedAt = observedAt;
+            this.refusedAt = System.nanoTime();
         }
     }
 

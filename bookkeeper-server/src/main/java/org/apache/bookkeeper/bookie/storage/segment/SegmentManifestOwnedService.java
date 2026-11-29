@@ -280,7 +280,7 @@ final class SegmentManifestOwnedService implements AutoCloseable {
     }
 
     boolean rotationSpaceRecovered(SegmentControlRotation.SpaceRefusal refusal) {
-        return filesystemPressure.hasUsableBytesAfter(refusal.device, refusal.plannedBytes, refusal.observedAt);
+        return filesystemPressure.hasUsableBytesAfter(refusal.device, refusal.plannedBytes, refusal.refusedAt);
     }
 
     /** Select which path wins in the controlled fixture, or inject an actual I/O deadline window. */
