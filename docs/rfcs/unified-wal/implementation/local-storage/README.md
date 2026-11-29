@@ -1268,6 +1268,14 @@ Arena 身份查询回归、原 Bookie 身份查询回归和显式 Arena 轮转�
 
 定向用例与另一个 reactor 的两项近邻均通过，零失败、错误、跳过和重试。近邻覆盖原 manifest 无 MOVE 的孤立 COPY 冷读，以及原单 Arena 满盘健康重启后显式复用目标尾部。Spotless 与 Checkstyle 通过。
 
+#### 周转后按原恢复行数额度冷启
+
+受控 continuation 的 `RecoveryStartup.maximumRows` 由调用方显式提供，用于恢复检查及现有维护路径的行数核算。三 Arena、四 DATA 的实际 SDK/G1 用例从首次 adopted 启动到健康关盘后重开都使用 28 行。初次注册时共同 Bookie 当前、原切点和各 Arena 分别为 6、6、[3, 3, 0]，合计 18 行。ledger 50、52 分别实际写满一个 1 MiB 块，再经正常 CLOSE 与目标持久 G1 DELETE。两次普通 refill 触发自动 FREE，SDK 在同一偏移 1052672 依次取得 allocation 3、4、5，generation 1、2、3。目标还能读回原锚、邻居和当轮新 payload。
+
+第二笔 G1 DELETE 后合计 28 行。真正的 SDK CREATE 54 首次把合计推到 29，随后的 FREE 使其回到 28。重用后 ADD 和 CLOSE 继续成功，最终当前 Bookie、原切点和各 Arena 为 14、6、[4, 6, 0]，合计 30 行，各子账仍可容纳。此时目标索引占用 769/1024，共同控制活动代剩余 1030992 字节，各 Arena 保有 CLOSE 和轮转所需空间。
+
+全部 Arena 实际写出健康 CLOSE 后，fresh service 使用新的 ZooKeeper 会话、同一配置和同一 28 行额度。冷启在 `inspectContinuation` 逐 Arena 扣账时得到 `RecoveryRowLimitException`，没有新 OPEN、索引重建或目标注册，原文件摘要和 UWMC 保持。该用例刻画已经持久化的超额状态和现有 fail-closed 合同。固定配置下业务周转后的可恢复性仍有缺口，后续在线准入和历史保留语义另行确定。证据范围为 macOS APFS/JNI、同盘、健康 CLOSE 与同 JVM 新 service。源码及回执位于 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-churn-cold-row-parent-9cd80417`。
+
 ### 已接续 manifest 的终态索引坐标回收
 
 正常 ADD 在组批前遇到 shard 的 occupied 上限时暂拒，并标记坐标压力。已发布的 adopted owner 在原维护节拍，根据已本地持久应用的 G1 DELETE 选择单个受压 Arena。临时 locator 数量、索引故障及普通资源暂忙不触发此清理。控制轮转优先，清理与 FREE 及轮转互斥。已有 DATA、相关读、native Put 和 owner 回调排空后，复用原执行票据和 Bookie 终态快照。只删与准确 terminal context 匹配的 RocksDB 行，删除成功后才由原 shard owner 归还其 occupied 坐标。操作结果和全部票据实际归还后恢复准入。

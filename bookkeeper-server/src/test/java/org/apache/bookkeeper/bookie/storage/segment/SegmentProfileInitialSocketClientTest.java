@@ -19899,6 +19899,11 @@ public class SegmentProfileInitialSocketClientTest {
     }
 
     @Test
+    public void adoptedManifestChurnCanExceedItsOriginalColdRecoveryRowLimit() throws Exception {
+        observeManifestNativeClosedCohort(ManifestClosedAudit.OWNED_CHURN_COLD_ROWS);
+    }
+
+    @Test
     public void adoptedManifestAutomaticallyCompactsAfterWholeFreeSweepEnds() throws Exception {
         observeManifestNativeClosedCohort(ManifestClosedAudit.OWNED_AUTO_COMPACTION);
     }
@@ -19947,7 +19952,7 @@ public class SegmentProfileInitialSocketClientTest {
         OWNED_AUTO_FREE_DRAIN,
         OWNED_COMPACTION, OWNED_COMPACTION_ROW_LIMIT, OWNED_COMPACTION_PROOF_FAILURE, OWNED_COMPACTION_COLD_PARTIAL,
         OWNED_AUTO_COMPACTION, OWNED_AUTO_COMPACTION_ROW_LIMIT, OWNED_AUTO_COMPACTION_INCOMPLETE_FREE,
-        OWNED_AUTO_COMPACTION_ADVANCE,
+        OWNED_AUTO_COMPACTION_ADVANCE, OWNED_CHURN_COLD_ROWS,
         OWNED_INDEX_CLEANUP, OWNED_INDEX_CLEANUP_DRAIN;
 
         boolean continuesWriter() {
@@ -19962,7 +19967,7 @@ public class SegmentProfileInitialSocketClientTest {
 
         boolean reclaimsPressuredData() {
             return this == OWNED_AUTO_FREE || this == OWNED_AUTO_FREE_READ_FAULT || this == OWNED_AUTO_FREE_DRAIN
-                    || compactsPressuredData();
+                    || this == OWNED_CHURN_COLD_ROWS || compactsPressuredData();
         }
 
         boolean compactsPressuredData() {
@@ -20067,7 +20072,8 @@ public class SegmentProfileInitialSocketClientTest {
             var required = provisionManifestPreflightRequirements(fixture, manifest, root,
                     2, 2, List.of(1, 2), 2);
             var source = required.source().sourceIdentity();
-            int peerEntries = advancesCompaction ? 2048 : reused ? 1024 : 16;
+            int peerEntries = advancesCompaction || audit == ManifestClosedAudit.OWNED_CHURN_COLD_ROWS
+                    ? 2048 : reused ? 1024 : 16;
             // Two full old allocations plus one new foreground allocation must leave the maintenance reserve.
             long peerBytes = advancesCompaction ? 9L * 1024 * 1024
                     : audit.rotatesArenaOnline() || audit.reclaimsPressuredData()
@@ -20887,13 +20893,19 @@ public class SegmentProfileInitialSocketClientTest {
             ServiceEpisode third, ManifestClosedAudit audit, ManifestSwitchNative nativeState) throws Exception {
         var admitted = ready.admitted().admission();
         var manifest = layout.manifest();
-        int rows = audit.compactsPressuredData() && !audit.limitsCompactionRows() ? 1024 : 64;
+        int rows = audit == ManifestClosedAudit.OWNED_CHURN_COLD_ROWS ? 28
+                : audit.compactsPressuredData() && !audit.limitsCompactionRows() ? 1024 : 64;
         long bytes = ManifestSegmentStorage.manifestFirstOpenDataReadBytes(manifest);
         var recovery = new ManifestSegmentStorage.RecoveryStartup(admitted.scope(), admitted.operation(),
                 firstOpen.probe(), rows, bytes);
         if (audit == ManifestClosedAudit.OWNED_CROSS_JVM) {
             assertManifestContinuationAcrossProcesses(fixture, layout, firstOpen, requirementsRoot, ready,
                     recovery, sdk, pool, registry, second, third, nativeState);
+            return;
+        }
+        if (audit == ManifestClosedAudit.OWNED_CHURN_COLD_ROWS) {
+            assertManifestChurnColdRows(fixture, layout, firstOpen, requirementsRoot, ready,
+                    recovery, sdk, registry, nativeState);
             return;
         }
         var cuts = new ArrayList<SegmentArenaControlLog.Inspection>();
@@ -22446,6 +22458,244 @@ public class SegmentProfileInitialSocketClientTest {
                     grant.offset(), grant.allocationId(), grant.generation(), pages, arena.dataSessionEpoch());
         }
         return pages;
+    }
+
+    private record ChurnRecoveryCut(String operation, long bookieCut, int currentBookie, int originalBookie,
+                                    List<Long> arenaCuts, List<Integer> arenaRows) {
+        int total() {
+            return currentBookie + originalBookie + arenaRows.stream().mapToInt(Integer::intValue).sum();
+        }
+    }
+
+    private static ChurnRecoveryCut observeChurnRecoveryCut(String operation, ManifestWireLayout layout,
+            ManifestSegmentStorage storage, SegmentBookieControlLog bookie, int maximum) throws Exception {
+        // Observe the exact startup charges, including when the running graph exceeds the startup limit.
+        var meter = new SegmentStorageInspector.RecoveryRows(65536);
+        long bookieCut = bookie.appliedThrough();
+        bookie.chargeRecoveryRows(meter);
+        int current = 65536 - meter.remaining();
+        var history = manifestField(storage, "onlineHistory", Object.class);
+        int original = manifestField(history, "originalBookieRows", Integer.class);
+        var cuts = new ArrayList<Long>();
+        var rows = new ArrayList<Integer>();
+        for (int ordinal = 0; ordinal < layout.manifest().arenas().size(); ordinal++) {
+            var arena = manifestMember(storage, ordinal, "arena", SegmentArenaControlLog.class);
+            long cut = arena.appliedThrough();
+            int before = meter.remaining();
+            arena.chargeRecoveryRows(meter);
+            assertEquals(cut, arena.appliedThrough());
+            assertEquals(cut, arena.durableThrough());
+            cuts.add(cut);
+            rows.add(before - meter.remaining());
+        }
+        assertEquals(bookieCut, bookie.appliedThrough());
+        var sample = new ChurnRecoveryCut(operation, bookieCut, current, original, cuts, rows);
+        System.out.printf("UW_MANIFEST_CHURN_ROWS operation=%s bookieCut=%d current=%d original=%d"
+                        + " arenaCuts=%s arenaRows=%s total=%d limit=%d%n", operation, bookieCut, current,
+                original, cuts, rows, sample.total(), maximum);
+        return sample;
+    }
+
+    private record ChurnClose(Path journal, int closeOffset, long sequence, long physical, long epoch) {
+        void requireHealthy() throws IOException {
+            byte[] content = Files.readAllBytes(journal);
+            var suffix = ByteBuffer.wrap(content, closeOffset, content.length - closeOffset).slice();
+            var close = SegmentControlParser.parse(suffix, SegmentControlFormat.Owner.ARENA,
+                    new Generation(physical), sequence);
+            assertEquals(SegmentControlFormat.Type.DEVICE_STATE, close.type());
+            assertEquals(3, close.body().getInt(4));
+            assertEquals(epoch, close.operationGeneration().value());
+        }
+    }
+
+    private void assertManifestChurnColdRows(Fixture fixture, ManifestWireLayout layout,
+            ManifestFirstOpenFixture firstOpen, String requirementsRoot, ProfileManifestClosedReady.Receipt ready,
+            ManifestSegmentStorage.RecoveryStartup recovery, BookKeeper sdk, ZKProfileRegistrationStore registry,
+            ManifestSwitchNative nativeState) throws Exception {
+        var manifest = layout.manifest();
+        String bookieId = manifest.bookieId().toString();
+        var address = new InetSocketAddress("127.0.0.1", 0);
+        long session;
+        var closes = new ArrayList<ChurnClose>();
+        ChurnRecoveryCut last;
+        try (var active = configuredManifestContinuation(fixture, layout, requirementsRoot, firstOpen.policy(),
+                recovery, address, 3)) {
+            var bound = active.start();
+            session = manifestContinuationSession(active);
+            assertRegisteredManifest(registry, bookieId, bound, 3, session);
+            var storage = manifestField(active, "storage", ManifestSegmentStorage.class);
+            last = runManifestChurn(fixture, layout, recovery, sdk, storage, bound);
+            assertRegisteredManifest(registry, bookieId, bound, 3, session);
+            for (int ordinal = 0; ordinal < manifest.arenas().size(); ordinal++) {
+                var arena = manifestMember(storage, ordinal, "arena", SegmentArenaControlLog.class);
+                Path journal = arena.manifestRestartJournal();
+                assertTrue(manifestField(arena, "sessionCloseReserved", Boolean.class));
+                assertFalse(arena.rotationRequired());
+                long bytes = Files.size(journal);
+                assertTrue(layout.limits().controlLogBytes() - bytes > 8192);
+                closes.add(new ChurnClose(journal, Math.toIntExact(bytes), arena.appliedThrough() + 1,
+                        arena.rotationCut().physicalGeneration(), arena.dataSessionEpoch()));
+            }
+        }
+        for (var close : closes) {
+            close.requireHealthy();
+        }
+        String registration = manifestRegistration(SOCKET_SERVICE_READINESS, layout);
+        assertNull(registry.readPeer(bookieId).peer());
+        assertNull(fixture.zk.exists(registration + "/writable", false));
+        assertNull(fixture.zk.exists(registration + "/service-info", false));
+        var afterClose = manifestTreeDigests(layout);
+        var deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        var consumed = nativeState.reservations().readManifestWriterConsumption(ready, deadline);
+        assertNotNull(consumed);
+        int writes = recovery.arenaIo().writes;
+        try (var cold = configuredManifestContinuation(fixture, layout, requirementsRoot, firstOpen.policy(),
+                recovery, address, 3)) {
+            var refusal = assertThrows(SegmentStorageInspector.RecoveryRowLimitException.class, cold::start);
+            assertEquals("Arena recovery dependency observation exceeds its row limit", refusal.getMessage());
+            assertTrue(Arrays.stream(refusal.getStackTrace()).anyMatch(frame ->
+                    frame.getClassName().equals(ManifestSegmentStorage.class.getName())
+                            && frame.getMethodName().equals("inspectContinuation")));
+            var resources = manifestField(cold, "resources", SegmentProfileOwnedResources.class);
+            long attemptSession = manifestField(resources, "zk", ZooKeeper.class).getSessionId();
+            assertNotEquals(0L, attemptSession);
+            assertNotEquals(session, attemptSession);
+            System.out.printf("UW_MANIFEST_CHURN_COLD_REFUSED oldSession=%d freshSession=%d rows=%d/%d"
+                            + " closeSequences=%s cause=%s%n", session, attemptSession, last.total(),
+                    recovery.maximumRows(), closes.stream().map(ChurnClose::sequence).toList(), refusal.getMessage());
+        }
+        assertEquals(writes, recovery.arenaIo().writes);
+        assertEquals(afterClose, manifestTreeDigests(layout));
+        assertNull(registry.readPeer(bookieId).peer());
+        assertNull(fixture.zk.exists(registration + "/writable", false));
+        assertNull(fixture.zk.exists(registration + "/service-info", false));
+        assertEquals(consumed, nativeState.reservations().readManifestWriterConsumption(ready,
+                System.nanoTime() + TimeUnit.SECONDS.toNanos(5)));
+    }
+
+    private ChurnRecoveryCut runManifestChurn(Fixture fixture, ManifestWireLayout layout,
+            ManifestSegmentStorage.RecoveryStartup recovery, BookKeeper sdk, ManifestSegmentStorage storage,
+            InetSocketAddress address) throws Exception {
+        var manifest = layout.manifest();
+        var bookie = manifestField(storage, "bookie", SegmentBookieControlLog.class);
+        int ordinal = manifest.arenaForShard(0);
+        var arena = manifestMember(storage, ordinal, "arena", SegmentArenaControlLog.class);
+        var files = manifestMember(storage, ordinal, "files", IsolatedSegmentFiles.class);
+        int maximum = recovery.maximumRows();
+        var ledgerIds = List.of(50L, 52L, 54L);
+        var requests = ledgerIds.stream().map(id -> withCloseCoordinates(publicCreateRequest(fixture, id), 256))
+                .toList();
+        var contexts = requests.stream().map(SegmentProfileInitialSocketClientTest::publicProfileCreateContext)
+                .toList();
+        var neighborWrite = publicCreateRequest(fixture, 49);
+        var readable = new HashSet<>(fixture.retainedReadContexts);
+        readable.addAll(contexts);
+        readable.add(publicProfileCreateContext(neighborWrite));
+        fixture.retainedReadContexts = Set.copyOf(readable);
+        var anchor = readable.stream().filter(ledger -> ledger.ledgerId() == 44).findFirst().orElseThrow();
+        var neighbor = readable.stream().filter(ledger -> ledger.ledgerId() == 45).findFirst().orElseThrow();
+        var metadata = new ProfileLedgerMetadataStore(fixture.zk, (AbstractZkLedgerManager) fixture.manager,
+                ZooDefs.Ids.OPEN_ACL_UNSAFE, Duration.ofSeconds(5));
+        var deletes = new ProfileDeleteCoordinator(fixture.reservations, metadata, fixture.cold);
+        var samples = new ArrayList<ChurnRecoveryCut>();
+        samples.add(observeChurnRecoveryCut("initial", layout, storage, bookie, maximum));
+        assertTrue(samples.get(0).total() <= maximum);
+        writeClosedPublicProfileLedger(sdk, neighborWrite, bytes(41, 49));
+        samples.add(observeChurnRecoveryCut("neighbor-49", layout, storage, bookie, maximum));
+        SegmentArenaControlLog.Allocation previous = null;
+        try (var direct = ProfileNormalDataClient.connect(fixture.clientGroup, fixture.peerTls, address,
+                "apache.bookkeeper.org", manifest.bookieId().toString(), manifest.incarnation().value(), 2, 1060,
+                Duration.ofSeconds(5)).get(5, TimeUnit.SECONDS)) {
+            for (int cycle = 0; cycle < requests.size(); cycle++) {
+                var request = requests.get(cycle);
+                var context = contexts.get(cycle);
+                long ledger = context.ledgerId();
+                boolean last = cycle == requests.size() - 1;
+                byte[] payload = bytes(900, (int) ledger);
+                try (var writer = sdk.createProfileLedger(request).get(10, TimeUnit.SECONDS)) {
+                    samples.add(observeChurnRecoveryCut("CREATE-" + ledger, layout, storage, bookie, maximum));
+                    if (previous != null) {
+                        awaitChurnExtentFree(fixture, arena, files, previous, direct, request, payload);
+                        samples.add(observeChurnRecoveryCut("FREE-for-" + ledger, layout, storage, bookie, maximum));
+                    }
+                    assertEquals(0, writer.addEntry(payload));
+                    var next = arena.latestAllocationForShard(0).orElseThrow();
+                    if (previous != null) {
+                        assertEquals(previous.file(), next.file());
+                        assertEquals(previous.offset(), next.offset());
+                        assertNotEquals(previous.allocationId(), next.allocationId());
+                        assertEquals(previous.generation() + 1, next.generation());
+                        System.out.printf("UW_MANIFEST_CHURN_REUSE ledger=%d offset=%d old=%d/%d new=%d/%d%n",
+                                ledger, next.offset(), previous.allocationId(), previous.generation(),
+                                next.allocationId(), next.generation());
+                    }
+                    previous = next;
+                    samples.add(observeChurnRecoveryCut("ADD-" + ledger, layout, storage, bookie, maximum));
+                    for (int entry = 1; !last && entry < 256; entry++) {
+                        assertEquals(entry, writer.addEntry(payload));
+                    }
+                    assertReadPayload(direct, context, payload);
+                    assertReadPayload(direct, neighbor, bytes(900, 7));
+                    writer.closeAsync().get(30, TimeUnit.SECONDS);
+                }
+                samples.add(observeChurnRecoveryCut("CLOSE-" + ledger, layout, storage, bookie, maximum));
+                if (!last) {
+                    assertEquals(context, commitManifestColdDelete(deletes, sdk, ledger).ledger());
+                    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                    while (!bookie.hasTerminalTombstone(context) && System.nanoTime() < deadline) {
+                        LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(5));
+                    }
+                    assertTrue(bookie.hasTerminalTombstone(context));
+                    assertNotNull(bookie.deleteAppliedCursor());
+                    samples.add(observeChurnRecoveryCut("DELETE-" + ledger, layout, storage, bookie, maximum));
+                }
+            }
+            assertReadPayload(direct, anchor, bytes(900, 7));
+            assertReadPayload(direct, neighbor, bytes(900, 7));
+        }
+        var hot = manifestHotCoordinates(storage, contexts.get(0), anchor);
+        assertTrue(hot.occupied() < hot.maximum());
+        long physical = bookie.rotationCut().physicalGeneration();
+        Path bookieJournal = physical == 1 ? manifest.controlDirectory().resolve("bookie-control")
+                : SegmentControlRotation.path(layout.runtime(), SegmentControlFormat.Owner.BOOKIE, physical);
+        assertFalse(bookie.rotationRequired());
+        assertTrue(layout.limits().controlLogBytes() - Files.size(bookieJournal) > 8192);
+        assertTrue(Files.getFileStore(manifest.controlDirectory()).getUsableSpace() > 16 * 1024 * 1024);
+        // Characterize the already persisted over-limit graph. This does not require future admission to allow it.
+        var firstOver = samples.stream().filter(sample -> sample.total() > maximum).findFirst().orElseThrow();
+        var result = samples.get(samples.size() - 1);
+        assertTrue(samples.stream().filter(sample -> sample.operation().equals("DELETE-50"))
+                .allMatch(sample -> sample.total() <= maximum));
+        assertTrue(result.total() > maximum);
+        assertTrue(result.currentBookie() + result.originalBookie() <= maximum);
+        assertTrue(result.arenaRows().stream().allMatch(rows -> rows <= maximum));
+        System.out.printf("UW_MANIFEST_CHURN_FIRST_OVER operation=%s total=%d limit=%d index=%d/%d"
+                        + " bookiePhysical=%d bookieRemaining=%d%n", firstOver.operation(), firstOver.total(),
+                maximum, hot.occupied(), hot.maximum(), physical,
+                layout.limits().controlLogBytes() - Files.size(bookieJournal));
+        return result;
+    }
+
+    private static void awaitChurnExtentFree(Fixture fixture, SegmentArenaControlLog arena, IsolatedSegmentFiles files,
+            SegmentArenaControlLog.Allocation victim, ProfileNormalDataClient direct, ProfileCreateRequest request,
+            byte[] payload) throws Exception {
+        long cut = arena.appliedThrough();
+        Path journal = arena.manifestRestartJournal();
+        long journalBytes = Files.size(journal);
+        try (var pin = files.pinDataRead()) {
+            assertManifestAddTemporarilyRefused(fixture, direct, request, payload);
+            assertTrue(arena.spacePressure(victim.file()));
+            assertEquals(cut, arena.appliedThrough());
+        }
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (arena.spacePressure(victim.file()) && System.nanoTime() < deadline) {
+            LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(5));
+        }
+        assertFalse(arena.spacePressure(victim.file()));
+        assertEquals(List.of(SegmentControlFormat.Type.FREE),
+                manifestCompactionFrames(arena, journal, journalBytes, cut));
+        assertTrue(arena.retiredAllocations().stream().anyMatch(free ->
+                free.facts().allocation().equals(SegmentArenaControlLog.AllocationIdentity.of(victim))));
     }
 
     private void assertAutomaticManifestFree(Fixture fixture, ManifestWireLayout layout,
