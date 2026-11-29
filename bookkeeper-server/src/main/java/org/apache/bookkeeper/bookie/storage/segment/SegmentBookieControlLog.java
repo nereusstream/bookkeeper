@@ -1380,9 +1380,26 @@ final class SegmentBookieControlLog implements AutoCloseable {
         return cutHistory;
     }
 
-    synchronized void requireOwnedJournals(NativeIOImpl nativeIo) throws IOException {
+    void requireOwnedJournals(NativeIOImpl nativeIo, ReclamationLease lease) throws IOException {
+        FileChannel active;
+        Path journal;
+        synchronized (this) {
+            requireWritable();
+            if (lease == null || reclamation != lease) {
+                throw new IOException("Bookie journal identity requires its original rotation lease");
+            }
+            active = channel;
+            journal = activeJournal();
+        }
+        // The accepted rotation retains both descriptors, without blocking liveness checks on identity I/O.
         ownedFiles.requireFileIdentity(originalChannel, config.directory().resolve("bookie-control"), nativeIo);
-        ownedFiles.requireFileIdentity(channel, activeJournal(), nativeIo);
+        ownedFiles.requireFileIdentity(active, journal, nativeIo);
+        synchronized (this) {
+            requireWritable();
+            if (reclamation != lease || channel != active || !journal.equals(activeJournal())) {
+                throw new IOException("Bookie journal identity lost its original rotation lease or descriptor");
+            }
+        }
     }
 
     static SegmentBookieControlLog openManifestWhileLocked(IsolatedSegmentConfig config, SegmentFileHeader identity,

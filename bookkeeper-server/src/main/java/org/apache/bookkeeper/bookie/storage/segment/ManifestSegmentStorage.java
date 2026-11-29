@@ -3072,8 +3072,8 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
             SegmentManifestColdPublication publication, Member target, long deadline, Supplier<SegmentFileIo> io,
             boolean automatic) {
         synchronized (gate) {
-            if (!onlineRotationOwner(owner, publication) || onlineHistory == null || onlineControlRotation != null
-                    || freeing || !bookie.quiescentForRotation()) {
+            if (onlineControlRotation != null || onlineHistory == null || freeing
+                    || !onlineRotationOwner(owner, publication) || !bookie.quiescentForRotation()) {
                 return null;
             }
             if (target == null ? bookie.retainedManifestCut() == null || !bookie.rotationRequired()
@@ -3202,7 +3202,7 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
                     throw new IOException("Online manifest control rotation lost its locked paths");
                 }
                 var nativeIo = new NativeIOImpl();
-                bookie.requireOwnedJournals(nativeIo);
+                bookie.requireOwnedJournals(nativeIo, lease);
                 if (target != null && bookie.recoveryReadCut(control, bookieIdentity) != lease.cut()) {
                     throw new IOException("Online Arena rotation lost its original shared Bookie cut");
                 }
