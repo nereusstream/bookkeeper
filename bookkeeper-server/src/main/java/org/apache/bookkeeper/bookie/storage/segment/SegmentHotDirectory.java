@@ -73,6 +73,7 @@ final class SegmentHotDirectory {
     private SegmentIoExecutor indexIo;
     private boolean indexInFlight;
     private boolean indexPaused;
+    private volatile boolean coordinatePressure;
     private int unindexed;
     private Throwable indexFailure;
     private SegmentPhysicalPrefix prefix;
@@ -192,9 +193,18 @@ final class SegmentHotDirectory {
 
     boolean canAcceptEntries(int entries) {
         owner.requireOwner();
-        return indexFailure == null && entries >= 0
-                && entries <= maxEntries - candidates.size() - pendingKeys.size()
-                && entries <= maxCoordinates - occupied.size();
+        if (indexFailure != null || entries < 0 || entries > maxEntries - candidates.size() - pendingKeys.size()) {
+            return false;
+        }
+        if (entries > maxCoordinates - occupied.size()) {
+            coordinatePressure = true;
+            return false;
+        }
+        return true;
+    }
+
+    boolean coordinatePressure() {
+        return coordinatePressure;
     }
 
     boolean occupied(ProfileLedgerContext context, long entryId) {
@@ -233,6 +243,7 @@ final class SegmentHotDirectory {
                 keys.remove();
             }
         }
+        coordinatePressure = false;
         return new IndexCut(prefix.indexCoverage(), occupied.size());
     }
 

@@ -40,6 +40,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.LockSupport;
 import java.util.function.BiConsumer;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 import javax.crypto.SecretKey;
 import org.apache.bookkeeper.common.profile.EngineProfile;
@@ -1458,13 +1459,16 @@ final class IsolatedSegmentStorage implements AutoCloseable, SegmentProfileAddHa
                     || controlCapacityPaused()) {
                 return false;
             }
-            IndexCheckpoint checkpoint = new IndexCheckpoint(request, publicationIo, cleanup);
+            IndexCheckpoint checkpoint = new IndexCheckpoint(request, publicationIo, cleanup, execution,
+                    executionSettings.workers(), files, arena, bookie, index, hotDirectories, completed -> {
+                        synchronized (gate) {
+                            if (indexCheckpoint == completed) {
+                                indexCheckpoint = null;
+                            }
+                        }
+                    });
             indexCheckpoint = checkpoint;
-            for (IndexCheckpoint.Worker worker : checkpoint.workers) {
-                if (!execution.owner(worker.id).submit(worker.id, worker)) {
-                    checkpoint.refused(worker);
-                }
-            }
+            checkpoint.start();
             return true;
         }
     }
@@ -2493,10 +2497,17 @@ final class IsolatedSegmentStorage implements AutoCloseable, SegmentProfileAddHa
     }
 
     /** Fixed original worker set; no extra threads, queue, control slot or per-shard DATA ticket. */
-    private final class IndexCheckpoint {
+    static final class IndexCheckpoint {
         private final IndexCheckpointRequest request;
         private final SegmentFileIo publicationIo;
         private final boolean cleanup;
+        private final SegmentExecutionGroup execution;
+        private final IsolatedSegmentFiles files;
+        private final SegmentArenaControlLog arena;
+        private final SegmentBookieControlLog bookie;
+        private final SegmentDerivedIndex index;
+        private final SegmentHotDirectory[] hotDirectories;
+        private final Consumer<IndexCheckpoint> completed;
         private final Worker[] workers;
         private int ownerTerminated;
         private int ready;
@@ -2514,14 +2525,45 @@ final class IsolatedSegmentStorage implements AutoCloseable, SegmentProfileAddHa
         private boolean coordinatesStarted;
         private int coordinatesDone;
 
-        private IndexCheckpoint(IndexCheckpointRequest request, SegmentFileIo publicationIo, boolean cleanup) {
+        IndexCheckpoint(IndexCheckpointRequest request, SegmentFileIo publicationIo, boolean cleanup,
+                SegmentExecutionGroup execution, int workerCount, IsolatedSegmentFiles files,
+                SegmentArenaControlLog arena, SegmentBookieControlLog bookie, SegmentDerivedIndex index,
+                SegmentHotDirectory[] hotDirectories, Consumer<IndexCheckpoint> completed) {
             this.request = request;
             this.publicationIo = publicationIo;
             this.cleanup = cleanup;
-            workers = new Worker[executionSettings.workers()];
+            this.execution = execution;
+            this.files = files;
+            this.arena = arena;
+            this.bookie = bookie;
+            this.index = index;
+            this.hotDirectories = hotDirectories;
+            this.completed = completed;
+            workers = new Worker[workerCount];
             for (int worker = 0; worker < workers.length; worker++) {
                 workers[worker] = new Worker(worker);
             }
+        }
+
+        void start() {
+            for (Worker worker : workers) {
+                if (!execution.owner(worker.id).submit(worker.id, worker)) {
+                    refused(worker);
+                }
+            }
+        }
+
+        static long metadataCapacity(SegmentControlCapacity.Layout layout, int workers, int shards) {
+            long worker = SegmentControlCapacity.sum(layout.object(Worker.class),
+                    layout.object(SegmentOwnerLoop.Ticket.class), layout.object(ArrayList.class),
+                    layout.refs(Math.max(10, 2L * shards)), SegmentControlCapacity.times(8, layout.captured(8)));
+            long cut = SegmentControlCapacity.sum(layout.object(SegmentHotDirectory.IndexCut.class),
+                    layout.object(SegmentDataRecovery.StreamCoverage.class), layout.object(Generation.class));
+            return SegmentControlCapacity.sum(layout.object(IndexCheckpoint.class),
+                    layout.object(IndexCheckpointRequest.class), layout.object(AtomicReference.class),
+                    layout.object(SegmentFileIo.class), layout.refs(workers), layout.object(ArrayList.class),
+                    layout.refs(Math.max(10, 2L * shards)), SegmentControlCapacity.times(workers, worker),
+                    SegmentControlCapacity.times(2L * shards, cut));
         }
 
         private synchronized void refused(Worker worker) {
@@ -2568,8 +2610,8 @@ final class IsolatedSegmentStorage implements AutoCloseable, SegmentProfileAddHa
                         }
                     }
                     execution.io().submitContinuing(writer.ticket, () -> {
-                        cleanupLease = cleanup ? bookie.protectTerminalCleanup(config, identity)
-                                : bookie.protectReclamation(config, identity);
+                        cleanupLease = cleanup ? bookie.protectTerminalCleanup(files.config(), files.identity())
+                                : bookie.protectReclamation(files.config(), files.identity());
                         if (moveBuffer != null) {
                             arena.requireMovePreparation(files);
                             moveProtection = files.protectReclamation(arena, 0, cleanupLease);
@@ -2699,11 +2741,7 @@ final class IsolatedSegmentStorage implements AutoCloseable, SegmentProfileAddHa
                 cleanupLease.close();
                 cleanupLease = null;
             }
-            synchronized (gate) {
-                if (indexCheckpoint == this) {
-                    indexCheckpoint = null;
-                }
-            }
+            completed.accept(this);
             request.complete(new IndexCheckpointResult(status,
                     status == IndexCheckpointStatus.PERSISTED ? coverage : null), failure);
         }
@@ -2725,6 +2763,9 @@ final class IsolatedSegmentStorage implements AutoCloseable, SegmentProfileAddHa
             public void run(SegmentOwnerLoop.Ticket accepted) {
                 ticket = accepted;
                 for (int shard = id; shard < hotDirectories.length; shard += workers.length) {
+                    if (!files.identity().ownsShard(shard)) {
+                        continue;
+                    }
                     SegmentHotDirectory.IndexCut cut = hotDirectories[shard].pauseIndexForCheckpoint();
                     if (cut == null) {
                         unavailable(null);

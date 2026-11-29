@@ -494,7 +494,7 @@ final class SegmentDerivedIndex implements AutoCloseable {
                                               SegmentArenaControlLog arena, SegmentBookieControlLog bookie,
                                               SegmentFileIo io) throws IOException {
         requireOpen();
-        if (cuts.size() != config.logicalShards() || !arena.matchesScope(config, identity)) {
+        if (!arena.matchesScope(config, identity)) {
             throw new IOException("Runtime index checkpoint needs the complete original owner set");
         }
         SegmentHotDirectory.IndexCut[] selected = new SegmentHotDirectory.IndexCut[config.logicalShards()];
@@ -503,7 +503,8 @@ final class SegmentDerivedIndex implements AutoCloseable {
         for (SegmentHotDirectory.IndexCut cut : cuts) {
             SegmentDataRecovery.StreamCoverage stream = cut.stream();
             int shard = stream.shard();
-            if (shard < 0 || shard >= selected.length || selected[shard] != null || cut.entries() < 0
+            if (shard < 0 || shard >= selected.length || !identity.ownsShard(shard)
+                    || selected[shard] != null || cut.entries() < 0
                     || stream.firstSequence() < 0 || stream.through() < stream.firstSequence() - 1) {
                 throw new IOException("Invalid runtime owner cut");
             }
@@ -517,6 +518,11 @@ final class SegmentDerivedIndex implements AutoCloseable {
                 throw new IOException("Runtime stream cut differs from applied Arena authority");
             }
             streams.add(stream);
+        }
+        for (int shard = 0; shard < selected.length; shard++) {
+            if (identity.ownsShard(shard) && selected[shard] == null) {
+                throw new IOException("Runtime index checkpoint needs the complete original owner set");
+            }
         }
         if (expected > maxEntries) {
             throw new IOException("Runtime index cut exceeds the declared coordinate budget");
@@ -534,6 +540,9 @@ final class SegmentDerivedIndex implements AutoCloseable {
                 }
                 SegmentBatchFormat.Address address = location.address();
                 SegmentHotDirectory.IndexCut cut = selected[address.shard()];
+                if (cut == null) {
+                    throw new IOException("Runtime index row has no original shard owner cut");
+                }
                 SegmentDataRecovery.StreamCoverage stream = cut.stream();
                 if (++counts[address.shard()] > cut.entries()
                         || !arena.resolveLocation(location).equals(location)
@@ -551,7 +560,7 @@ final class SegmentDerivedIndex implements AutoCloseable {
             throw new IOException("Runtime index cut cannot be validated", failure);
         }
         for (int shard = 0; shard < counts.length; shard++) {
-            if (counts[shard] != selected[shard].entries()) {
+            if (selected[shard] != null && counts[shard] != selected[shard].entries()) {
                 throw new IOException("Runtime index misses an occupied coordinate");
             }
         }
