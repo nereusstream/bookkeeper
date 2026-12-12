@@ -1324,6 +1324,8 @@ Arena 身份查询回归、原 Bookie 身份查询回归和显式 Arena 轮转�
 
 父版 `ecfceaf6a9` 的目标 listener 在独立 1 GiB APFS 卷上先用 SDK 写入 ledger 50 的 entry 0。此时 Bookie 和目标 Arena 均无轮转请求或拒绝。测试将硬线配置为 `Math.nextDown(1f)`，冷采样受控返回 32,768 字节，使用率 0.9999695 仍在硬线以内。已有 grant 上的 entry 1 返回 `OK/APPLIED`，偏移从 1,056,768 增至 1,060,864。接入门槛后同一请求返回 `TRANSIENT_UNAVAILABLE/NONE`，偏移、DATA 摘要和两个控制 cut 27、20 均不变。旧坐标可读，等价重复返回 APPLIED。恢复实际读数后，原 SDK 在同一注册与 grant 上追加并从目标读回。该测试使用受控读数，未填满卷。若测试卷过大导致单精度使用率舍入为 1，无法建立此比例合格的前提，用例会明确跳过。回执见 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-rotation-floor-parent-ecfceaf6`。
 
+采样器的等值测试独立验证同盘两根取最大值、少一字节暂拒和足额接纳。测试按实际卷容量的单精度间距选取至少 32 KiB 的日志上限，并给异盘返回该盘总量的一半。1 GiB 与 256 MiB APFS 双卷实跑保留了 168,383 与 168,384 的对照。另以 Java 计算 6 TiB 输入，原两个读数的使用率都会舍入为 1，新测试以 512 KiB 日志的 2,134,463 与 2,134,464 字节对照，两者均低于使用率硬线。6 TiB 仅为算术验证。回执见 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-large-store-sampler-parent-ac244842`。
+
 #### 在线轮转空间不足时的同盘新写入
 
 共同 Bookie 或指定 Arena 在线轮转在首写前确认 `SpaceRefusal` 后，原 owner 在解除全图排除前把各控制 cut 的有效字节需求一并交给 `ManifestFilesystemPressure`。设备依赖沿用启动时绑定的共同控制根、所属 Arena 控制根、索引目录和实际 DATA 文件。普通新坐标即使已有 grant，也要满足这些设备的全部条件。原 worker 只读采样快照。已接纳的组批、等价重复、读、授权恢复与必要控制沿用原入口。

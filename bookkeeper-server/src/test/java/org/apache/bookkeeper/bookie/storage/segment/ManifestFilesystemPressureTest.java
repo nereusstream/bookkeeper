@@ -66,7 +66,12 @@ public class ManifestFilesystemPressureTest {
         assertEquals(device, secondArena.identity().device());
         var firstLog = Files.createFile(first.resolve("arena-control"));
         var secondLog = Files.createFile(second.resolve("arena-control"));
-        long budget = SegmentControlRotation.manifestRotationBudget(32768);
+        var selected = Files.getFileStore(first);
+        long total = selected.getTotalSpace();
+        // On large volumes the fixed 32 KiB log's budget can round to 100% usage at float precision.
+        long logBytes = Math.max(32768, (long) Math.ulp((float) total));
+        long budget = SegmentControlRotation.manifestRotationBudget(logBytes);
+        assertTrue(1f - (float) (budget - 1) / total <= Math.nextDown(1f));
         var separate = System.getProperty("bookkeeper.test.arenaRotationScratch");
         var other = separate == null ? null : ManifestFilesystemPressure.BoundPath.bind(
                 Path.of(separate).toRealPath(), true);
@@ -83,7 +88,7 @@ public class ManifestFilesystemPressureTest {
         try {
             long exact = SegmentControlRotation.manifestWriteBytes(2, 20248, false);
             long refused = System.nanoTime();
-            pressure.useSpaceReaderForTest(store -> budget - 1);
+            pressure.useSpaceReaderForTest(store -> selected.equals(store) ? budget - 1 : store.getTotalSpace() / 2);
             pressure.initial(System.nanoTime() + TimeUnit.SECONDS.toNanos(5)).get();
             assertFalse(pressure.admits(0));
             if (other != null) {
@@ -94,7 +99,7 @@ public class ManifestFilesystemPressureTest {
             pressure.setRotationMinimums(List.of(new ManifestFilesystemPressure.RotationMinimum(
                     device, exact, refused)));
             assertFalse(pressure.admits(0));
-            pressure.useSpaceReaderForTest(store -> budget);
+            pressure.useSpaceReaderForTest(store -> selected.equals(store) ? budget : store.getTotalSpace() / 2);
             pressure.initial(System.nanoTime() + TimeUnit.SECONDS.toNanos(5)).get();
             assertTrue(pressure.admits(0));
         } finally {
