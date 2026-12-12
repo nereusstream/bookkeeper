@@ -1460,7 +1460,7 @@ final class IsolatedSegmentStorage implements AutoCloseable, SegmentProfileAddHa
                 return false;
             }
             IndexCheckpoint checkpoint = new IndexCheckpoint(request, publicationIo, cleanup, execution,
-                    executionSettings.workers(), files, arena, bookie, index, hotDirectories, completed -> {
+                    executionSettings.workers(), files, arena, bookie, index, hotDirectories, null, completed -> {
                         synchronized (gate) {
                             if (indexCheckpoint == completed) {
                                 indexCheckpoint = null;
@@ -2571,6 +2571,12 @@ final class IsolatedSegmentStorage implements AutoCloseable, SegmentProfileAddHa
         }
     }
 
+    /** Only a confirmed shortage before native changes may return false. */
+    @FunctionalInterface
+    interface IndexPageCheck {
+        boolean available(SegmentBookieControlLog.ReclamationLease lease) throws IOException;
+    }
+
     /** Fixed original worker set; no extra threads, queue, control slot or per-shard DATA ticket. */
     static final class IndexCheckpoint {
         private final IndexCheckpointRequest request;
@@ -2583,6 +2589,7 @@ final class IsolatedSegmentStorage implements AutoCloseable, SegmentProfileAddHa
         private final SegmentDerivedIndex index;
         private final SegmentHotDirectory[] hotDirectories;
         private final Consumer<IndexCheckpoint> completed;
+        private final IndexPageCheck pageCheck;
         private final Worker[] workers;
         private int ownerTerminated;
         private int ready;
@@ -2603,7 +2610,7 @@ final class IsolatedSegmentStorage implements AutoCloseable, SegmentProfileAddHa
         IndexCheckpoint(IndexCheckpointRequest request, SegmentFileIo publicationIo, boolean cleanup,
                 SegmentExecutionGroup execution, int workerCount, IsolatedSegmentFiles files,
                 SegmentArenaControlLog arena, SegmentBookieControlLog bookie, SegmentDerivedIndex index,
-                SegmentHotDirectory[] hotDirectories, Consumer<IndexCheckpoint> completed) {
+                SegmentHotDirectory[] hotDirectories, IndexPageCheck pageCheck, Consumer<IndexCheckpoint> completed) {
             this.request = request;
             this.publicationIo = publicationIo;
             this.cleanup = cleanup;
@@ -2613,6 +2620,7 @@ final class IsolatedSegmentStorage implements AutoCloseable, SegmentProfileAddHa
             this.bookie = bookie;
             this.index = index;
             this.hotDirectories = hotDirectories;
+            this.pageCheck = pageCheck;
             this.completed = completed;
             workers = new Worker[workerCount];
             for (int worker = 0; worker < workers.length; worker++) {
@@ -2674,7 +2682,7 @@ final class IsolatedSegmentStorage implements AutoCloseable, SegmentProfileAddHa
             }
             Worker writer = workers[0];
             ioStarted = true;
-            if (cleanup || arena.hasMoves()) {
+            if (cleanup || arena.hasMoves() || pageCheck != null) {
                 writer.ticket.resume(() -> {
                     if (arena.hasMoves()) {
                         moveBuffer = execution.owner(0).pool().acquire(execution.owner(0).pool().bufferBytes());
@@ -2690,6 +2698,17 @@ final class IsolatedSegmentStorage implements AutoCloseable, SegmentProfileAddHa
                         if (moveBuffer != null) {
                             arena.requireMovePreparation(files);
                             moveProtection = files.protectReclamation(arena, 0, cleanupLease);
+                        }
+                        if (pageCheck != null) {
+                            try {
+                                if (!pageCheck.available(cleanupLease)) {
+                                    unavailable(null);
+                                    return;
+                                }
+                            } catch (IOException failed) {
+                                unavailable(failed);
+                                return;
+                            }
                         }
                         if (cleanup) {
                             nativeStarted = true;

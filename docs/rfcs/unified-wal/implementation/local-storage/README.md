@@ -1411,9 +1411,21 @@ A 的上层请求已返回 `PENDING`，实际 completion 已结束，两个 work
 
 A 的输入 42、49、50、51、52 合计长 27,720 字节。A 的 53（inode 2958）长 1,413 字节，B 的 48（inode 2959）长 1,310 字节，各分配 4,096 字节。从 A 合并输出生成前算起，新 SST 增加 8,192 分配字节。从 B 请求开始前算起，A 的输出已在账内，只再增加 B 的 4,096 字节。四个已有 coverage 页分配量合计保持 16,384 字节。期间两库的 LOG 也有增长，整卷可用量变化不能全部归给 SST。
 
-下一处可在 `IsolatedSegmentStorage.IndexCheckpoint` 的原 I/O 任务已经拿到保护、尚未设置 `nativeStarted` 和调用 `retireTerminalEntries` 前核对同盘余量。该调用本身可提交删除 WriteBatch，等到 `checkpointRuntime` 调用 flush 才检查会漏掉此前的写入。未走清理的纯发布仍需核对自身的 flush 入口。这里尚未建立后台输出上界。固定 memtable、后台 job 数和本次样本都无法限定所有输入层、新旧 SST 并存及其它文件的实际分配量。
+`retireTerminalEntries` 本身可提交删除 WriteBatch，等到 `checkpointRuntime` 调用 flush 才检查会漏掉此前的写入。后续已在首次可能修改前接入[运行期索引发布页的空间检查](#运行期索引发布页的空间检查)。固定 memtable、后台 job 数和本次样本都无法限定所有输入层、新旧 SST 并存及其它文件的实际分配量。
 
 原注册持续有效，两库活数据及 ledger 45 原锚均可读。原服务正常注销并归还额度，冷启后再次读回。临时探针最终一项通过，前三次夹具准备错误分别涉及 SDK 打开限制、误把旧 coverage 当成当前有效页、系统 Python 的文件查询参数，均不计入通过结果。已撤回临时 Java 改动并核对源码，重新编译与样式检查通过。原生日志、事件时序、文件身份及各阶段补丁见 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-concurrent-index-parent-05d4fb61`。
+
+#### 运行期索引发布页的空间检查
+
+已接续 manifest 的终态清理、目标物理删除和搬迁前后两次 checkpoint 使用原 worker 和 I/O 票据。原 worker 暂停相关索引提交，原 I/O 取得 Bookie 保护和必要的 MOVE 保护后，先核对 coverage 页所需空间，再允许删除 native 行、刷新 MOVE 定位、交还坐标或 flush。单 Arena 和非接续入口维持原合同。
+
+实际查询在 storage gate 和索引 monitor 之外进行。复用初次采样绑定的索引目录与 Arena 控制目录，分别核对身份，检查已存在的两个 coverage 槽是否仍在发布设备上。读取控制目录所在 FileStore 后，复核路径、槽位、原 owner、writer、Arena 及 Bookie 切点。每次仅比较一次发布设备的实际读数和编码页长 4,096 字节，即使覆盖旧槽也不抵扣。独立索引盘的空闲字节不能替代该页。这里不套用普通新写的使用率或控制轮转预算，也未保证 SST、元数据、写时复制或检查后的可分配空间。
+
+确认不足时返回可重试结果，原票据仍需实际终结。自动终态清理保留本次 G1 序号，自动清理和自动搬迁等待该 Arena 的发布设备在拒绝后开始的新鲜采样显示至少一页，再由原调度发起实际复查。显式请求仍查实际设备。查询或身份核验出错时保留异常。已开始索引修改后的失败沿用原处理。
+
+双卷 APFS 实验将选中 Arena 放在独立 256 MiB 镜像，索引和 coverage 同盘，共同 Bookie 位于另一张 1 GiB 镜像。父版 `4e0245f58a` 在受控 4,095 字节读数下，未查发布空间就删除终态行、将 occupied 从 257 降到 1 并发布 coverage 2。修复后跨原调度机会只有一次自动查盘，保留 257 个坐标、原 native 行、两槽状态、DATA 摘要与控制切点，活数据及邻居仍可读。直接调用 UIC8 使用的物理删除入口返回 `PENDING`，没有扫描或 FREE。另一次注入查询异常得到 `UNKNOWN` 并保留原异常。真实新采样恢复后，原 G1 清理在首写检查恰好 4,096 字节时发布一行 coverage 2，不需新 DELETE，原注册和 grant 下的 SDK 写读继续。
+
+同一搬迁夹具在首阶段不足时没有 ALLOC 或 COPY。重试时首阶段恰好一页，257 条 MOVE 生效后第二次检查不足，结果为 `PARTIAL`。旧定位仍指向 allocation 3，selector 指向 4，两个源仍保留且没有 FREE，原实例及冷启读回通过。上述不足来自受控读数，未实际耗尽卷。原生库与 coverage 分属不同设备、查询期间路径被替换的分支仅作源码核对。回执见 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-index-page-parent-4e0245f5`。
 
 #### 在线轮转期间的索引提交
 

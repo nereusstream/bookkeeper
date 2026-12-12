@@ -279,8 +279,12 @@ final class SegmentManifestOwnedService implements AutoCloseable {
         return filesystemPressure.usableBytes(store);
     }
 
-    ManifestFilesystemPressure.Scope rotationFilesystemScope() throws IOException {
+    ManifestFilesystemPressure.Scope maintenanceFilesystemScope() throws IOException {
         return filesystemPressure.boundScope();
+    }
+
+    boolean indexPageSpaceRecovered(long device, long refusedAt) {
+        return filesystemPressure.hasUsableBytesAfter(device, SegmentDerivedIndex.COVERAGE_BYTES, refusedAt);
     }
 
     boolean rotationSpaceRecovered(SegmentControlRotation.SpaceRefusal refusal) {

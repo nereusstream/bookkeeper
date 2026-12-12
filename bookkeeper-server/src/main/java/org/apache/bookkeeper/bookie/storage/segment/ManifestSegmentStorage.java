@@ -664,6 +664,7 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
         SegmentDerivedIndex index;
         SegmentArenaControlDriver allocator;
         ArenaRotationBlock rotationBlock;
+        IndexPageRefusal indexPageRefusal;
         long indexCleanupAttemptedThrough;
 
         Member(IsolatedSegmentConfig config, SegmentFileHeader identity, List<Path> locks) {
@@ -3355,7 +3356,8 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
                 var terminal = new CompactionCheckpointDrain(request);
                 var observed = new IsolatedSegmentStorage.IndexCheckpointRequest(terminal::reported, terminal::drained);
                 checkpoint = new IsolatedSegmentStorage.IndexCheckpoint(observed, io, cleanup, execution,
-                        settings.workers(), member.files, member.arena, bookie, member.index, hot, ignored -> { });
+                        settings.workers(), member.files, member.arena, bookie, member.index, hot,
+                        indexPageCheck(member, () -> manifestCompaction == this), ignored -> { });
             }
             checkpoint.start();
             return true;
@@ -3515,6 +3517,73 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
         }
     }
 
+    private record IndexPageRefusal(long device, long refusedAt) { }
+
+    /** Only automatic work waits for a fresh sample. Every admitted checkpoint checks the real store again. */
+    private boolean canRetryIndexPage(Member member) {
+        var refusal = member.indexPageRefusal;
+        return refusal == null || ownedListener.service.indexPageSpaceRecovered(refusal.device(), refusal.refusedAt());
+    }
+
+    private IsolatedSegmentStorage.IndexPageCheck indexPageCheck(Member member, BooleanSupplier current) {
+        var owner = ownedListener;
+        var publication = coldPublication;
+        var index = member.index;
+        return lease -> {
+            synchronized (gate) {
+                if (!current.getAsBoolean() || !onlineRotationOwner(owner, publication)) {
+                    throw new IOException("Manifest index checkpoint lost its original owner");
+                }
+            }
+            var scope = owner.service.maintenanceFilesystemScope();
+            var root = scope.directory(member.config.directory());
+            var nativeRoot = scope.directory(SegmentDerivedIndex.directory(member.config));
+            long device = root.identity().device();
+            long cut = member.arena.requireStartupRecovered(member.config, member.identity);
+            index.requireStartupRecovered(member.config, member.identity);
+            nativeRoot.requireCurrent();
+            root.requireCurrent();
+            var pages = coverageIdentities(member.config, device);
+            // Coverage is beside the control log. A separately mounted native DB has no SST budget here.
+            long usable = owner.service.usableFilesystemBytes(Files.getFileStore(root.path()));
+            nativeRoot.requireCurrent();
+            root.requireCurrent();
+            if (usable < 0 || !Arrays.equals(pages, coverageIdentities(member.config, device))) {
+                throw new IOException("Invalid manifest index coverage space or changed publication paths");
+            }
+            index.requireStartupRecovered(member.config, member.identity);
+            synchronized (gate) {
+                if (!current.getAsBoolean() || !onlineRotationOwner(owner, publication) || member.index != index
+                        || !member.arena.permitsDataWriter(member.files)
+                        || cut != member.arena.requireStartupRecovered(member.config, member.identity)
+                        || lease.cut() != bookie.indexAppliedCut(member.config, member.identity)) {
+                    throw new IOException("Manifest index checkpoint lost its original owner or cut");
+                }
+                if (usable < SegmentDerivedIndex.COVERAGE_BYTES) {
+                    member.indexPageRefusal = new IndexPageRefusal(device, System.nanoTime());
+                    return false;
+                }
+                member.indexPageRefusal = null;
+                return true;
+            }
+        };
+    }
+
+    private static FileIdentity[] coverageIdentities(IsolatedSegmentConfig config, long device) throws IOException {
+        var pages = new FileIdentity[2];
+        for (int slot = 0; slot < pages.length; slot++) {
+            try {
+                pages[slot] = SegmentOwnedFiles.pathIdentity(SegmentDerivedIndex.publication(config, slot), false);
+                if (pages[slot].device() != device) {
+                    throw new IOException("Manifest coverage page outside its original filesystem");
+                }
+            } catch (NoSuchFileException absent) {
+                // A slot need not exist until its first publication.
+            }
+        }
+        return pages;
+    }
+
     private MaintenanceDrain selectIndexCleanupDrain(Duration timeout) {
         var deleted = bookie.deleteAppliedCursor();
         if (deleted == null || bookie.rotationRequired() || System.nanoTime() - automaticIndexRetryAt < 0) {
@@ -3523,7 +3592,7 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
         for (int shard = 0; shard < hot.length; shard++) {
             var member = members.get(manifest.arenaForShard(shard));
             if (hot[shard].coordinatePressure() && member.indexCleanupAttemptedThrough < deleted.sequence()
-                    && !member.arena.rotationRequired()) {
+                    && !member.arena.rotationRequired() && canRetryIndexPage(member)) {
                 return new MaintenanceDrain(member, deleted.sequence(), null, timeout);
             }
         }
@@ -3571,7 +3640,8 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
             this.through = through;
             var request = new IsolatedSegmentStorage.IndexCheckpointRequest(this::completed, this::drained);
             checkpoint = new IsolatedSegmentStorage.IndexCheckpoint(request, new SegmentFileIo(), true, execution,
-                    settings.workers(), member.files, member.arena, bookie, member.index, hot, ignored -> { });
+                    settings.workers(), member.files, member.arena, bookie, member.index, hot,
+                    indexPageCheck(member, () -> indexCleanup == this), ignored -> { });
         }
 
         private void completed(IsolatedSegmentStorage.IndexCheckpointResult result, Throwable failure) {
@@ -3664,7 +3734,7 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
         }
         long bookieCut = bookie.appliedThrough();
         for (var member : members) {
-            if (member.arena.rotationRequired() || !member.arena.hasSpacePressure()
+            if (member.arena.rotationRequired() || !member.arena.hasSpacePressure() || !canRetryIndexPage(member)
                     || member.config.maxPendingEntries() < 2) {
                 continue;
             }
@@ -4226,7 +4296,7 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
         private void pauseIndexes() throws IOException {
             try {
                 requireLive();
-                filesystems = owner.service.rotationFilesystemScope();
+                filesystems = owner.service.maintenanceFilesystemScope();
                 controlRoot = filesystems.directory((target == null ? control : target.config).directory());
                 // Include open indexes with no mapped shard. DATA and its index need not share a device.
                 for (int i = 0; i < members.size(); i++) {
@@ -5267,6 +5337,7 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
                 }
                 checkpoint = new IsolatedSegmentStorage.IndexCheckpoint(request, new SegmentFileIo(), true,
                         execution, settings.workers(), member.files, member.arena, bookie, member.index, hot,
+                        indexPageCheck(member, () -> physicalDelete == this && !stopped.getAsBoolean()),
                         ignored -> { });
             }
             checkpoint.start();

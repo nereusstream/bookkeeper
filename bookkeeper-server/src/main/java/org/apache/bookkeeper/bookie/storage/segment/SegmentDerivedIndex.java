@@ -64,6 +64,7 @@ final class SegmentDerivedIndex implements AutoCloseable {
     private static final int LOCATION_BYTES = 160;
     private static final int LOCATION_KEY_BYTES = 77;
     private static final int BINDING_BYTES = 64;
+    static final int COVERAGE_BYTES = 4096;
     private static final int BATCH_ENTRIES = 256;
 
     record Coverage(long publication, UUID indexGeneration, long arenaCut, long bookieCut,
@@ -98,7 +99,7 @@ final class SegmentDerivedIndex implements AutoCloseable {
                 layout.hashSet(), SegmentControlCapacity.times(entries, layout.hashEntry()),
                 layout.snapshot(moves, 0),
                 // Two candidate publication pages and one row decode/CRC/key comparison stack.
-                SegmentControlCapacity.times(2, layout.bytes(4096)),
+                SegmentControlCapacity.times(2, layout.bytes(COVERAGE_BYTES)),
                 SegmentControlCapacity.times(8, layout.buffer()),
                 SegmentControlCapacity.times(2, layout.bytes(LOCATION_KEY_BYTES)), layout.bytes(LOCATION_BYTES),
                 layout.bytes(60), layout.bytes(16), layout.bytes(36),
@@ -715,7 +716,7 @@ final class SegmentDerivedIndex implements AutoCloseable {
             try (FileChannel file = FileChannel.open(target, StandardOpenOption.CREATE, StandardOpenOption.READ,
                     StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS)) {
                 io.writeFully(file, encodePublication(scope, published, contents.digest()), 0);
-                file.truncate(4096);
+                file.truncate(COVERAGE_BYTES);
                 io.force(file, true);
             }
             IsolatedSegmentFiles.syncDirectory(config.directory());
@@ -920,7 +921,8 @@ final class SegmentDerivedIndex implements AutoCloseable {
     }
 
     static ByteBuffer encodePublication(byte[] scope, Coverage value, byte[] contents) {
-        ByteBuffer b = ByteBuffer.allocate(4096).putLong(COVERAGE_MAGIC).putInt(1).putInt(value.streams().size())
+        ByteBuffer b = ByteBuffer.allocate(COVERAGE_BYTES).putLong(COVERAGE_MAGIC).putInt(1)
+                .putInt(value.streams().size())
                 .putLong(value.publication()).putLong(value.indexGeneration().getMostSignificantBits())
                 .putLong(value.indexGeneration().getLeastSignificantBits()).put(scope)
                 .putLong(value.arenaCut()).putLong(value.bookieCut()).putLong(value.entries()).put(contents);
@@ -933,11 +935,11 @@ final class SegmentDerivedIndex implements AutoCloseable {
     }
 
     private Published readPublication(Path path) throws IOException {
-        ByteBuffer b = ByteBuffer.allocate(4096);
+        ByteBuffer b = ByteBuffer.allocate(COVERAGE_BYTES);
         try (FileChannel file = ownedFiles == null
                 ? FileChannel.open(path, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)
                 : SegmentOwnedFiles.openRegularReadOnly(ownedFiles, path)) {
-            if (file.size() != 4096) {
+            if (file.size() != COVERAGE_BYTES) {
                 throw new IOException("Invalid index coverage page size");
             }
             SegmentFileIo.readFully(file, b, 0);
