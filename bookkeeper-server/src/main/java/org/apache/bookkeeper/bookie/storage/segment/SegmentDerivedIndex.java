@@ -134,7 +134,7 @@ final class SegmentDerivedIndex implements AutoCloseable {
     private UUID indexGeneration;
     private Coverage pendingCoverage;
     private boolean closed;
-    private boolean failed;
+    private volatile boolean failed;
 
     static Path directory(IsolatedSegmentConfig config) {
         return config.directory().resolve("derived-index");
@@ -1040,6 +1040,11 @@ final class SegmentDerivedIndex implements AutoCloseable {
         if (b.getInt(b.capacity() - 4) != (int) crc.getValue()) {
             throw new IOException("Derived index checksum mismatch");
         }
+    }
+
+    /** Owners must see failures from shared maintenance without waiting on the native I/O monitor. */
+    boolean failed() {
+        return failed;
     }
 
     private void requireOpen() throws IOException {

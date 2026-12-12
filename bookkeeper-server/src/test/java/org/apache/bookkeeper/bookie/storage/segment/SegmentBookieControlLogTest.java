@@ -15969,6 +15969,125 @@ public class SegmentBookieControlLogTest {
     }
 
     @Test
+    public void failedNativeFlushRefusesTheFirstNewCoordinateBeforeData() throws Exception {
+        var config = coverageRecoveryConfig("failed-cleanup-flush");
+        var live = context(52);
+        var dead = context(48);
+        org.rocksdb.RocksDB.loadLibrary();
+        try (var manager = new org.rocksdb.SstFileManager(org.rocksdb.Env.getDefault());
+                var storage = storage(config, 2, 6, 8, 8, 3)) {
+            // Bind the test limit only to this DB. Native writes, flush and the owner pipeline remain real.
+            try (var opening = org.mockito.Mockito.mockStatic(org.rocksdb.RocksDB.class, call -> {
+                if (call.getMethod().getName().equals("open") && call.getArguments().length == 2
+                        && call.getArgument(0) instanceof org.rocksdb.Options options
+                        && SegmentDerivedIndex.directory(config).toString().equals(call.getArgument(1))) {
+                    options.setSstFileManager(manager);
+                }
+                return call.callRealMethod();
+            })) {
+                storage.startNew();
+            }
+            installStorage(storage, install(44, 1, (byte) 6), install(48, 3, (byte) 5), activate(48, 4),
+                    install(52, 5, (byte) 5), activate(52, 6), install(45, 7, (byte) 5), activate(45, 8));
+            grantStorage(storage);
+            storageWrite(storage, live, 1);
+            storageWrite(storage, dead, 1);
+            var previous = checkpointAfterBackpressure(storage, new SegmentFileIo()).coverage();
+            assertEquals(2, previous.entries());
+            assertEquals(1, previous.publication());
+            var page = SegmentDerivedIndex.publication(config, 0);
+            byte[] previousPage = Files.readAllBytes(page);
+            var arena = (SegmentArenaControlLog) storageField(storage, "arena");
+            var grant = arena.latestAllocationForShard(0).orElseThrow();
+            var files = (IsolatedSegmentFiles) storageField(storage, "files");
+            long offset = files.nextOffset(grant.file());
+            assertTrue(offset + 4096 <= grant.offset() + grant.blocks() * SegmentArenaControlLog.BLOCK_BYTES);
+            var data = IsolatedSegmentFiles.dataPath(config, grant.file());
+            byte[] bytes = Files.readAllBytes(data);
+            int writes = files.dataIo.writes;
+            long cut = arena.appliedThrough();
+            var index = (SegmentDerivedIndex) storageField(storage, "index");
+            var db = nativeIndexDb(index);
+            assertNotNull(db.get(SegmentDerivedIndex.key(dead, 1)));
+            installStorage(storage, tombstone(48, 9));
+            long base = manager.getTotalSize();
+            assertTrue(base > 0);
+            var failed = new CompletableFuture<IsolatedSegmentStorage.IndexCheckpointResult>();
+            var terminal = new CompletableFuture<Void>();
+            var cause = new AtomicReference<Throwable>();
+            var publication = new SegmentFileIo();
+            manager.setMaxAllowedSpaceUsage(base + 1);
+            try {
+                assertTrue(storage.reclaimTerminalEntries(new IsolatedSegmentStorage.IndexCheckpointRequest(
+                        (result, failure) -> {
+                            cause.set(failure);
+                            failed.complete(result);
+                        }, () -> terminal.complete(null)), publication));
+                var result = failed.get(10, TimeUnit.SECONDS);
+                terminal.get(5, TimeUnit.SECONDS);
+                assertEquals(IsolatedSegmentStorage.IndexCheckpointStatus.UNKNOWN, result.status());
+                assertNull(result.coverage());
+                assertTrue(String.valueOf(cause.get()), cause.get() instanceof IOException);
+                assertEquals("Derived index flush failed", cause.get().getMessage());
+                var error = (org.rocksdb.RocksDBException) cause.get().getCause();
+                assertEquals(org.rocksdb.Status.Code.IOError, error.getStatus().getCode());
+                assertTrue(manager.getTotalSize() > base + 1);
+                assertNull(db.get(SegmentDerivedIndex.key(dead, 1)));
+                assertNotNull(db.get(SegmentDerivedIndex.key(live, 1)));
+                assertEquals(0, publication.writes);
+                assertArrayEquals(previousPage, Files.readAllBytes(page));
+                assertFalse(Files.exists(SegmentDerivedIndex.publication(config, 1)));
+                var hot = ((SegmentHotDirectory[]) storageField(storage, "hotDirectories"))[0];
+                var released = new FutureTask<>(() -> hot.occupied(live, 1) && !hot.occupied(dead, 1)
+                        && !hot.occupied(live, 2) && hot.indexFailure() == null);
+                assertTrue(storageOwner(storage, 0).control(released));
+                assertTrue(released.get(5, TimeUnit.SECONDS));
+                // The owner must not wait for a monitor that another native operation may hold.
+                synchronized (index) {
+                    var reply = storageWriteReply(storage, live, 2);
+                    System.out.printf("UW_FLUSH_FAILURE native=%s sst=%d->%d status=%s writes=%d->%d offset=%d->%d%n",
+                            error.getMessage(), base, manager.getTotalSize(), reply.status(), writes,
+                            files.dataIo.writes, offset, files.nextOffset(grant.file()));
+                    assertEquals(SegmentDataPhysicalDriver.NormalStatus.TRANSIENT_UNAVAILABLE, reply.status());
+                    assertNull(reply.candidate());
+                    assertEquals(SegmentDataPhysicalDriver.NormalStatus.TRANSIENT_UNAVAILABLE,
+                            storageWriteReply(storage, context(45), 1).status());
+                    var recovery = new CompletableFuture<SegmentDataPhysicalDriver.RecoveryResult>();
+                    assertTrue(storage.submitRecovery(recoveryAddWithEntry(entryBytes(context(), 2, -1, 8, (byte) 0)),
+                            new SegmentDataPhysicalDriver.RecoveryRequest((value, failure) -> {
+                                if (failure == null) {
+                                    recovery.complete(value);
+                                } else {
+                                    recovery.completeExceptionally(failure);
+                                }
+                            })));
+                    assertEquals(SegmentDataPhysicalDriver.RecoveryStatus.TRANSIENT_UNAVAILABLE,
+                            recovery.get(5, TimeUnit.SECONDS).status());
+                }
+                assertEquals(writes, files.dataIo.writes);
+                assertEquals(offset, files.nextOffset(grant.file()));
+                assertEquals(cut, arena.appliedThrough());
+                assertArrayEquals(bytes, Files.readAllBytes(data));
+            } finally {
+                manager.setMaxAllowedSpaceUsage(0);
+            }
+        }
+        try (var restarted = storage(config, 2, 6, 8, 8, 3)) {
+            restarted.restart();
+            try (var read = storageRead(restarted, live, 1).result()) {
+                assertEquals(1, read.result().record().entryId());
+            }
+            var index = (SegmentDerivedIndex) storageField(restarted, "index");
+            assertTrue(index.get(dead, 1).isEmpty());
+            assertTrue(index.get(live, 2).isEmpty());
+            storageWrite(restarted, live, 2);
+            try (var read = storageRead(restarted, live, 2).result()) {
+                assertEquals(2, read.result().record().entryId());
+            }
+        }
+    }
+
+    @Test
     public void terminalCleanupPublicationFailureKeepsNativeDeletionAndRestoresAdmission() throws Exception {
         IsolatedSegmentConfig config = coverageRecoveryConfig("failed-terminal-publication");
         try (IsolatedSegmentStorage storage = storage(config, 2, 6, 4, 4, 3)) {

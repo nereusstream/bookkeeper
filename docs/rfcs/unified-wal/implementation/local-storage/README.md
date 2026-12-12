@@ -1518,9 +1518,17 @@ RocksDB 9.9.3 的共享 `SstFileManager` 不能在普通 flush 写出 SST 前保
 
 **可用的核算边界。** 按实际索引设备计算。从各库已知成功的等待式 flush 起，若每次归还后都先成功刷盘再开放复用，普通输入可用 `253 × ΣI`，已包含热表及迟交 Put。再单列当前一个目标库的 `79D + 241M + 12 × (ceil(D/256) + ceil(M/256))`。同一 owner 的显式维护互斥只限制同时进行的工作，其它库的原有未刷输入仍在。若未刷期间已归还 R 个坐标，普通输入要按 `253 × (ΣI + R)` 保守计算，并累计期间各次实际维护输入。同盘各库都可能保留上次失败留下的版本。本例在第二轮后 R 为 383，仅 Put 和 Delete 的行编码就有 91,712 字节，尚未加批头。现有 H、I 没有给出跨失败的 R 上界。该反例也不证明内存表无限增长或上述字节可约束 SST、COW 和卷分配。
 
-**失败边界与下一步。** 显式物理删除在子工作实际终结后释放排除。自动清理遇到 UNKNOWN 会记录该 G1 尝试，等报告和排空后释放，搬迁 UNKNOWN 另有退休规则。延续 I/O 复用原票据，关闭先停止准入再排空，调用者超时本身不能释放预算。若 flush 自身报错，Java 索引会置失败，后续异步 Put 报错会阻止该 shard 继续交接，不能从中推出全图已同步停写。若 flush 已成功但可选页发布失败，页仍未确认，已完成的刷盘则不撤销。这些分支与本轮实测的刷盘前失败分开。
+**失败边界与下一步。** 显式物理删除在子工作实际终结后释放排除。自动清理遇到 UNKNOWN 会记录相应的清理尝试，等报告和排空后释放，搬迁 UNKNOWN 另有退休规则。延续 I/O 复用原票据，关闭先停止准入再排空，调用者超时本身不能释放预算。若 flush 自身报错，Java 索引会置失败，参见[同库新坐标的准入](#派生索引失败后的新坐标准入)。若 flush 已成功但可选页发布失败，页仍未确认，已完成的刷盘则不撤销。这些分支与本轮实测的刷盘前失败分开。
 
 后续[运行期终态清理](#运行期终态索引与坐标回收)已统一原生行和坐标对恢复后缀的判断。其它刷盘前错误仍须独立处理。要使用单轮预算，须在归还后重新准入前证明目标库已覆盖该切点，或继续保留未结算输入。可保守依赖原 owner 暂停期间的[等待式 flush](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/db/db_impl/db_impl_compaction_flush.cc#L2405-L2422) 和[目标内存表完成条件](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/db/db_impl/db_impl_compaction_flush.cc#L2751-L2781)。本轮未依据后台回调、序号、空表或页号单独释放预算，未改生产准入。原始探针、日志及两次在线观察副本见 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-index-flush-gap-parent-9ccbefab`。
+
+#### 派生索引失败后的新坐标准入
+
+普通和已授权恢复 ADD 先沿用热表、在途请求、组批及已占坐标的重复检查。对新坐标，原 owner 在组批前同时检查本 shard 的 Put 失败和所用 `SegmentDerivedIndex` 的失败状态。后者由原实例通过 volatile 字段发布，读取不持有索引 monitor，也不查询 RocksDB。已确认索引失败时返回 `TRANSIENT_UNAVAILABLE`，不等待下一笔异步 Put 才发现。该检查不取消已接纳的 DATA，不把既有热表结果改写成失败。依赖原生 Get 的旧坐标查询仍可能失败。
+
+在 `c28922e06e` 的单 Arena 测试中，同一 shard 的两个坐标先完成 checkpoint。只在打开该测试库时绑定真实 RocksDB 9.9.3 的 SstFileManager，随后将限额设为已跟踪 SST 长度加 1 字节。终态清理已经删除 48/1、保留 52/1 并归还 48/1 的 occupied。此时等待式 flush 实际报 `IOError`，清理返回 UNKNOWN，原 worker 票据均已归还，旧页未变，发布阶段零写。原 grant 仍有尾部，原 shard 尚无异步 Put 失败。父版首笔 52/2 返回 LOCAL_DURABLE，DATA 写次数从 2 增至 3，偏移从 12,288 增至 16,384。这只证明失败后仍能接纳新写。
+
+修复后，在测试线程持有索引 monitor 时，首笔 52/2、同库另一 shard 的普通 ADD 和已经授权的恢复 ADD 均能完成暂拒。DATA 写次数仍为 2，偏移仍为 12,288，文件字节及 Arena 切点均未改变。正常关盘并重开后读回 52/1，48/1 与 52/2 均无定位，随后 52/2 可写可读。可选 coverage 页发布失败且索引仍可用时沿用原准入。此次未对所有 UNKNOWN 或刷盘前异常施加相同处理，未接入生产配额或实际填盘。回执见 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-index-flush-admission-parent-c28922e0`。
 
 #### 运行期索引发布页的空间检查
 

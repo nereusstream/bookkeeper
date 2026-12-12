@@ -193,7 +193,8 @@ final class SegmentHotDirectory {
 
     boolean canAcceptEntries(int entries) {
         owner.requireOwner();
-        if (indexFailure != null || entries < 0 || entries > maxEntries - candidates.size() - pendingKeys.size()) {
+        if (indexFailure != null || index != null && index.failed()
+                || entries < 0 || entries > maxEntries - candidates.size() - pendingKeys.size()) {
             return false;
         }
         if (entries > maxCoordinates - occupied.size()) {
