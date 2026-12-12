@@ -18003,19 +18003,25 @@ public class SegmentBookieControlLogTest {
 
     private int createMultiBatchCompactionVictims(IsolatedSegmentConfig config, int perSource,
                                                  int batchEntries, int payloadBytes) throws Exception {
+        return createMultiBatchCompactionVictims(config, perSource, perSource, batchEntries, payloadBytes);
+    }
+
+    private int createMultiBatchCompactionVictims(IsolatedSegmentConfig config, int lowerEntries, int upperEntries,
+                                                 int batchEntries, int payloadBytes) throws Exception {
         try (MoveFixture fixture = new MoveFixture(config, new SegmentFileIo())) {
             long upper = 4096 + SegmentArenaControlLog.BLOCK_BYTES;
             fixture.arena.submitBatch(List.of(reclaimableAllocation(6, upper)));
             long sequence = 2;
+            long nextEntry = 3;
             for (int part = 0; part < 2; part++) {
                 long offset = part == 0 ? 8192 : upper;
+                int perSource = part == 0 ? lowerEntries : upperEntries;
                 for (int first = 0; first < perSource; first += batchEntries) {
                     List<ByteBuf> bytes = new ArrayList<>();
                     try {
                         int count = Math.min(batchEntries, perSource - first);
-                        for (long entryId = 3L + part * perSource + first;
-                                entryId < 3L + part * perSource + first + count; entryId++) {
-                            bytes.add(entry(context(), entryId, -1, 8, (byte) 0, payloadBytes));
+                        for (int row = 0; row < count; row++) {
+                            bytes.add(entry(context(), nextEntry++, -1, 8, (byte) 0, payloadBytes));
                         }
                         SegmentBatchFormat.FrozenBatch batch = SegmentBatchFormat.encode(config,
                                 new SegmentBatchFormat.Address(0, 0, part == 0 ? 5 : 6, new Generation(1),
@@ -18029,7 +18035,72 @@ public class SegmentBookieControlLogTest {
                 }
             }
         }
-        return 2 + 2 * perSource;
+        return 2 + lowerEntries + upperEntries;
+    }
+
+    private static org.rocksdb.RocksDB nativeIndexDb(SegmentDerivedIndex index) throws Exception {
+        var field = SegmentDerivedIndex.class.getDeclaredField("db");
+        field.setAccessible(true);
+        return (org.rocksdb.RocksDB) field.get(index);
+    }
+
+    @Test
+    public void checkpointAfterFreeVerifiesAllMovedRowsWithoutWritingNewVersions() throws Exception {
+        var config = coverageRecoveryConfig("current-move-rows");
+        int entries = createMultiBatchCompactionVictims(config, 128, 127, 128, 8);
+        assertEquals(257, entries);
+        SegmentDerivedIndex.Coverage latest;
+        long destination;
+        try (var storage = multiBatchStorage(config, 1, 65536, 65536)) {
+            storage.restart();
+            var index = (SegmentDerivedIndex) storageField(storage, "index");
+            var arena = (SegmentArenaControlLog) storageField(storage, "arena");
+            var db = nativeIndexDb(index);
+            long before = db.getLatestSequenceNumber();
+            var result = compactShard(storage, 921, 0);
+            assertEquals(IsolatedSegmentStorage.CompactionStatus.RECLAIMED, result.status());
+            assertEquals(entries, result.movedEntries());
+            assertEquals(2, result.freedAllocations());
+            destination = result.destinationAllocation();
+            long moved = db.getLatestSequenceNumber();
+            assertEquals(entries, moved - before);
+            var first = index.coverage().orElseThrow();
+            assertTrue(first.arenaCut() < arena.appliedThrough());
+            var io = new SegmentFileIo();
+            var repeat = checkpointAfterBackpressure(storage, io);
+            assertEquals(IsolatedSegmentStorage.IndexCheckpointStatus.PERSISTED, repeat.status());
+            latest = repeat.coverage();
+            assertEquals(first.publication() + 1, latest.publication());
+            assertEquals(arena.appliedThrough(), latest.arenaCut());
+            assertEquals(entries, latest.entries());
+            assertEquals(latest, index.coverage().orElseThrow());
+            assertEquals(1, io.forces);
+            for (int id = 1; id <= entries; id++) {
+                var selected = arena.currentMoveLocation(context(), id).orElseThrow();
+                assertEquals(destination, selected.address().allocation());
+                assertEquals(selected, index.get(context(), id).orElseThrow());
+            }
+            System.out.printf("UW_MOVE_REFRESH entries=%d sequence=%d/%d/%d cuts=%d/%d pages=%d/%d forces=%d%n",
+                    entries, before, moved, db.getLatestSequenceNumber(), first.arenaCut(), latest.arenaCut(),
+                    first.publication(), latest.publication(), io.forces);
+            assertEquals(moved, db.getLatestSequenceNumber());
+        }
+        try (var cold = multiBatchStorage(config, 1, 65536, 65536)) {
+            cold.restart();
+            var index = (SegmentDerivedIndex) storageField(cold, "index");
+            assertTrue(((IsolatedSegmentFiles) storageField(cold, "files")).startupInventory().usesIndexCoverage());
+            var recovered = index.coverage().orElseThrow();
+            assertEquals(latest.indexGeneration(), recovered.indexGeneration());
+            assertEquals(latest.publication() + 1, recovered.publication());
+            assertEquals(entries, recovered.entries());
+            for (int id : new int[] {1, 256, 257}) {
+                assertEquals(destination, index.get(context(), id).orElseThrow().address().allocation());
+                try (var read = storageRead(cold, context(), id).result()) {
+                    assertEquals(id, read.result().record().entryId());
+                    assertEquals(SegmentBatchFormat.RELOCATION_COPY, read.result().record().origin());
+                }
+            }
+        }
     }
 
     private IsolatedSegmentStorage multiBatchStorage(IsolatedSegmentConfig config, int workers, int bufferBytes,
@@ -18465,9 +18536,18 @@ public class SegmentBookieControlLogTest {
                     field.setAccessible(true);
                     SegmentFileIo copyIo = new SegmentFileIo();
                     ((IsolatedSegmentFiles) field.get(storage)).dataIo = copyIo;
+                    var index = (SegmentDerivedIndex) storageField(storage, "index");
+                    var db = nativeIndexDb(index);
+                    assertEquals(destination, index.get(context(), 1).orElseThrow().address().allocation());
+                    assertEquals(destination, index.get(context(), 19).orElseThrow().address().allocation());
+                    assertNotEquals(destination, index.get(context(), 20).orElseThrow().address().allocation());
+                    long before = db.getLatestSequenceNumber();
                     IsolatedSegmentStorage.CompactionResult resumed = compactShard(storage, 945, 0);
                     assertEquals(IsolatedSegmentStorage.CompactionStatus.RECLAIMED, resumed.status());
                     assertEquals(21, resumed.movedEntries());
+                    System.out.printf("UW_MOVE_RESUME workers=%d reused=%s moved=%d versions=%d%n",
+                            workers, reusedTail, resumed.movedEntries(), db.getLatestSequenceNumber() - before);
+                    assertEquals(resumed.movedEntries(), db.getLatestSequenceNumber() - before);
                     assertEquals(2, resumed.freedAllocations());
                     assertEquals(0, resumed.destinationBytes());
                     assertEquals(2 * SegmentArenaControlLog.BLOCK_BYTES, resumed.netFreedBytes());
@@ -18994,6 +19074,15 @@ public class SegmentBookieControlLogTest {
 
     @Test
     public void failedNativeMoveValidationKeepsSelectorAndRequiresFullRecovery() throws Exception {
+        assertFailedNativeMoveValidation(false);
+    }
+
+    @Test
+    public void alreadyIndexedMoveStillValidatesTheSelectedCopy() throws Exception {
+        assertFailedNativeMoveValidation(true);
+    }
+
+    private void assertFailedNativeMoveValidation(boolean refreshed) throws Exception {
         IsolatedSegmentConfig config = coverageRecoveryConfig("failed-native-move-validation");
         SegmentPointRead.Location target;
         try (MoveFixture fixture = new MoveFixture(config, new SegmentFileIo(), true)) {
@@ -19004,24 +19093,31 @@ public class SegmentBookieControlLogTest {
                         fixture.arena.submitBatch(List.of(move)).get(0).status());
             }
             target = copy.copies().get(0).location();
+            if (refreshed) {
+                fixture.checkpointMoves(true);
+                assertEquals(target, fixture.index.get(context(), 1).orElseThrow());
+            }
             try (FileChannel data = FileChannel.open(IsolatedSegmentFiles.dataPath(config, 0),
                     StandardOpenOption.READ, StandardOpenOption.WRITE)) {
                 ByteBuffer original = ByteBuffer.allocate(4096);
                 SegmentFileIo.readFully(data, original, 8192);
                 byte[] bad = original.array().clone();
                 bad[328] ^= 1;
-                new SegmentFileIo().writeFully(data, ByteBuffer.wrap(bad), 8192);
-                assertThrows(IOException.class, () -> fixture.checkpointMoves(true));
-                assertThrows(IOException.class, () -> fixture.index.get(context(), 1));
-                assertEquals(target, fixture.arena.currentMoveLocation(context(), 1).orElseThrow());
-                fixture.bookie.admitRead(context()).orElseThrow().finish();
-                new SegmentFileIo().writeFully(data, original, 8192);
-                data.force(true);
+                try {
+                    new SegmentFileIo().writeFully(data, ByteBuffer.wrap(bad), 8192);
+                    assertThrows(IOException.class, () -> fixture.checkpointMoves(true));
+                    assertThrows(IOException.class, () -> fixture.index.get(context(), 1));
+                    assertEquals(target, fixture.arena.currentMoveLocation(context(), 1).orElseThrow());
+                    fixture.bookie.admitRead(context()).orElseThrow().finish();
+                } finally {
+                    new SegmentFileIo().writeFully(data, original, 8192);
+                    data.force(true);
+                }
             }
             fixture.index.close();
             try (SegmentDerivedIndex reopened = SegmentDerivedIndex.open(config, identity(), 16)) {
-                assertEquals(fixture.sources.get(0), reopened.get(context(), 1).orElseThrow());
-                assertTrue(reopened.recoveryCoverage(fixture.arena, fixture.bookie).isEmpty());
+                assertEquals(refreshed ? target : fixture.sources.get(0), reopened.get(context(), 1).orElseThrow());
+                assertEquals(refreshed, reopened.recoveryCoverage(fixture.arena, fixture.bookie).isPresent());
             }
         }
         try (IsolatedSegmentStorage storage = storage(config, 1, 6, 4, 16, 3)) {

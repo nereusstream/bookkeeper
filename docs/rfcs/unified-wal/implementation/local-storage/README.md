@@ -575,7 +575,7 @@ Arena 控制日志、checkpoint 与 rotation metadata-only 重放同一有序命
 
 2026-10-04，现有 `IsolatedSegmentStorage.checkpointIndex` 与终态清理请求已消费当前 MOVE selector。所有原 worker 先等旧 Put、候选定位及物理 reservation 终结，再暂停各自索引；复用既有 DATA ticket/I/O 和原 owner 对齐池，取得 Bookie entry/control 排空保护及全文件 reservation/read-pin gate。COPY 不另行发布普通定位，已持久且成功 apply 的 Arena MOVE 仍是唯一 locator authority。
 
-维护在原索引暂停期间按真实 DB 行遍历，最多256行一个 native WriteBatch；对存在 MOVE 的坐标实际点读当前 target，检查 record identity、CRC、COPY operation/generation 与完整 entry SHA，再用当前 selector 替换旧 native hint。普通 append 的禁止替换语义保持不变。全部原 owner 的占用坐标与物理连续 cut 仍参与完整校验；随后真实 flush、内容摘要及既有 A/B coverage force 才产生 PERSISTED。联合终态清理先删除准确 T 行，再更新其余 MOVE 行并回原 owner 释放 T 坐标。
+维护在原索引暂停期间遍历真实 DB 行。对存在 MOVE 的坐标逐一读取当前目标，检查位置、grant、记录身份、CRC、COPY 操作及代号和完整 entry SHA。校验通过后，用本次迭代读到的原始值与当前 indexGeneration 的目标规范编码逐字节比较。只有不同的行进入 WriteBatch，每 256 条变更提交一次，尾批按实际条数提交。普通 append 仍禁止替换原定位。即使全部相同，仍复核保护和控制切点，校验完整的坐标、连续前缀与原生内容。调用 flush 并完成新 coverage 的写入、force 和回读后才返回 PERSISTED。联合终态清理先删除原租约覆盖的终态行，再刷新其余 MOVE 行并回原 owner 释放终态坐标。
 
 保护一直保留到实际 native/发布 I/O 与全部原 owner 终结。等待方取消仅撤销回复；pool/refill 或旧 read/entry obligation 未排空时明确拒绝当前维护，不提前关闭文件。native 校验或写入失败保留 Arena selector、不伪造 coverage，并使该 native handle 失败关闭；发布页失败报告 UNKNOWN，已查询可见的正确 locator 仍可读，后续可重新发布。该保守 cut 暂停 Bookie 新 entry 准入，不代表已实现逐 allocation 的在线 compaction cutover。
 
@@ -1478,13 +1478,17 @@ RocksDB 9.9.3 的共享 `SstFileManager` 不能在普通 flush 写出 SST 前保
 | 普通 append 或 MOVE 覆盖 | 253 | 61,708 | 61,961 |
 | 终态删除 | 91 | 20,236 | 20,327 |
 
-删除与 MOVE 批次在 256 行后复用同一对象，[clear](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/db/write_batch.cc#L254-L260) 后为零行、12 字节。终态清理只删除原租约切点覆盖的行，较晚的 tombstone 在下一次租约才产生一笔单行删除。一次 checkpoint 先删后刷新，MOVE 遍历剩余全部有 selector 的行，已指向当前目标的也会重写。若 D、M 分别为本次删除和覆盖行数，`D + M` 不超过目标库的坐标容量，批数分别向上取整为 `ceil(D/256)`、`ceil(M/256)`。搬迁前后两个 checkpoint 必须分开核算。实测 257 行在 Arena cut 7 全部换位，两源 FREE 后 cut 9 再次发布。没有新 MOVE，257 行已经全部指向目标，两次覆盖仍各写 61,961 字节，两批摘要分别相同。
+删除与 MOVE 批次在 256 行后复用同一对象，[clear](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/db/write_batch.cc#L254-L260) 后为零行、12 字节。终态清理只删除原租约切点覆盖的行，较晚的 tombstone 在下一次租约才产生一笔单行删除。一次 checkpoint 先删后刷新，MOVE 仍校验剩余全部有 selector 的行。若 D 为本次删除行数，M 为[目标编码与原值不同的行数](#native-move-索引维护与覆盖恢复)，`D + M` 不超过目标库的坐标容量，批数分别向上取整为 `ceil(D/256)`、`ceil(M/256)`。搬迁前后两个 checkpoint 必须分开核算。在 `30b9581ff8` 的原始实验中，257 行在 Arena cut 7 全部换位，两源 FREE 后 cut 9 再次发布。没有新 MOVE，257 行已经全部指向目标，旧实现两次覆盖仍各写 61,961 字节，两批摘要分别相同。
 
 **交接与物理边界。** 原已发布 manifest 的[迟交 Put 用例](#在线轮转期间的索引提交)已记录 worker 票据为零时仍有待交定位。本次单 Arena 原 owner 写入两个新坐标并等价重复一次，实际 DATA write 两次。暂停首个 Put 的回调时，原生可查一行，C 和 O 均为 2，回调队列为 1。回调全部返回后 C 归零，O 和 memtable 仍各为 2。两笔独立 Put 输入共 506 字节，同两行共用一个批头只需 494 字节。
 
-原生 LOG 的[内存表编码](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/db/memtable.cc#L923-L932)在此次配置下每行 Put 为 248 字节、Delete 为 87 字节。上述两行的 flush 输入为 496 字节，Snappy SST 长 1,328 字节，APFS 分配 4,096 字节。两次 257 行覆盖的 flush 输入均为 63,736 字节，SST 分别长 9,660 和 9,617 字节，后者实测分配 12,288 字节。首建绑定和冷重建另有写入与 flush，均未计入上述运行期批次。
+原生 LOG 的[内存表编码](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/db/memtable.cc#L923-L932)在此次配置下每行 Put 为 248 字节、Delete 为 87 字节。上述两行的 flush 输入为 496 字节，Snappy SST 长 1,328 字节，APFS 分配 4,096 字节。上述旧版本两次 257 行覆盖的 flush 输入均为 63,736 字节，SST 分别长 9,660 和 9,617 字节，后者实测分配 12,288 字节。首建绑定和冷重建另有写入与 flush，均未计入上述运行期批次。
 
-同一 owner 的显式维护互斥，索引 checkpoint 只暂停目标 Arena 的 shard。其它库的迟交 Put 和同盘原生工作仍须独立考虑。热槽会反复归还，删除可在 flush 前归还坐标，旧 selector 也可反复覆盖。现有 H、I 不能单独证明跨回收周期的累计输入、所有未刷版本或 SST 物理增量。下一步可沿原写入和实际 flush 的序号核对仍未覆盖的版本，区分已进入原生库的行和未交付的定位。普通新写的判断仍应在重复检查后、组批前，不能丢弃已持久 DATA 的定位。已有 SST 已反映在卷余量中。原始批次、回调、文件与日志见 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-index-debt-parent-30b9581f`。本轮仅作核算，未更改准入。
+同一 owner 的显式维护互斥，索引 checkpoint 只暂停目标 Arena 的 shard。其它库的迟交 Put 和同盘原生工作仍须独立考虑。热槽会反复归还，删除可在 flush 前归还坐标，后续真实 MOVE 也可再次改变同一坐标。现有 H、I 不能单独证明跨回收周期的累计输入、所有未刷版本或 SST 物理增量。下一步可沿原写入和实际 flush 的序号核对仍未覆盖的版本，区分已进入原生库的行和未交付的定位。普通新写的判断仍应在重复检查后、组批前，不能丢弃已持久 DATA 的定位。已有 SST 已反映在卷余量中。原始批次、回调、文件与日志见 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-index-debt-parent-30b9581f`。本轮仅作核算，未更改准入。
+
+**相同 MOVE 定位的复核。** 在 `ef8812bb74` 上，257 行搬迁前、搬迁后和两源 FREE 后再次 checkpoint，原库序号为 260、517、774。修复后分别为 260、517、517。仓库外探针单独核对了首轮 257 次目标校验、256 加 1 行两批共 61,961 字节。第二轮仍校验 257 个 COPY，零定位写批，coverage 发布序号从 3 推进到 4 并实际 force。健康重开复用该覆盖，在同一索引代发布下一页，读回第 1、256、257 条 COPY。
+
+已有 19 行完成搬迁、21 行待搬时，父版续搬实测增加 59 个原生版本。修复后的 1 和 4 worker、首次和复用目的 grant 四种组合均只增加 21 个版本。前置校验 19 行不写，后置校验 40 行，仅提交一批 21 行、5,073 字节。另在索引已经指向目标后破坏测试卷上的 COPY，再次刷新仍拒绝并保留 selector，原索引实例进入失败状态。上述差值只对应运行期定位写入，未推导实际空间或性能收益。父版、修复及定向测量见 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-index-move-skip-parent-ef8812bb`。
 
 #### 运行期索引发布页的空间检查
 

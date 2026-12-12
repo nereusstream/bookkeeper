@@ -644,7 +644,8 @@ final class SegmentDerivedIndex implements AutoCloseable {
             int seen = 0;
             for (cursor.seek(LOCATION_BEGIN); cursor.isValid() && boundedKey(cursor)[0] == LOCATION_BEGIN[0];
                     cursor.next()) {
-                SegmentPointRead.Location old = decode(boundedValue(cursor));
+                byte[] original = boundedValue(cursor);
+                SegmentPointRead.Location old = decode(original);
                 if (++seen > maxEntries || !Arrays.equals(boundedKey(cursor), key(old.context(), old.entryId()))) {
                     throw new IOException("MOVE maintenance encountered an invalid bounded index row");
                 }
@@ -656,7 +657,11 @@ final class SegmentDerivedIndex implements AutoCloseable {
                         target, workspace);
                 arena.validateSelectedRecord(target, verified.record());
                 validate(target);
-                moved.put(boundedKey(cursor), encodeLocation(indexGeneration, target));
+                byte[] replacement = encodeLocation(indexGeneration, target);
+                if (Arrays.equals(original, replacement)) {
+                    continue;
+                }
+                moved.put(boundedKey(cursor), replacement);
                 if (++count == BATCH_ENTRIES) {
                     db.write(writes, moved);
                     moved.clear();
