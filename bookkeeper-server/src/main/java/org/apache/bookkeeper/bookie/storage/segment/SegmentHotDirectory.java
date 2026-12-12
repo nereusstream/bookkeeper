@@ -239,7 +239,8 @@ final class SegmentHotDirectory {
         }
         var keys = occupied.iterator();
         while (keys.hasNext()) {
-            if (authority.terminalAtCut(keys.next().context())) {
+            Key key = keys.next();
+            if (authority.terminalAtCut(key.context(), key.entryId())) {
                 keys.remove();
             }
         }

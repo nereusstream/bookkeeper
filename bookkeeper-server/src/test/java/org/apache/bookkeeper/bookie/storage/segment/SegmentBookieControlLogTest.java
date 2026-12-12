@@ -2383,6 +2383,9 @@ public class SegmentBookieControlLogTest {
                 log.submitRecoveryGrant(recoveryGrant(2, 3, 7, 9));
                 assertEquals(SegmentBookieControlLog.RecoveryCloseStatus.APPLIED_DURABLE,
                         log.submitRecoveryClose(recoveryClose(3, 2, 3, 7, 9)));
+                try (var ordinary = log.protectTerminalCleanup(config, identity)) {
+                    assertFalse(ordinary.terminalAtCut(context(), 5));
+                }
                 var late = log.admitRead(context()).orElseThrow();
                 assertTrue(log.canCompleteRead(late, 9));
                 var precut = log.admitNormal(context(), filled(20, (byte) 6)).orElseThrow();
@@ -2418,6 +2421,10 @@ public class SegmentBookieControlLogTest {
                 assertFalse(replay.normalAdmission(context(), filled(20, (byte) 6)));
                 assertEquals(SegmentBookieControlLog.RecoveryCloseStatus.ALREADY_DURABLE,
                         replay.submitRecoveryClose(terminalClose(3, 2)));
+                try (var cut = replay.protectTerminalCleanup(config, identity)) {
+                    assertFalse(cut.terminalAtCut(context(), 4));
+                    assertTrue(cut.terminalAtCut(context(), 5));
+                }
             }
         }
     }
@@ -2500,6 +2507,17 @@ public class SegmentBookieControlLogTest {
                 assertFalse(replay.normalAdmission(context(), filled(20, (byte) 6)));
                 assertEquals(SegmentBookieControlLog.RecoveryCloseStatus.ALREADY_DURABLE,
                         replay.prepareTerminalClose(close).immediate());
+                try (var ordinary = replay.protectReclamation(config, identity)) {
+                    assertThrows(IOException.class, () -> ordinary.terminalAtCut(context(), 5));
+                }
+                var cut = replay.protectTerminalCleanup(config, identity);
+                try (cut) {
+                    assertEquals(prefix == -1, cut.terminalAtCut(context(), 0));
+                    assertTrue(cut.terminalAtCut(context(), prefix + 1));
+                    assertFalse(cut.terminalAtCut(new ProfileLedgerContext(44, filled(16, (byte) 8),
+                            DESCRIPTOR_IDENTITY.toBytes()), 5));
+                }
+                assertThrows(IOException.class, () -> cut.terminalAtCut(context(), 5));
             }
         }
     }
@@ -2951,6 +2969,9 @@ public class SegmentBookieControlLogTest {
             bookie.submitBatch(List.of(activate(2)));
             assertEquals(SegmentBookieControlLog.FenceStatus.APPLIED_DURABLE,
                     bookie.submitFence(fence(3, (byte) 5)).status());
+            try (var cut = bookie.protectTerminalCleanup(config, identity)) {
+                assertFalse(cut.terminalAtCut(context(), 1));
+            }
             assertEquals(1, SegmentPointRead.readLocallyGated(config, identity, arena, bookie, location)
                     .record().entryId());
         }
@@ -15562,6 +15583,53 @@ public class SegmentBookieControlLogTest {
     }
 
     @Test
+    public void nativeCleanupUsesTheFirstAppliedTerminalPrefixAtTheLeaseCut() throws Exception {
+        var config = coverageRecoveryConfig("native-terminal-suffix");
+        try (var files = IsolatedSegmentFiles.create(config, identity());
+                var arena = SegmentArenaControlLog.open(config, identity(), 1024 * 1024);
+                var bookie = SegmentBookieControlLog.open(config, identity(), 1024 * 1024, key((byte) 3), VALIDATOR);
+                var index = SegmentDerivedIndex.open(config, identity(), 5)) {
+            files.startSession(arena);
+            bookie.submitBatch(List.of(install(1, (byte) 5), activate(44, 2)));
+            arena.submitBatch(List.of(reclaimableAllocation(101, 4096)));
+            for (int id = 1; id <= 5; id++) {
+                var batch = reclamationBatch(config, 101, id * 4096L, id, 44);
+                files.writeAuthorized(batch, arena);
+                index.append(SegmentPointRead.locations(
+                        SegmentBatchParser.parse(batch.bytes(), batch.address(), config.bytesPerFile())));
+            }
+            files.close(); // Finish the DATA session before closing its Arena.
+            try (var before = bookie.protectTerminalCleanup(config, identity())) {
+                var boundary = bookie.prepareTerminalClose(terminalBoundary(20, 4, 80));
+                bookie.writeRecoveryCloseDurably(boundary.write());
+                index.retireTerminalEntries(before);
+                assertTrue(index.get(context(), 5).isPresent());
+                assertEquals(SegmentBookieControlLog.RecoveryCloseStatus.APPLIED_DURABLE,
+                        bookie.applyRecoveryCloseDurable(boundary.write()));
+                index.retireTerminalEntries(before);
+                assertTrue(index.get(context(), 5).isPresent());
+            }
+            try (var cut = bookie.protectTerminalCleanup(config, identity())) {
+                // A new operation confirms the same P, then a later tombstone excludes the whole ledger.
+                var repeated = bookie.prepareTerminalClose(terminalBoundary(21, 4, 80));
+                bookie.writeRecoveryCloseDurably(repeated.write());
+                assertEquals(SegmentBookieControlLog.RecoveryCloseStatus.APPLIED_DURABLE,
+                        bookie.applyRecoveryCloseDurable(repeated.write()));
+                bookie.submitBatch(List.of(tombstone(44, 22)));
+                assertTrue(bookie.hasTerminalTombstone(context()));
+                index.retireTerminalEntries(cut);
+                assertTrue(index.get(context(), 1).isPresent());
+                assertTrue(index.get(context(), 4).isPresent());
+                assertTrue("The captured prefix must exclude entry 5", index.get(context(), 5).isEmpty());
+            }
+            try (var after = bookie.protectTerminalCleanup(config, identity())) {
+                index.retireTerminalEntries(after);
+                assertTrue(index.get(context(), 4).isEmpty());
+            }
+        }
+    }
+
+    @Test
     public void nativeTerminalCleanupUsesExactCapturedTombstonesAndBoundedDeleteBatches() throws Exception {
         IsolatedSegmentConfig config = coverageRecoveryConfig("native-terminal-cleanup");
         try (IsolatedSegmentFiles files = IsolatedSegmentFiles.create(config, identity());
@@ -15610,7 +15678,7 @@ public class SegmentBookieControlLogTest {
             reader.finish();
             try (SegmentBookieControlLog.ReclamationLease cut = bookie.protectTerminalCleanup(config, identity())) {
                 bookie.submitBatch(List.of(tombstone(48, 21)));
-                assertFalse(cut.terminalAtCut(context(48)));
+                assertFalse(cut.terminalAtCut(context(48), 3));
                 index.retireTerminalEntries(cut);
                 for (int entryId = 1; entryId <= 300; entryId++) {
                     assertTrue(index.get(context(), entryId).isEmpty());

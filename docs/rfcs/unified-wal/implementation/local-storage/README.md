@@ -509,7 +509,9 @@ DATA 入队前，Arena 为每个首次申请故障通知的文件保留一条 16
 
 2026-10-04，隔离图新增 `reclaimTerminalEntries(IndexCheckpointRequest)`，复用既有 checkpoint 的固定原 worker 集、DATA 票据/I/O、native 单 CF 与持久 coverage 发布。普通 checkpoint 的行为保持原范围；本入口在每个原 owner 已将 DATA/prefix/hot 全部交给实际 query-visible native index 后暂停 Put。存在未终结的 Put、未发布批次或 owner 拒绝时，解冻已暂停的部分并返回 TRANSIENT_UNAVAILABLE，不删除行或释放坐标。没有清理线程、另一套调度队列或逐 entry 控制记录。
 
-现有 Bookie `ReclamationLease` 排空 normal/recovery/read admission 并关闭新 entry 准入；维护用的额外终态快照只引用捕获 cut 时已持久 applied 的准确 context tombstone，受现有控制日志容量限制，不持久复制另一份删除 authority。inactive、fenced、unknown/context 不匹配不能回收；期间新 tombstone 由下一次处理。本入口与 FREE/其它 checkpoint 互斥，Bookie 控制仍通过既有 CONTROL I/O 推进。无法取得 quiescent cut 时返回 TRANSIENT_UNAVAILABLE并保留原因。
+Bookie 的 `ReclamationLease` 要求 normal、recovery 和 read 准入已经排空，持有期间挡住新的 entry。清理租约在已应用的 Bookie cut 捕获准确 context 的整账本 tombstone。另对该 cut 已持久应用的恢复终态前缀 P，只排除同一 context 的 `entryId > P`。保留 P 本身和前缀内记录，P 为 −1 时排除全部合法 entry。普通回收租约、未应用的命令、单独的 fence、inactive 或不匹配的 context 均不能授权清理。无法取得稳定切点时返回 TRANSIENT_UNAVAILABLE 并保留原因。
+
+Bookie CONTROL 在清理期间仍可推进。独立 `RECOVERY_TERMINAL_BOUNDARY` 和授权关闭 `RECOVERY_TERMINAL_CLOSE` 共用首次成功 apply 的序号。同一 P 再次确认不会改变首次序号。晚到的边界和整账本 tombstone 留到后续租约，不能改变本轮对同一坐标的判断。每个原 `LedgerState` 增加一个 long，计入原 CONTROL 对象容量，重放沿原命令恢复该序号。没有逐轮复制 ledger 表，没有新增持久字段。后缀排除不会生成整账本 tombstone、G1 删除回执或额外的 FREE 权限。
 
 现有 DATA I/O 实际遍历 native location rows，验证 UUID/key/locator 编码与总行数上限，最多256个 key 的 WriteBatch删除捕获终态行。全部实际删除成功、回到原票据后，通知每个原 owner 删除同一固定终态集合的 occupied coordinates，保留 DATA/stream 连续前缀及其它 live 坐标；然后使用更新后的 owner cuts执行真实 flush、A/B coverage force及目录同步。整个过程保留暂停的 index 与 Bookie entry gate，到实际 I/O和所有原 owner票据终结后才释放。stopWaiting仅丢弃响应；close超时保留同一图和仍在途资源。
 
@@ -1514,7 +1516,7 @@ RocksDB 9.9.3 的共享 `SstFileManager` 不能在普通 flush 写出 SST 前保
 
 **失败边界与下一步。** 显式物理删除在子工作实际终结后释放排除。自动清理遇到 UNKNOWN 会记录该 G1 尝试，等报告和排空后释放，搬迁 UNKNOWN 另有退休规则。延续 I/O 复用原票据，关闭先停止准入再排空，调用者超时本身不能释放预算。若 flush 自身报错，Java 索引会置失败，后续异步 Put 报错会阻止该 shard 继续交接，不能从中推出全图已同步停写。若 flush 已成功但可选页发布失败，页仍未确认，已完成的刷盘则不撤销。这些分支与本轮实测的刷盘前失败分开。
 
-下一步先统一租约切点内精确到 entry 的终态排除，保证原生行与坐标采用同一事实。仅修复这条路径仍不能排除其它刷盘前错误。要使用单轮预算，须在归还后重新准入前证明目标库已覆盖该切点，或继续保留未结算输入。可保守依赖原 owner 暂停期间的[等待式 flush](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/db/db_impl/db_impl_compaction_flush.cc#L2405-L2422) 和[目标内存表完成条件](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/db/db_impl/db_impl_compaction_flush.cc#L2751-L2781)。本轮未依据后台回调、序号、空表或页号单独释放预算，未改生产准入。原始探针、日志及两次在线观察副本见 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-index-flush-gap-parent-9ccbefab`。
+后续[运行期终态清理](#运行期终态索引与坐标回收)已统一原生行和坐标对恢复后缀的判断。其它刷盘前错误仍须独立处理。要使用单轮预算，须在归还后重新准入前证明目标库已覆盖该切点，或继续保留未结算输入。可保守依赖原 owner 暂停期间的[等待式 flush](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/db/db_impl/db_impl_compaction_flush.cc#L2405-L2422) 和[目标内存表完成条件](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/db/db_impl/db_impl_compaction_flush.cc#L2751-L2781)。本轮未依据后台回调、序号、空表或页号单独释放预算，未改生产准入。原始探针、日志及两次在线观察副本见 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-index-flush-gap-parent-9ccbefab`。
 
 #### 运行期索引发布页的空间检查
 
@@ -1597,7 +1599,7 @@ Bookie 场景在打开目标库时附加测试监听器，让真实自动 compac
 
 ### 已接续 manifest 的终态索引坐标回收
 
-正常 ADD 在组批前遇到 shard 的 occupied 上限时暂拒，并标记坐标压力。已发布的 adopted owner 在原维护节拍，根据已本地持久应用的 G1 DELETE 选择单个受压 Arena。临时 locator 数量、索引故障及普通资源暂忙不触发此清理。控制轮转优先，清理与 FREE 及轮转互斥。已有 DATA、相关读、native Put 和 owner 回调排空后，复用原执行票据和 Bookie 终态快照。只删与准确 terminal context 匹配的 RocksDB 行，删除成功后才由原 shard owner 归还其 occupied 坐标。操作结果和全部票据实际归还后恢复准入。
+正常 ADD 在组批前遇到 shard 的 occupied 上限时暂拒，并标记坐标压力。已发布的 adopted owner 在原维护节拍，根据已本地持久应用的 G1 DELETE 选择单个受压 Arena。临时 locator 数量、索引故障及普通资源暂忙不触发此清理。控制轮转优先，清理与 FREE 及轮转互斥。已有 DATA、相关读、native Put 和 owner 回调排空后，复用原执行票据和 Bookie 终态快照。按同一租约切点清理准确整账本 tombstone 和已排除的恢复后缀对应的 RocksDB 行，删除成功后才由原 shard owner 归还其 occupied 坐标。操作结果和全部票据实际归还后恢复准入。
 
 选择目标时允许共同 Bookie 上已有读写在途。与 Arena 控制轮转共用单个有期限的排空窗口，暂拒新冲突请求并让已经准入的请求和实际 I/O 自然返回。原 scheduler 在窗口内复查，不等待下次 G1 节拍。超时只恢复服务并保留该 G1 序号的后续资格，索引排空冷却至少持续一个轮询间隔。当前窗口与 owner 身份在同一个 gate 下校验并交接。原 IndexCheckpoint 在 gate 释放后才启动，已启动操作仍等结果和全部票据实际终结。
 
@@ -1606,6 +1608,10 @@ Bookie 场景在打开目标库时附加测试监听器，让真实自动 compac
 真实三 Arena 夹具将目标 shard 填至 257 个坐标，尚有原 grant 尾部可写。在持有实际 native Put 的 monitor 时，正常 ADD 暂拒且 DATA 和控制 cut 不变。父版 Put 排空后仍保留全部 257 个坐标。新路径等待 Put 返回，清理已删除 ledger 的 256 个坐标，保留同一 Arena 的活 ledger 和未选中 Arena 的 coverage。公开 SDK 使用同一 grant 写入新 ledger，新旧活数据在健康冷启后从目标读回。
 
 用例在 Arena cut 18、Bookie cut 30 上发布一行 runtime coverage，验证缺失、重复及外来 shard cut 均拒绝且零写。最终 macOS APFS/JNI 同一 reactor 通过 2 项真实 socket 和 6 项原终态清理回归，零失败、错误、跳过及重试，Spotless 与 Checkstyle 通过。源码与回执位于 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-index-cleanup-parent-fdd8cd63`。
+
+**恢复后缀与整账本删除共用一次清理。** 在 `0ee33d2e34` 的真实自动维护路径，目标只写入 50/1，恢复因缺 50/0 正常关闭至 P 为 −1。allocation 3 完成 FREE 后，目标库仍有 257 个坐标。仅为 44 写入 G1 删除序号 1。父版删除 44 的 256 行后仍保留 50/1，owner cut 校验在 flush 前失败。修复后，同一用例在 Arena/Bookie 切点 19/32 删除全部 257 行，原 worker 的 occupied 归零，等待式 flush 后发布 coverage 2，保留 stream 到 257。50 始终没有整账本 tombstone。原注册上的 SDK 将 52/0 写入同一文件、同一偏移的更高代 grant。健康关闭、冷重开后 50/1 仍不在索引中，目标读回 52/0 和邻居 45。
+
+独立租约用例以 P 为 4，检验持久但尚未 apply 和迟到的边界都不影响先前租约，后续同一前缀重申和整账本删除也不能改变已捕获的范围。实际保留 1、4，删除 5，下一租约才清理前缀。两种终态来源均核对轮转重放。本次冷启针对已成功清理的路径，未验证含旧后缀的历史 coverage 在 `updateFromRecovery` 中仅按 context 过滤与 DATA 按 entry 过滤的差别。源码及阶段回执见 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-terminal-suffix-cut-parent-0ee33d2e`。
 
 邻居流量用例在目标旧 Put 已排空后，让一笔实际 mTLS READ 取得原 ticket 和共同 Bookie admission，再在原 I/O executor 的索引 GET 前挂起。G1 节拍 1 秒，排空窗口 600 ms。父版持续接纳后续真实读，目标保持 257/257。修复版首轮到期后在旧读仍未返回时重新服务邻居，保留原注册、终态行、DATA 和控制 cut，未发布 coverage。第二轮余 598 ms 时放行旧读，原 READ 正常完成，无额外业务请求即交接清理、发布一行 coverage，SDK 沿 grant 3 写读并健康冷启。同一 reactor 通过 4 项真实 socket 和 2 项索引失败回归，零失败、错误、跳过及重试，Spotless 与 Checkstyle 通过。证据位于 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-index-drain-parent-736a695b`。
 

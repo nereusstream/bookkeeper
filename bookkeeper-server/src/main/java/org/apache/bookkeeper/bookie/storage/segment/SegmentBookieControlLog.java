@@ -658,6 +658,7 @@ final class SegmentBookieControlLog implements AutoCloseable {
         private UUID pendingFence;
         private ExplicitLac explicitLac;
         private Long terminalPrefix;
+        private long terminalPrefixSequence;
         private Long pendingTerminalPrefix;
         private final Map<UUID, GrantState> recoveryGrants = new HashMap<>();
         private int inFlight;
@@ -668,6 +669,17 @@ final class SegmentBookieControlLog implements AutoCloseable {
             context = command.scope.context;
             descriptor = command.descriptor;
             credential = command.credential;
+        }
+
+        private void applyTerminalPrefix(long prefix, long sequence) {
+            // Confirming the same P must not move it beyond an outstanding cleanup lease's cut.
+            if (terminalPrefix == null) {
+                terminalPrefix = prefix;
+                terminalPrefixSequence = sequence;
+            }
+            pendingTerminalPrefix = null;
+            active = false;
+            fenced = true;
         }
     }
 
@@ -755,12 +767,17 @@ final class SegmentBookieControlLog implements AutoCloseable {
         }
 
         /** Volatile snapshot of already durable terminal facts, never another deletion authority. */
-        boolean terminalAtCut(ProfileLedgerContext context) throws IOException {
+        boolean terminalAtCut(ProfileLedgerContext context, long entryId) throws IOException {
             synchronized (SegmentBookieControlLog.this) {
                 if (released || reclamation != this || closed || failed || terminalContexts == null) {
                     throw new IOException("Terminal cleanup has no held Bookie authority snapshot");
                 }
-                return terminalContexts.contains(context) && context.equals(tombstones.get(context.ledgerId()));
+                if (terminalContexts.contains(context) && context.equals(tombstones.get(context.ledgerId()))) {
+                    return true;
+                }
+                LedgerState state = ledgers.get(context.ledgerId());
+                return state != null && state.context.equals(context) && state.terminalPrefix != null
+                        && state.terminalPrefixSequence <= cut && entryId > state.terminalPrefix;
             }
         }
 
@@ -3302,10 +3319,7 @@ final class SegmentBookieControlLog implements AutoCloseable {
                         || state.recoveryGrants.values().stream().anyMatch(active -> active.inFlight != 0)) {
                     throw new IllegalStateException("Terminal boundary cannot cross unresolved DATA");
                 }
-                state.terminalPrefix = command.terminal.prefixEntryId();
-                state.pendingTerminalPrefix = null;
-                state.active = false;
-                state.fenced = true;
+                state.applyTerminalPrefix(command.terminal.prefixEntryId(), sequence);
                 status = Status.APPLIED_DURABLE;
             }
         } else if (isRecoveryClose(command.type)) {
@@ -3327,10 +3341,7 @@ final class SegmentBookieControlLog implements AutoCloseable {
                             || state.terminalPrefix != null && state.terminalPrefix != prefix) {
                         throw new IllegalStateException("Terminal close cannot cross normal I/O or another prefix");
                     }
-                    state.terminalPrefix = prefix;
-                    state.pendingTerminalPrefix = null;
-                    state.active = false;
-                    state.fenced = true;
+                    state.applyTerminalPrefix(prefix, sequence);
                 }
                 status = Status.APPLIED_DURABLE;
             }

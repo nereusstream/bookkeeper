@@ -20044,6 +20044,11 @@ public class SegmentProfileInitialSocketClientTest {
     }
 
     @Test
+    public void adoptedManifestCleansTheRecoveredSuffixAfterItsAllocationWasFreed() throws Exception {
+        observeManifestNativeClosedCohort(ManifestClosedAudit.OWNED_INDEX_SUFFIX);
+    }
+
+    @Test
     public void adoptedManifestRetriesSameIndexCleanupWhenCoveragePageFits() throws Exception {
         observeManifestWithSeparateArena(ManifestClosedAudit.OWNED_INDEX_PAGE_LIMIT);
     }
@@ -20074,7 +20079,7 @@ public class SegmentProfileInitialSocketClientTest {
         OWNED_AUTO_COMPACTION, OWNED_AUTO_COMPACTION_PAGE_RETRY,
         OWNED_AUTO_COMPACTION_ROW_LIMIT, OWNED_AUTO_COMPACTION_INCOMPLETE_FREE,
         OWNED_AUTO_COMPACTION_ADVANCE, OWNED_CHURN_COLD_ROWS,
-        OWNED_INDEX_CLEANUP, OWNED_INDEX_CLEANUP_DRAIN, OWNED_INDEX_PAGE_LIMIT,
+        OWNED_INDEX_CLEANUP, OWNED_INDEX_CLEANUP_DRAIN, OWNED_INDEX_PAGE_LIMIT, OWNED_INDEX_SUFFIX,
         OWNED_NATIVE_PAUSE, OWNED_NATIVE_PAUSE_TIMEOUT;
 
         boolean continuesWriter() {
@@ -20110,7 +20115,7 @@ public class SegmentProfileInitialSocketClientTest {
 
         boolean reclaimsIndexCoordinates() {
             return this == OWNED_INDEX_CLEANUP || this == OWNED_INDEX_CLEANUP_DRAIN || this == OWNED_INDEX_PAGE_LIMIT
-                    || holdsNativeCompaction();
+                    || this == OWNED_INDEX_SUFFIX || holdsNativeCompaction();
         }
 
         boolean holdsNativeCompaction() {
@@ -21182,7 +21187,9 @@ public class SegmentProfileInitialSocketClientTest {
             assertThrows(IOException.class, ordinary::restart);
         }
         assertEquals(closedFiles, manifestTreeDigests(layout));
-        if (audit.reclaimsIndexCoordinates()) {
+        if (audit == ManifestClosedAudit.OWNED_INDEX_SUFFIX) {
+            assertManifestSuffixCleanup(fixture, layout, firstOpen, requirementsRoot, recovery, sdk, registry, address);
+        } else if (audit.reclaimsIndexCoordinates()) {
             if (audit.holdsNativeCompaction()) {
                 rotateManifestControl(layout, firstOpen, nativeState, recovery, SegmentControlFormat.Owner.BOOKIE,
                         ordinal, new SegmentFileIo());
@@ -21263,6 +21270,140 @@ public class SegmentProfileInitialSocketClientTest {
         } else {
             assertColdManifestContinuation(fixture, layout, firstOpen, requirementsRoot, recovery, address,
                     session, cuts, context.ledgerId(), payload, admitted, second, third, registry, 4, -1);
+        }
+    }
+
+    private void assertManifestSuffixCleanup(Fixture fixture, ManifestWireLayout layout,
+            ManifestFirstOpenFixture firstOpen, String requirementsRoot,
+            ManifestSegmentStorage.RecoveryStartup recovery, BookKeeper sdk, ZKProfileRegistrationStore registry,
+            InetSocketAddress address) throws Exception {
+        var manifest = layout.manifest();
+        String bookieId = manifest.bookieId().toString();
+        int ordinal = manifest.arenaForShard(0);
+        var dead = fixture.retainedReadContexts.stream().filter(ledger -> ledger.ledgerId() == 44)
+                .findFirst().orElseThrow();
+        var neighbor = fixture.retainedReadContexts.stream().filter(ledger -> ledger.ledgerId() == 45)
+                .findFirst().orElseThrow();
+        var request = publicCreateRequest(fixture, 50);
+        var tail = publicProfileCreateContext(request);
+        var nextRequest = publicCreateRequest(fixture, 52);
+        var next = publicProfileCreateContext(nextRequest);
+        fixture.retainedReadContexts = Set.of(dead, neighbor, tail, next);
+        byte[] payload = bytes(72, 52);
+        long session;
+        try (var active = configuredManifestContinuation(fixture, layout, requirementsRoot, firstOpen.policy(),
+                recovery, address, 4); var nextSdk = sdk(fixture)) {
+            assertEquals(address, active.start());
+            session = manifestContinuationSession(active);
+            var storage = manifestField(active, "storage", ManifestSegmentStorage.class);
+            var group = manifestField(storage, "execution", SegmentExecutionGroup.class);
+            var bookie = manifestField(storage, "bookie", SegmentBookieControlLog.class);
+            var arena = manifestMember(storage, ordinal, "arena", SegmentArenaControlLog.class);
+            var index = manifestMember(storage, ordinal, "index", SegmentDerivedIndex.class);
+            var original = index.coverage().orElseThrow();
+            var metadata = new ProfileLedgerMetadataStore(fixture.zk, (AbstractZkLedgerManager) fixture.manager,
+                    ZooDefs.Ids.OPEN_ACL_UNSAFE, Duration.ofSeconds(5));
+            enablePublicCreate(nextSdk, fixture, registry, Duration.ofSeconds(5));
+            var writer = (ProfileLedgerHandle) sdk.createProfileLedger(request).get(10, TimeUnit.SECONDS);
+            var nextWriter = (ProfileLedgerHandle) nextSdk.createProfileLedger(nextRequest).get(10, TimeUnit.SECONDS);
+            try (var direct = ProfileNormalDataClient.connect(fixture.clientGroup, fixture.peerTls, address,
+                    "apache.bookkeeper.org", bookieId, manifest.incarnation().value(),
+                    2, 1060, Duration.ofSeconds(5)).get(5, TimeUnit.SECONDS)) {
+                // Entry 1 on this peer alone cannot extend the recovered prefix across the missing entry 0.
+                assertEquals(ProfileStatus.DurableResult.APPLIED,
+                        normalNeighborAdd(fixture, direct, request, tail, 1, bytes(71, 50)).durableResult());
+                awaitManifestPut(group.owner(0), index, tail, 1);
+                var stale = index.get(tail, 1).orElseThrow();
+                var old = stale.address();
+                writer.stopLocalWrites().get(5, TimeUnit.SECONDS);
+                var pool = publicProfilePeerPool(fixture, registry);
+                try {
+                    var peers = pool.acquire().completion().get(8, TimeUnit.SECONDS);
+                    try {
+                        var closed = new ProfileRecoveryCoordinator(fixture.reservations, metadata, fixture.cold)
+                                .recover(tail.ledgerId(), bytes(16, 83), sdk.getClientCtx(), fixture.descriptorBytes,
+                                        VALIDATOR, fixture.credential, peers.data(), peers.controls(), 6,
+                                        Duration.ofSeconds(25)).get(27, TimeUnit.SECONDS);
+                        assertEquals(ProfileRecoveryCoordinator.RecoveryStatus.RECOVERED_AND_CLOSED, closed.status());
+                        assertEquals(ProfileRecoveryCoordinator.PrefixReason.NORMAL_TAIL, closed.reason());
+                        assertEquals(-1, closed.prefixEntryId());
+                    } finally {
+                        peers.closeAsync().get(8, TimeUnit.SECONDS);
+                    }
+                } finally {
+                    pool.closeAsync().get(8, TimeUnit.SECONDS);
+                }
+                assertTrue(bookie.hasTerminalExclusion(tail, 1));
+                assertFalse(bookie.hasTerminalTombstone(tail));
+                awaitIdentityRotationCondition(() -> !group.owner(0).hasPendingCommands()
+                        && !group.owner(1).hasPendingCommands(), "Recovery tickets did not drain");
+                var freed = new CompletableFuture<IsolatedSegmentStorage.FreeResult>();
+                assertTrue(storage.reclaimAllocation(ordinal, UUID.randomUUID(), old.allocation(),
+                        new IsolatedSegmentStorage.FreeRequest((result, failure) -> {
+                            if (failure == null) {
+                                freed.complete(result);
+                            } else {
+                                freed.completeExceptionally(failure);
+                            }
+                        })));
+                assertEquals(IsolatedSegmentStorage.FreeStatus.APPLIED_DURABLE,
+                        freed.get(10, TimeUnit.SECONDS).status());
+                assertFalse(arena.hasAppliedGrant(old.fileIndex(), old.offset(), stale.batchLength(), old.shard(),
+                        old.streamGeneration().value(), old.allocation(), old.generation().value()));
+                assertEquals(stale, index.get(tail, 1).orElseThrow());
+                assertEquals(257, manifestHotCoordinates(storage, dead, tail).occupied());
+                assertManifestAddTemporarilyRefused(fixture, direct, nextRequest, payload);
+                var deletes = new ProfileDeleteCoordinator(fixture.reservations, metadata, fixture.cold);
+                assertEquals(dead, commitManifestColdDelete(deletes, sdk, dead.ledgerId()).ledger());
+                awaitIdentityRotationCondition(() -> bookie.hasTerminalTombstone(dead), "Missing G1 tombstone");
+                long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                var published = index.coverage();
+                while (published.isEmpty() && System.nanoTime() < end) {
+                    Thread.sleep(5);
+                    published = index.coverage();
+                }
+                awaitManifestRotationPolls(active);
+                var hot = manifestHotCoordinates(storage, dead, tail);
+                System.out.printf("UW_SUFFIX_CLEANUP freed=%d g1=%d occupied=%d tail=%s coverage=%s%n",
+                        old.allocation(), bookie.deleteAppliedCursor().sequence(), hot.occupied(),
+                        index.get(tail, 1).isPresent(), published);
+                assertTrue(index.get(dead, 0).isEmpty());
+                assertTrue("Cleanup retained an excluded suffix without a grant", index.get(tail, 1).isEmpty());
+                assertEquals(0, hot.occupied());
+                var coverage = published.orElseThrow();
+                assertEquals(original.publication() + 1, coverage.publication());
+                assertEquals(0, coverage.entries());
+                assertFalse(bookie.hasTerminalTombstone(tail));
+                assertRegisteredManifest(registry, bookieId, address, 4, session);
+                assertReadPayload(direct, neighbor, bytes(900, 7));
+                assertEquals(0, nextWriter.addEntry(payload));
+                awaitManifestPut(group.owner(0), index, next, 0);
+                var reused = index.get(next, 0).orElseThrow().address();
+                assertEquals(old.fileIndex(), reused.fileIndex());
+                assertEquals(old.offset(), reused.offset());
+                assertTrue(reused.generation().value() > old.generation().value());
+                assertReadPayload(direct, next, payload);
+                nextWriter.closeAsync().get(30, TimeUnit.SECONDS);
+            } finally {
+                writer.stopLocalWrites().get(10, TimeUnit.SECONDS);
+                nextWriter.stopLocalWrites().get(10, TimeUnit.SECONDS);
+            }
+        }
+        assertNull(registry.readPeer(bookieId).peer());
+        try (var cold = configuredManifestContinuation(fixture, layout, requirementsRoot, firstOpen.policy(),
+                recovery, address, 5)) {
+            assertEquals(address, cold.start());
+            assertNotEquals(session, manifestContinuationSession(cold));
+            var storage = manifestField(cold, "storage", ManifestSegmentStorage.class);
+            var index = manifestMember(storage, ordinal, "index", SegmentDerivedIndex.class);
+            assertTrue(index.get(tail, 1).isEmpty());
+            assertFalse(manifestField(storage, "bookie", SegmentBookieControlLog.class).hasTerminalTombstone(tail));
+            try (var direct = ProfileNormalDataClient.connect(fixture.clientGroup, fixture.peerTls, address,
+                    "apache.bookkeeper.org", bookieId, manifest.incarnation().value(),
+                    2, 1060, Duration.ofSeconds(5)).get(5, TimeUnit.SECONDS)) {
+                assertReadPayload(direct, neighbor, bytes(900, 7));
+                assertReadPayload(direct, next, payload);
+            }
         }
     }
 

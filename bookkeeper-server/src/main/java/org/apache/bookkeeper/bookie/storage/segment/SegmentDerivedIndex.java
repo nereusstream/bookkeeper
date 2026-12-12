@@ -608,7 +608,7 @@ final class SegmentDerivedIndex implements AutoCloseable {
                         || !Arrays.equals(boundedKey(cursor), key(location.context(), location.entryId()))) {
                     throw new IOException("Terminal cleanup encountered an invalid bounded index row");
                 }
-                if (authority.terminalAtCut(location.context())) {
+                if (authority.terminalAtCut(location.context(), location.entryId())) {
                     retired.delete(boundedKey(cursor));
                     if (++count == BATCH_ENTRIES) {
                         db.write(writes, retired);
