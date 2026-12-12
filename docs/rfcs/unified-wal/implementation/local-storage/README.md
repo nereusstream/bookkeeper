@@ -1528,7 +1528,7 @@ RocksDB 9.9.3 的共享 `SstFileManager` 不能在普通 flush 写出 SST 前保
 
 实际查询在 storage gate 和索引 monitor 之外进行。复用初次采样绑定的索引目录与 Arena 控制目录，分别核对身份，检查已存在的两个 coverage 槽是否仍在发布设备上。读取控制目录所在 FileStore 后，复核路径、槽位、原 owner、writer、Arena 及 Bookie 切点。每次仅比较一次发布设备的实际读数和编码页长 4,096 字节，即使覆盖旧槽也不抵扣。独立索引盘的空闲字节不能替代该页。这里不套用普通新写的使用率或控制轮转预算，也未保证 SST、元数据、写时复制或检查后的可分配空间。
 
-确认不足时返回可重试结果，原票据仍需实际终结。自动终态清理保留本次 G1 序号，自动清理和自动搬迁等待该 Arena 的发布设备在拒绝后开始的新鲜采样显示至少一页，再由原调度发起实际复查。显式请求仍查实际设备。查询或身份核验出错时保留异常。已开始索引修改后的失败沿用原处理。
+确认不足时返回可重试结果，原票据仍需实际终结。自动终态清理保留本次 Bookie 清理提示的重试资格，自动清理和自动搬迁等待该 Arena 的发布设备在拒绝后开始的新鲜采样显示至少一页，再由原调度发起实际复查。显式请求仍查实际设备。查询或身份核验出错时保留异常。已开始索引修改后的失败沿用原处理。
 
 前台按发布设备记录需要重新采样的时点。若首写核验确认不足，立即登记。若首查可用字节 U 足够，页文件已打开且完成编码，交给 `writeFully` 时标记本次可能的支出。仅通过首查、未交付页写入的操作不扣页。每次已发写的发布尝试在退出索引 monitor 后、恢复 worker 前比较一次 `U - 4096` 与 F。余量低于 F 才登记，较早开始的高值采样迟到也不能授权新坐标。写入、force、目录同步或回读失败时仍保留原异常与未知结果。该保守门槛不依赖实际写入字节数，后续搬迁或物理删除的最终结果也不撤销限制。控制轮转的有效拒绝条件与上述时序同时生效，后续采样仍须满足使用率和恢复低水位。
 
@@ -1603,15 +1603,23 @@ Bookie 场景在打开目标库时附加测试监听器，让真实自动 compac
 
 ### 已接续 manifest 的终态索引坐标回收
 
-正常 ADD 在组批前遇到 shard 的 occupied 上限时暂拒，并标记坐标压力。已发布的 adopted owner 在原维护节拍，根据已本地持久应用的 G1 DELETE 选择单个受压 Arena。临时 locator 数量、索引故障及普通资源暂忙不触发此清理。控制轮转优先，清理与 FREE 及轮转互斥。已有 DATA、相关读、native Put 和 owner 回调排空后，复用原执行票据和 Bookie 终态快照。按同一租约切点清理准确整账本 tombstone 和已排除的恢复后缀对应的 RocksDB 行，删除成功后才由原 shard owner 归还其 occupied 坐标。操作结果和全部票据实际归还后恢复准入。
+正常 ADD 在组批前遇到 shard 的 occupied 上限时暂拒，并标记坐标压力。已发布的 adopted owner 在原维护节拍，按受压 shard 的清理提示选择单个 Arena。临时 locator 数量、索引故障及普通资源暂忙不触发此清理。控制轮转优先，清理与 FREE 及轮转互斥。已有 DATA、相关读、native Put 和 owner 回调排空后，复用原执行票据和 Bookie 终态快照。按同一租约切点清理准确整账本 tombstone 和已排除的恢复后缀对应的 RocksDB 行，删除成功后才由原 shard owner 归还其 occupied 坐标。操作结果和全部票据实际归还后恢复准入。
 
-选择目标时允许共同 Bookie 上已有读写在途。与 Arena 控制轮转共用单个有期限的排空窗口，暂拒新冲突请求并让已经准入的请求和实际 I/O 自然返回。原 scheduler 在窗口内复查，不等待下次 G1 节拍。超时只恢复服务并保留该 G1 序号的后续资格，索引排空冷却至少持续一个轮询间隔。当前窗口与 owner 身份在同一个 gate 下校验并交接。原 IndexCheckpoint 在 gate 释放后才启动，已启动操作仍等结果和全部票据实际终结。
+Bookie 为每个逻辑 shard 保存一个本地控制序号，未触发时为 −1。首次成功应用恢复终态边界或终态 grant close 时，只更新该账本的 shard。新的 G1 DELETE 沿用全图提示范围，更新所有 shard。两者都取命令实际应用的本地 Bookie 序号，不与 G1 事件号比较。相同前缀重申、未 apply、普通 fence、失败的终态升级或其它控制写不会推进提示。重放从原控制记录重建，回退时清空先前候选的结果。原 CONTROL 容量和历史回放预算按配置的 shard 数计入这个数组。
 
-运行期 coverage 严格核对该索引实际拥有的每个 shard、原 stream 和每行坐标，并绑定当前 Arena 与共同 Bookie cut。单 Arena 继续要求全部 shard。native 删除失败时保留未处理的 occupied；热坐标已处理而 coverage 发布失败时，结果仍是未确认，已有派生行和坐标按原检查点语义处理。同一 Arena 在同一个已应用 G1 序号上不反复扫描。健康冷启仍以原 DATA 和控制记录重建派生状态。此路径处理坐标容量，物理 extent 的 FREE 由独立的现有维护流程决定。
+调度器只读取受压 shard 的提示，不遍历账本。交接 checkpoint 时复核最新提示，一次维护覆盖目标 Arena 的全部 shard，因此已尝试的序号按 Arena 保存。提示不产生 tombstone、G1 回执或 FREE 权，实际清理仍由原 Bookie 租约逐条判断。
+
+选择目标时允许共同 Bookie 上已有读写在途。与 Arena 控制轮转共用单个有期限的排空窗口，暂拒新冲突请求并让已经准入的请求和实际 I/O 自然返回。原 scheduler 在窗口内复查，不等待下次 G1 节拍。超时只恢复服务并保留本次清理提示的后续资格，索引排空冷却至少持续一个轮询间隔。当前窗口与 owner 身份在同一个 gate 下校验并交接。原 IndexCheckpoint 在 gate 释放后才启动，已启动操作仍等结果和全部票据实际终结。
+
+运行期 coverage 严格核对该索引实际拥有的每个 shard、原 stream 和每行坐标，并绑定当前 Arena 与共同 Bookie cut。单 Arena 继续要求全部 shard。native 删除失败时保留未处理的 occupied；热坐标已处理而 coverage 发布失败时，结果仍是未确认，已有派生行和坐标按原检查点语义处理。同一 Arena 在同一提示上收到 PERSISTED 或 UNKNOWN 后不反复扫描。暂忙和首写前的确定性页空间不足不消耗本次机会。健康冷启仍以原 DATA 和控制记录重建派生状态。此路径处理坐标容量，物理 extent 的 FREE 由独立的现有维护流程决定。
 
 真实三 Arena 夹具将目标 shard 填至 257 个坐标，尚有原 grant 尾部可写。在持有实际 native Put 的 monitor 时，正常 ADD 暂拒且 DATA 和控制 cut 不变。父版 Put 排空后仍保留全部 257 个坐标。新路径等待 Put 返回，清理已删除 ledger 的 256 个坐标，保留同一 Arena 的活 ledger 和未选中 Arena 的 coverage。公开 SDK 使用同一 grant 写入新 ledger，新旧活数据在健康冷启后从目标读回。
 
 用例在 Arena cut 18、Bookie cut 30 上发布一行 runtime coverage，验证缺失、重复及外来 shard cut 均拒绝且零写。最终 macOS APFS/JNI 同一 reactor 通过 2 项真实 socket 和 6 项原终态清理回归，零失败、错误、跳过及重试，Spotless 与 Checkstyle 通过。源码与回执位于 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-index-cleanup-parent-fdd8cd63`。
+
+**没有新 G1 删除时的清理。** 保留 44 的 256 行、邻居 45 和 50/1 的当前 grant。恢复关闭至 P 为 −1 后，52/0 因占用 257/257 在组批前暂拒。父版 `971f128779` 的原调度器在观察窗口内又完成 86 个任务，50/1 仍在。修复后，期间不发 DELETE、FREE、手动 checkpoint 或新业务请求，自动清理只归还 50/1 的坐标。DATA 摘要、Arena/Bookie 切点 18/31、注册及空 G1 游标均保持不变。coverage 第 2 页覆盖 256 行，stream 仍到 257。原 SDK 随后在同一 grant、同一代的下一偏移追加 52/0，目标读回成功。正常关闭并重开后读回 44 的首尾、45 和 52，50/1 仍被排除。调度器任务数包含其它工作，不代表清理次数或时延上界。
+
+窄测试验证两种终态来源、相同 P 重申、轮转与丢失最新镜像后的回退。首次前缀只推进所属 shard，后续 G1 事件号即使从 1 开始，也能以更新的本地 Bookie 序号触发清理。前缀不改变 G1 游标。原 FREE 与 G1 联合用例只在控制先后顺序时暂停自动维护，等 44 的 G1 已生效后恢复，确保同一租约仍覆盖两者。用例与回执见 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-auto-terminal-suffix-parent-971f1287`。
 
 **恢复后缀与整账本删除共用一次清理。** 在 `0ee33d2e34` 的真实自动维护路径，目标只写入 50/1，恢复因缺 50/0 正常关闭至 P 为 −1。allocation 3 完成 FREE 后，目标库仍有 257 个坐标。仅为 44 写入 G1 删除序号 1。父版删除 44 的 256 行后仍保留 50/1，owner cut 校验在 flush 前失败。修复后，同一用例在 Arena/Bookie 切点 19/32 删除全部 257 行，原 worker 的 occupied 归零，等待式 flush 后发布 coverage 2，保留 stream 到 257。50 始终没有整账本 tombstone。原注册上的 SDK 将 52/0 写入同一文件、同一偏移的更高代 grant。健康关闭、冷重开后 50/1 仍不在索引中，目标读回 52/0 和邻居 45。
 

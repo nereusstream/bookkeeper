@@ -665,7 +665,7 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
         SegmentArenaControlDriver allocator;
         ArenaRotationBlock rotationBlock;
         IndexPageRefusal indexPageRefusal;
-        long indexCleanupAttemptedThrough;
+        long indexCleanupAttemptedThrough = -1;
 
         Member(IsolatedSegmentConfig config, SegmentFileHeader identity, List<Path> locks) {
             this.config = config;
@@ -2959,7 +2959,8 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
         return SegmentControlCapacity.sum(manifestSwitchControlBytes(manifest),
                 ZKProfileReservationStore.manifestAdmissionControlBytes(),
                 SegmentManifestAccessObservation.observationControlBytes(),
-                SegmentBookieControlLog.originalCutWorkingBytes(controlLogBytes, pendingEntries));
+                SegmentBookieControlLog.originalCutWorkingBytes(controlLogBytes, pendingEntries,
+                        manifest.shardArenas().size()));
     }
 
     /** Explicit offline maintenance of the common Bookie on the same healthy continuation graph. */
@@ -3598,15 +3599,15 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
     }
 
     private MaintenanceDrain selectIndexCleanupDrain(Duration timeout) {
-        var deleted = bookie.deleteAppliedCursor();
-        if (deleted == null || bookie.rotationRequired() || System.nanoTime() - automaticIndexRetryAt < 0) {
+        if (bookie.rotationRequired() || System.nanoTime() - automaticIndexRetryAt < 0) {
             return null;
         }
         for (int shard = 0; shard < hot.length; shard++) {
             var member = members.get(manifest.arenaForShard(shard));
-            if (hot[shard].coordinatePressure() && member.indexCleanupAttemptedThrough < deleted.sequence()
+            if (hot[shard].coordinatePressure()
+                    && member.indexCleanupAttemptedThrough < bookie.indexCleanupThrough(shard)
                     && !member.arena.rotationRequired() && canRetryIndexPage(member)) {
-                return new MaintenanceDrain(member, deleted.sequence(), null, timeout);
+                return new MaintenanceDrain(member, shard, null, timeout);
             }
         }
         return null;
@@ -3614,10 +3615,9 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
 
     private ManifestIndexCleanup tryStartIndexCleanup(MaintenanceDrain drain) {
         var member = drain.target;
-        var deleted = bookie.deleteAppliedCursor();
-        if (bookie.rotationRequired() || member.arena.rotationRequired() || deleted == null
-                || deleted.sequence() < drain.deleteThrough
-                || member.indexCleanupAttemptedThrough >= drain.deleteThrough) {
+        long through = bookie.indexCleanupThrough(drain.cleanupShard);
+        if (bookie.rotationRequired() || member.arena.rotationRequired()
+                || member.indexCleanupAttemptedThrough >= through) {
             clearMaintenanceDrain();
             return null;
         }
@@ -3636,7 +3636,7 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
         if (System.nanoTime() - drain.deadline >= 0) {
             return null;
         }
-        indexCleanup = new ManifestIndexCleanup(member, drain.deleteThrough);
+        indexCleanup = new ManifestIndexCleanup(member, through);
         clearMaintenanceDrain();
         return indexCleanup;
     }
@@ -3662,7 +3662,7 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
                 if (result.status() != IsolatedSegmentStorage.IndexCheckpointStatus.TRANSIENT_UNAVAILABLE) {
                     member.indexCleanupAttemptedThrough = through;
                     if (result.status() == IsolatedSegmentStorage.IndexCheckpointStatus.UNKNOWN) {
-                        LOG.warn("Unconfirmed terminal index cleanup for Arena {} at G1 sequence {}",
+                        LOG.warn("Unconfirmed terminal index cleanup for Arena {} at Bookie sequence {}",
                                 member.identity.arenaId(), through, failure);
                     }
                 }
@@ -4045,7 +4045,7 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
 
     private static final class MaintenanceDrain {
         final Member target;
-        final long deleteThrough;
+        final int cleanupShard;
         final FreeCandidate freeCandidate;
         final long deadline;
         final long recheckNanos;
@@ -4053,14 +4053,14 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
         CompactionCandidate compactionCandidate;
         ScheduledFuture<?> alarm;
 
-        MaintenanceDrain(Member target, long deleteThrough, FreeCandidate freeCandidate, Duration timeout) {
-            this(target, deleteThrough, freeCandidate, timeout, false);
+        MaintenanceDrain(Member target, int cleanupShard, FreeCandidate freeCandidate, Duration timeout) {
+            this(target, cleanupShard, freeCandidate, timeout, false);
         }
 
-        MaintenanceDrain(Member target, long deleteThrough, FreeCandidate freeCandidate, Duration timeout,
+        MaintenanceDrain(Member target, int cleanupShard, FreeCandidate freeCandidate, Duration timeout,
                 boolean explicitCompaction) {
             this.target = target;
-            this.deleteThrough = deleteThrough;
+            this.cleanupShard = cleanupShard;
             this.freeCandidate = freeCandidate;
             this.explicitCompaction = explicitCompaction;
             deadline = SegmentClosedReconstruction.manifestClosedDeadline(timeout);
@@ -4069,7 +4069,7 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
         }
 
         boolean cleansIndex() {
-            return deleteThrough >= 0;
+            return cleanupShard >= 0;
         }
 
         boolean rotatesArena() {

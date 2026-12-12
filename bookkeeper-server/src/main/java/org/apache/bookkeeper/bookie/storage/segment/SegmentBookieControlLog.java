@@ -670,17 +670,6 @@ final class SegmentBookieControlLog implements AutoCloseable {
             descriptor = command.descriptor;
             credential = command.credential;
         }
-
-        private void applyTerminalPrefix(long prefix, long sequence) {
-            // Confirming the same P must not move it beyond an outstanding cleanup lease's cut.
-            if (terminalPrefix == null) {
-                terminalPrefix = prefix;
-                terminalPrefixSequence = sequence;
-            }
-            pendingTerminalPrefix = null;
-            active = false;
-            fenced = true;
-        }
     }
 
     private final IsolatedSegmentConfig config;
@@ -703,6 +692,7 @@ final class SegmentBookieControlLog implements AutoCloseable {
     private Map<Long, RouteChange> classicRoutes = new HashMap<>();
     private RouteChange bootstrapComplete;
     private ProfileControlRequest.DeleteBinding deleteApplied;
+    private final long[] indexCleanupThrough;
     private ProfileDeleteHandoff.Plan deleteHandoff;
     private ProfileDeleteHandoff.Effective deleteEffective;
     private Map<UUID, ProfileDeleteHandoff.Plan> handoffOperations = new HashMap<>();
@@ -823,6 +813,8 @@ final class SegmentBookieControlLog implements AutoCloseable {
         this.writerLock = writerLock;
         this.routeBinding = routeBinding;
         this.inspectionOnly = inspectionOnly;
+        indexCleanupThrough = new long[config.logicalShards()];
+        Arrays.fill(indexCleanupThrough, -1);
     }
 
     record ObservedRecoveryGrant(ProfileControlScope scope, String intentId, long intentGeneration,
@@ -876,9 +868,9 @@ final class SegmentBookieControlLog implements AutoCloseable {
         }
     }
 
-    static long originalCutWorkingBytes(long logBytes, int pendingEntries) throws IOException {
+    static long originalCutWorkingBytes(long logBytes, int pendingEntries, int shards) throws IOException {
         // Current verification plus historical replay, encoded proof and independent image readback.
-        long replay = controlCapacity(SegmentControlCapacity.Layout.hotSpot(), logBytes, pendingEntries);
+        long replay = controlCapacity(SegmentControlCapacity.Layout.hotSpot(), logBytes, pendingEntries, shards);
         return SegmentControlCapacity.sum(replay, replay, SegmentControlCapacity.times(8, logBytes));
     }
 
@@ -1184,7 +1176,7 @@ final class SegmentBookieControlLog implements AutoCloseable {
     }
 
     /** Typed history/index and temporary-state envelope, independently of the retained wire byte count. */
-    static long controlCapacity(SegmentControlCapacity.Layout layout, long logBytes, int pendingEntries) {
+    static long controlCapacity(SegmentControlCapacity.Layout layout, long logBytes, int pendingEntries, int shards) {
         long scope = SegmentControlCapacity.sum(layout.object(Command.class), layout.object(StoredScope.class),
                 layout.context(), layout.object(UUID.class), layout.bytes(32),
                 layout.string(ProfileControlScope.MAX_AUTHORITY_DOMAIN_BYTES), layout.object(ProfileExactRange.class));
@@ -1263,7 +1255,7 @@ final class SegmentBookieControlLog implements AutoCloseable {
                         layout.object(SegmentControlCheckpoint.Operation.class),
                         SegmentControlCapacity.times(2, layout.buffer()), layout.bytes(0))),
                 layout.snapshot(rawCount, 0));
-        long fixed = SegmentControlCapacity.sum(layout.object(SegmentBookieControlLog.class),
+        long fixed = SegmentControlCapacity.sum(layout.object(SegmentBookieControlLog.class), layout.longs(shards),
                 SegmentControlCapacity.times(11, layout.hashMap()), layout.hashSet(),
                 layout.object(RouteBinding.class), layout.object(UUID.class),
                 layout.object(ManifestIdentity.class), layout.bytes(32),
@@ -3234,6 +3226,18 @@ final class SegmentBookieControlLog implements AutoCloseable {
                 authority.state() == CommittedProfileAuthority.State.RECOVERY_TERMINAL_CLOSE_AUTHORIZED);
     }
 
+    private void applyTerminalPrefix(LedgerState state, long prefix, long sequence) {
+        // Confirming the same P must neither move its lease cut nor retry an already attempted cleanup.
+        if (state.terminalPrefix == null) {
+            state.terminalPrefix = prefix;
+            state.terminalPrefixSequence = sequence;
+            indexCleanupThrough[SegmentOwnerLoop.shardFor(state.context.ledgerId(), config.logicalShards())] = sequence;
+        }
+        state.pendingTerminalPrefix = null;
+        state.active = false;
+        state.fenced = true;
+    }
+
     private Status apply(Command command, long sequence) {
         UUID operationId = command.operationId();
         LedgerState state = command.scope == null ? null : ledgers.get(command.scope.ledgerId());
@@ -3319,7 +3323,7 @@ final class SegmentBookieControlLog implements AutoCloseable {
                         || state.recoveryGrants.values().stream().anyMatch(active -> active.inFlight != 0)) {
                     throw new IllegalStateException("Terminal boundary cannot cross unresolved DATA");
                 }
-                state.applyTerminalPrefix(command.terminal.prefixEntryId(), sequence);
+                applyTerminalPrefix(state, command.terminal.prefixEntryId(), sequence);
                 status = Status.APPLIED_DURABLE;
             }
         } else if (isRecoveryClose(command.type)) {
@@ -3341,7 +3345,7 @@ final class SegmentBookieControlLog implements AutoCloseable {
                             || state.terminalPrefix != null && state.terminalPrefix != prefix) {
                         throw new IllegalStateException("Terminal close cannot cross normal I/O or another prefix");
                     }
-                    state.applyTerminalPrefix(prefix, sequence);
+                    applyTerminalPrefix(state, prefix, sequence);
                 }
                 status = Status.APPLIED_DURABLE;
             }
@@ -3363,6 +3367,8 @@ final class SegmentBookieControlLog implements AutoCloseable {
         }
         if (command.deletion != null && (status == Status.APPLIED_DURABLE || status == Status.ALREADY_DURABLE)) {
             deleteApplied = command.deletion;
+            // Preserve the existing global G1 trigger, using the local Bookie sequence for both sources.
+            Arrays.fill(indexCleanupThrough, sequence);
         }
         if (prior != null && status != Status.APPLIED_DURABLE) {
             // A failed terminal upgrade changes live retries but must preserve the first checkpoint outcome.
@@ -3649,6 +3655,11 @@ final class SegmentBookieControlLog implements AutoCloseable {
 
     synchronized ProfileControlRequest.DeleteBinding deleteAppliedCursor() {
         return deleteApplied;
+    }
+
+    /** Scheduling hint only. Terminal authority still requires the cleanup lease's captured cut. */
+    synchronized long indexCleanupThrough(int shard) {
+        return indexCleanupThrough[shard];
     }
 
     private void verifyDeleteSequence(Command command) throws DeleteSequenceException {
@@ -3993,6 +4004,7 @@ final class SegmentBookieControlLog implements AutoCloseable {
         classicRoutes.clear();
         bootstrapComplete = null;
         deleteApplied = null;
+        Arrays.fill(indexCleanupThrough, -1);
         deleteHandoff = null;
         deleteEffective = null;
         handoffOperations.clear();

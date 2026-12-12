@@ -2373,6 +2373,7 @@ public class SegmentBookieControlLogTest {
     @Test
     public void terminalCloseUpgradesGrantCloseAndPersistsReadLimitAcrossCheckpointAndReplay() throws Exception {
         for (boolean checkpoint : List.of(false, true)) {
+            long through;
             var config = new IsolatedSegmentConfig(temporary.getRoot().toPath().resolve("bookie-" + checkpoint),
                     1, 4, 1, 4L * 1024 * 1024, 4096, 1024, 16, "FILE_CHANNEL", "OFF", "SYSTEM", "PARK");
             var identity = identity();
@@ -2397,8 +2398,12 @@ public class SegmentBookieControlLogTest {
                 assertNull(cut.immediate());
                 assertFalse(log.canCompleteRead(late, 9));
                 log.writeRecoveryCloseDurably(cut.write());
+                assertEquals(-1, log.indexCleanupThrough(0));
                 assertEquals(SegmentBookieControlLog.RecoveryCloseStatus.APPLIED_DURABLE,
                         log.applyRecoveryCloseDurable(cut.write()));
+                through = log.appliedThrough();
+                assertEquals(through, log.indexCleanupThrough(0));
+                assertEquals(-1, log.indexCleanupThrough(1));
                 assertFalse(log.networkReadable(context(), 9));
                 assertTrue(log.networkReadable(context(), 4));
                 assertFalse(log.locallyReadableCoordinate(context(), 9));
@@ -2421,6 +2426,7 @@ public class SegmentBookieControlLogTest {
                 assertFalse(replay.normalAdmission(context(), filled(20, (byte) 6)));
                 assertEquals(SegmentBookieControlLog.RecoveryCloseStatus.ALREADY_DURABLE,
                         replay.submitRecoveryClose(terminalClose(3, 2)));
+                assertEquals(through, replay.indexCleanupThrough(0));
                 try (var cut = replay.protectTerminalCleanup(config, identity)) {
                     assertFalse(cut.terminalAtCut(context(), 4));
                     assertTrue(cut.terminalAtCut(context(), 5));
@@ -2726,6 +2732,51 @@ public class SegmentBookieControlLogTest {
             assertEquals(SegmentBookieControlLog.FenceStatus.APPLIED_DURABLE,
                     log.submitFence(fence(3, (byte) 5)).status());
             assertEquals(9, log.explicitLac(context()).orElseThrow().lac());
+        }
+    }
+
+    @Test
+    public void indexCleanupProgressSurvivesFallbackAndAdvancesOnAnIndependentDelete() throws Exception {
+        var config = config();
+        SegmentControlRotation.Root root;
+        long through;
+        try (var ignored = IsolatedSegmentFiles.create(config, identity());
+                var log = SegmentBookieControlLog.open(config, identity(), 32768, key((byte) 3), VALIDATOR)) {
+            log.submitBatch(List.of(install(1, (byte) 5), activate(2)));
+            assertEquals(SegmentBookieControlLog.FenceStatus.APPLIED_DURABLE,
+                    log.submitFence(fence(3, (byte) 5)).status());
+            var boundary = log.prepareTerminalClose(terminalBoundary(20, -1, 0));
+            log.writeRecoveryCloseDurably(boundary.write());
+            assertEquals(-1, log.indexCleanupThrough(0));
+            assertEquals(SegmentBookieControlLog.RecoveryCloseStatus.APPLIED_DURABLE,
+                    log.applyRecoveryCloseDurable(boundary.write()));
+            through = log.appliedThrough();
+            assertEquals(through, log.indexCleanupThrough(0));
+            assertEquals(-1, log.indexCleanupThrough(1));
+            var repeated = log.prepareTerminalClose(terminalBoundary(21, -1, 0));
+            log.writeRecoveryCloseDurably(repeated.write());
+            assertEquals(SegmentBookieControlLog.RecoveryCloseStatus.APPLIED_DURABLE,
+                    log.applyRecoveryCloseDurable(repeated.write()));
+            root = log.rotate();
+            assertTrue(log.appliedThrough() > through);
+            assertEquals(through, log.indexCleanupThrough(0));
+        }
+        Files.delete(SegmentControlCheckpoint.path(config, SegmentControlFormat.Owner.BOOKIE, root.second().slot()));
+        try (var log = SegmentBookieControlLog.open(config, identity(), 32768, key((byte) 3), VALIDATOR)) {
+            assertNull(log.deleteAppliedCursor());
+            assertEquals(through, log.indexCleanupThrough(0));
+            assertEquals(-1, log.indexCleanupThrough(1));
+            var first = delivery(45, 22, 1, (byte) 8);
+            assertEquals(SegmentBookieControlLog.Status.APPLIED_DURABLE,
+                    log.submitBatch(List.of(first)).get(0).status());
+            long deleted = log.appliedThrough();
+            assertTrue(deleted > through);
+            assertEquals(1, log.deleteAppliedCursor().sequence());
+            assertEquals(deleted, log.indexCleanupThrough(0));
+            assertEquals(deleted, log.indexCleanupThrough(1));
+            assertEquals(SegmentBookieControlLog.Status.ALREADY_DURABLE,
+                    log.submitBatch(List.of(first)).get(0).status());
+            assertEquals(deleted, log.indexCleanupThrough(1));
         }
     }
 
@@ -11827,6 +11878,7 @@ public class SegmentBookieControlLogTest {
                 log.submitBatch(List.of(tombstone(44, 5)));
                 assertEquals(SegmentBookieControlLog.RecoveryCloseStatus.CONDITION_FAILED,
                         log.submitRecoveryClose(terminal));
+                assertEquals(-1, log.indexCleanupThrough(0));
                 assertEquals(5, log.appliedThrough());
                 assertEquals(SegmentBookieControlLog.RecoveryCloseStatus.CONDITION_FAILED,
                         log.prepareRecoveryClose(terminal).immediate());

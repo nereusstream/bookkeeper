@@ -52,7 +52,8 @@ final class SegmentControlCapacity {
             throw new IOException("Invalid storage CONTROL capacity geometry");
         }
         try {
-            return sum(bookieAndCodec(layout, logBytes, pending), arena(layout, logBytes, pending, files, shards));
+            return sum(bookieAndCodec(layout, logBytes, pending, shards),
+                    arena(layout, logBytes, pending, files, shards));
         } catch (ArithmeticException | IllegalArgumentException unsupported) {
             throw new IOException("Storage CONTROL capacity cannot be represented by the supported heap model",
                     unsupported);
@@ -63,7 +64,7 @@ final class SegmentControlCapacity {
             throws IOException {
         var layout = Layout.hotSpot();
         try {
-            long bytes = bookieAndCodec(layout, logBytes, runtime.maxPendingEntries());
+            long bytes = bookieAndCodec(layout, logBytes, runtime.maxPendingEntries(), runtime.logicalShards());
             for (var member : manifest.arenas()) {
                 bytes = sum(bytes, arena(layout, logBytes, runtime.maxPendingEntries(), member.dataFiles(),
                         runtime.logicalShards()));
@@ -74,11 +75,11 @@ final class SegmentControlCapacity {
         }
     }
 
-    private static long bookieAndCodec(Layout layout, long logBytes, int pending) {
+    private static long bookieAndCodec(Layout layout, long logBytes, int pending, int shards) {
         return sum(SegmentControlCheckpoint.WORKING_SET_BYTES,
                 // The existing codec amount counts backing contents. Include their headers and views too.
                 times(8, layout.bytes(0)), times(16, layout.buffer()),
-                SegmentBookieControlLog.controlCapacity(layout, logBytes, pending),
+                SegmentBookieControlLog.controlCapacity(layout, logBytes, pending, shards),
                 layout.object(SegmentBookieControlDriver.class),
                 layout.object(java.util.concurrent.atomic.AtomicBoolean.class),
                 layout.object(SegmentOwnerLoop.Ticket.class),
