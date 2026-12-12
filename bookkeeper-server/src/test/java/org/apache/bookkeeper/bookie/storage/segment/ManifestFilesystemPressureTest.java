@@ -25,6 +25,7 @@ import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
 import java.io.IOException;
+import java.nio.file.Files;
 import java.time.Duration;
 import java.util.List;
 import java.util.Set;
@@ -52,6 +53,44 @@ public class ManifestFilesystemPressureTest {
         assertEquals(pressured, ManifestFilesystemPressure.Band.observe(.93f, .95f, .90f, .85f, pressured));
         assertEquals(pressured, ManifestFilesystemPressure.Band.observe(.90f, .95f, .90f, .85f, pressured));
         assertEquals(warning, ManifestFilesystemPressure.Band.observe(.89f, .95f, .90f, .85f, pressured));
+    }
+
+    @Test
+    public void sharedDeviceNeedsEveryLiveRotationToFitIndividually() throws Exception {
+        var root = temporary.newFolder().toPath().toRealPath();
+        var path = ManifestFilesystemPressure.BoundPath.bind(root, true);
+        long device = path.identity().device();
+        long total = Files.getFileStore(root).getTotalSpace();
+        var scheduler = Executors.newSingleThreadScheduledExecutor();
+        var pressure = new ManifestFilesystemPressure(() -> new ManifestFilesystemPressure.Scope(
+                List.of(path), List.of(), List.of(Set.of(device))),
+                new DiskChecker(.95f, .85f), .90f, 100, Duration.ofSeconds(5), scheduler, Runnable::run);
+        try {
+            pressure.useSpaceReaderForTest(store -> total / 2);
+            pressure.initial(System.nanoTime() + TimeUnit.SECONDS.toNanos(5)).get();
+            assertTrue(pressure.admits(0));
+            var larger = new ManifestFilesystemPressure.RotationMinimum(device, total / 2, System.nanoTime());
+            var smaller = new ManifestFilesystemPressure.RotationMinimum(device, total / 4, System.nanoTime());
+            pressure.setRotationMinimums(List.of(larger, smaller));
+            assertFalse(pressure.admits(0));
+            pressure.initial(System.nanoTime() + TimeUnit.SECONDS.toNanos(5)).get();
+            assertTrue(pressure.admits(0));
+            pressure.useSpaceReaderForTest(store -> total / 2 - 1);
+            pressure.initial(System.nanoTime() + TimeUnit.SECONDS.toNanos(5)).get();
+            assertFalse(pressure.admits(0));
+            pressure.setRotationMinimums(List.of(smaller));
+            assertTrue(pressure.admits(0));
+            pressure.useSpaceReaderForTest(store -> total / 100);
+            pressure.initial(System.nanoTime() + TimeUnit.SECONDS.toNanos(5)).get();
+            pressure.setRotationMinimums(List.of());
+            assertFalse(pressure.admits(0));
+            pressure.useSpaceReaderForTest(store -> total / 12);
+            pressure.initial(System.nanoTime() + TimeUnit.SECONDS.toNanos(5)).get();
+            assertFalse(pressure.admits(0));
+        } finally {
+            pressure.stop();
+            scheduler.shutdown();
+        }
     }
 
     @Test

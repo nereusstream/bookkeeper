@@ -24,6 +24,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -41,7 +42,7 @@ import org.apache.bookkeeper.util.DiskChecker;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-/** One sampled, ratio-only foreground DATA gate for an adopted manifest service. */
+/** Sampled foreground DATA gate for an adopted manifest service. */
 final class ManifestFilesystemPressure {
     private static final Logger LOG = LoggerFactory.getLogger(ManifestFilesystemPressure.class);
 
@@ -125,6 +126,17 @@ final class ManifestFilesystemPressure {
         Scope read() throws IOException;
     }
 
+    record RotationMinimum(long device, long plannedBytes, long refusedAt) {
+        RotationMinimum(SegmentControlRotation.SpaceRefusal refusal) {
+            this(refusal.device, refusal.plannedBytes, refusal.refusedAt);
+        }
+
+        boolean met(Map<Long, DeviceSpace> usage, long started) {
+            var space = usage.get(device);
+            return started - refusedAt > 0 && space != null && space.usable() >= plannedBytes;
+        }
+    }
+
     private record Observation(boolean[] admits, Map<Long, DeviceSpace> usage, long started, long expires) { }
 
     enum Band {
@@ -151,6 +163,7 @@ final class ManifestFilesystemPressure {
 
     private Scope scope;
     private Map<Long, Band> bands = Map.of();
+    private List<RotationMinimum> rotationMinimums = List.of();
     private volatile Observation observation;
     private CompletableFuture<Void> flight = CompletableFuture.completedFuture(null);
     private CompletableFuture<Void> terminal = flight;
@@ -180,11 +193,37 @@ final class ManifestFilesystemPressure {
 
     boolean hasUsableBytesAfter(long device, long minimum, long after) {
         var sampled = observation;
-        if (sampled == null || sampled.started() - after <= 0 || sampled.expires() - System.nanoTime() <= 0) {
-            return false;
+        return sampled != null && sampled.expires() - System.nanoTime() > 0
+                && new RotationMinimum(device, minimum, after).met(sampled.usage(), sampled.started());
+    }
+
+    /** Serialize with sample publication, never with filesystem I/O. Reusing a sample cannot extend its lifetime. */
+    synchronized void setRotationMinimums(List<RotationMinimum> minimums) {
+        rotationMinimums = List.copyOf(minimums);
+        var sampled = observation;
+        if (sampled != null) {
+            publish(sampled.usage(), sampled.started(), sampled.expires());
         }
-        var space = sampled.usage().get(device);
-        return space != null && space.usable() >= minimum;
+    }
+
+    private void publish(Map<Long, DeviceSpace> usage, long started, long expires) {
+        // Rotations are single-flight. Each live cut must fit individually on its device.
+        var ready = new HashSet<Long>();
+        bands.forEach((device, band) -> {
+            if (band != Band.PRESSURED) {
+                ready.add(device);
+            }
+        });
+        for (var minimum : rotationMinimums) {
+            if (!minimum.met(usage, started)) {
+                ready.remove(minimum.device());
+            }
+        }
+        var admits = new boolean[scope.shardDevices().size()];
+        for (int shard = 0; shard < admits.length; shard++) {
+            admits[shard] = ready.containsAll(scope.shardDevices().get(shard));
+        }
+        observation = new Observation(admits, usage, started, expires);
     }
 
     long usableBytes(FileStore store) throws IOException {
@@ -253,11 +292,6 @@ final class ManifestFilesystemPressure {
             var next = new HashMap<Long, Band>();
             usage.forEach((device, space) -> next.put(device,
                     Band.observe(space.used(), hard, low, warn, previous.getOrDefault(device, Band.NORMAL))));
-            var admits = new boolean[selected.shardDevices().size()];
-            for (int shard = 0; shard < admits.length; shard++) {
-                admits[shard] = selected.shardDevices().get(shard).stream()
-                        .allMatch(device -> next.containsKey(device) && next.get(device) != Band.PRESSURED);
-            }
             synchronized (this) {
                 long now = System.nanoTime();
                 if (retired || deadline - now <= 0) {
@@ -265,7 +299,7 @@ final class ManifestFilesystemPressure {
                 }
                 scope = selected;
                 bands = next;
-                observation = new Observation(admits, Map.copyOf(usage), started, now + freshness);
+                publish(Map.copyOf(usage), started, now + freshness);
             }
             next.forEach((device, band) -> {
                 if (band != previous.getOrDefault(device, Band.NORMAL)) {

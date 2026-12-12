@@ -3601,9 +3601,12 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
     }
 
     private boolean canAutomaticallyRotateBookie() {
+        if (bookieRotationBlock != null && !bookieRotationBlock.cut().equals(bookie.rotationCut())) {
+            bookieRotationBlock = null;
+            publishRotationMinimums(ownedListener);
+        }
         return bookie.retainedManifestCut() != null && bookie.rotationRequired()
-                && (bookieRotationBlock == null || !bookieRotationBlock.cut().equals(bookie.rotationCut())
-                    || rotationSpaceRecovered(bookieRotationBlock.failure()));
+                && (bookieRotationBlock == null || rotationSpaceRecovered(bookieRotationBlock.failure()));
     }
 
     private boolean rotationSpaceRecovered(IOException failure) {
@@ -4000,9 +4003,12 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
             return null;
         }
         for (var member : members) {
+            if (member.rotationBlock != null && !member.rotationBlock.cut().equals(member.arena.rotationCut())) {
+                member.rotationBlock = null;
+                publishRotationMinimums(ownedListener);
+            }
             if (!member.arena.recoveredManifestImage() || !member.arena.rotationRequired()
-                    || member.rotationBlock != null && member.rotationBlock.cut().equals(member.arena.rotationCut())
-                        && !rotationSpaceRecovered(member.rotationBlock.failure())) {
+                    || member.rotationBlock != null && !rotationSpaceRecovered(member.rotationBlock.failure())) {
                 continue;
             }
             return new MaintenanceDrain(member, -1, null, timeout);
@@ -4050,6 +4056,22 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
     private record BookieRotationBlock(SegmentBookieControlLog.RotationCut cut, IOException failure) { }
 
     private record ArenaRotationBlock(SegmentArenaControlLog.RotationCut cut, IOException failure) { }
+
+    /** Under gate, replace the full set so a smaller refusal cannot displace a different owner's cut. */
+    private void publishRotationMinimums(OwnedListener owner) {
+        var minimums = new ArrayList<ManifestFilesystemPressure.RotationMinimum>();
+        if (bookieRotationBlock != null
+                && bookieRotationBlock.failure() instanceof SegmentControlRotation.SpaceRefusal space) {
+            minimums.add(new ManifestFilesystemPressure.RotationMinimum(space));
+        }
+        for (var member : members) {
+            if (member.rotationBlock != null
+                    && member.rotationBlock.failure() instanceof SegmentControlRotation.SpaceRefusal space) {
+                minimums.add(new ManifestFilesystemPressure.RotationMinimum(space));
+            }
+        }
+        owner.service.setRotationMinimums(minimums);
+    }
 
     IOException bookieRotationCapacityFailure() {
         synchronized (gate) {
@@ -4402,6 +4424,9 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
                     target.rotationBlock = new ArenaRotationBlock(target.arena.rotationCut(), (IOException) failure);
                 } else if (target != null && root != null && failure == null) {
                     target.rotationBlock = null;
+                }
+                if (!retire && !abandoned) {
+                    publishRotationMinimums(owner);
                 }
                 releaseReservations();
                 if (failure == null) {

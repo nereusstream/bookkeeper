@@ -277,7 +277,7 @@ DATA durable → hot locator → local result
 
 [共享 Bookie 双槽轮转的同盘测量](local-storage/README.md#共享文件系统压力下的-bookie-双槽轮转空间)已在前台比例暂拒期间验证一次真实 schema 3 在线切代。旧活动代回收以前，两槽和新旧 journal 并存时，同盘可用空间在采样中少了 12,288 字节。该测试记录单次轮转的文件占用及独立的 codec 逻辑上界。并发维护的文件系统字节预算仍需验证。
 
-共同 Bookie 的 schema 3 与[指定 Arena 的 schema 4 在线轮转](local-storage/README.md#已接续-arena-的在线显式轮转)均在首写前检查各自控制设备的 FileStore 可用字节是否覆盖本次编码计划。可用量不足时保留原根和注册，自动重试等该设备的新采样达到计划值。全图并发维护的实际空间预留仍待完成。
+共同 Bookie 的 schema 3 与[指定 Arena 的 schema 4 在线轮转](local-storage/README.md#已接续-arena-的在线显式轮转)均在首写前检查各自控制设备的 FileStore 可用字节是否覆盖本次编码计划。确定不足时保留原根和注册，在轮转退出前[暂拒依赖该设备的普通新 DATA 坐标](local-storage/README.md#在线轮转空间不足时的同盘新写入)。自动重试要求该设备在拒绝后开始的新采样达到本次计划。普通新写还须满足同设备其余有效计划和原使用率恢复门限。全图并发维护的实际空间预留仍待完成。
 
 [同盘索引维护与控制轮转](local-storage/README.md#同盘索引维护与控制轮转)的基线测量中，索引检查点结束后，RocksDB 后台 compaction 持续到轮转第一槽写入前。该次新旧 SST 并存时目标库共分配 40,960 字节。未测到控制空间检查之后的额外 SST 分配，未给出并发预留上界。
 
