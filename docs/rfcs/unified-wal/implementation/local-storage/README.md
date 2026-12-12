@@ -1326,6 +1326,31 @@ Arena 身份查询回归、原 Bookie 身份查询回归和显式 Arena 轮转�
 
 同一最终 reactor 的三项 socket、编码计划和两项采样回归均通过，零错误、失败、跳过和重试。近邻用例保留原在线行数拒绝，并验证 32 KiB 配置下已持久提交的实际离线轮转续接。
 
+#### 同盘索引维护与控制轮转
+
+在已接续的 manifest 上，`ManifestSegmentStorage.tryStartOnlineRotation` 对共同 Bookie 和指定 Arena 使用相同的互斥检查。自动终态清理、DATA 搬迁和目标物理删除分别持有 `indexCleanup`、`manifestCompaction` 和 `physicalDelete`，这些操作中的 `IndexCheckpoint` 与在线轮转互斥。它们通过 `SegmentDerivedIndex.checkpointRuntime` 等待 RocksDB flush 完成，再写入并 force 覆盖页。
+
+普通 Put 走另一条路径。每个 shard 的 `SegmentHotDirectory.indexNextBatch` 通过原 owner 提交 DATA 票据，直到 `index.append` 和完成回调返回才扣减 pending。轮转检查到已有票据时不启动。该检查只观察当时的 owner 工作，未冻结尚未提交的索引任务。后续的索引身份检查也不等待 RocksDB 自身的全部后台任务。
+
+在 `ab0d6e12ca` 上临时扩展 `adoptedManifestReclaimsTerminalIndexCoordinatesUnderAddPressure`。三 Arena、四个 DATA 文件、索引和共同 Bookie 均在同一独立 512 MiB APFS 镜像，逐路径核对 FileStore 与设备号。每个索引配置 1 MiB block cache 和两个 1 MiB 写缓冲。首次测量中，目标 RocksDB 报告 memtable 合计 2,048 字节，三个现有 SST 逻辑长度合计 23,261 字节，按文件分配块合计 28,672 字节。全图三个索引目录连同 coverage 已分配 741,376 字节，整卷可用 444,473,344 字节。
+
+坐标达到 257/257 后，终态清理的 flush 包含 256 个删除和一个存活坐标。原三个 SST 仍在时，新 SST 长 3,159 字节，分配 4,096 字节。第二个 coverage 页另分配 4,096 字节。三个索引连同 coverage 共分配 749,568 字节，此时整卷可用 444,432,384 字节。卷上还存在 DATA、控制文件及其他测试写入，不能将整卷差值归给 SST。下一次 SDK ADD 成功后，让其已提交的 Put 等待索引 monitor。真实控制容量拒绝触发轮转请求，共同 Bookie 在 cut 107 暂拒轮转，零写入。Put 返回后原 epoch 6 和注册下切代 3→4，root cut 109。第一次 force 后目标 memtable 有一条记录，运行中的 flush 和 compaction 计数均为零。
+
+第二次测量在下一笔 Put 完成后，对已删除的 ledger 44 调用 `reclaimDeletedLedger`。该路径将两个存活坐标发布到 coverage 3，扫描一个 allocation 后返回 `PENDING`，没有 FREE。此次 flush 使 L0 文件数达到原配置的 4，RocksDB 自行启动 compaction。下表按同一进程的原生事件和测试挂点排列。
+
+| 本机时间（2026-12-12） | 观测 |
+| --- | --- |
+| 12:37:09.992 | 等待的 flush 结束。RocksDB job 7 开始合并 L0 的 52、51、50、49 和 L6 的 42。 |
+| 12:37:10.010 | 输出 SST 53 创建完成，长 1,413 字节，分配 4,096 字节。原五个输入长 27,719 字节，分配 36,864 字节。 |
+| 12:37:10.016 | 目标物理删除的实际 completion 已返回。 |
+| 12:37:10.027 | Bookie 通过空间检查并以 `TRUNCATE_EXISTING` 打开第一槽 image。第一笔 `writeFully` 写入前，目标库正运行 0 个 flush、1 个 compaction，卷可用 444,219,392 字节。 |
+| 12:37:10.033 | job 7 完成，随后删除五个输入文件。 |
+| 12:37:10.043 | 首次 force 返回，目标库两个运行计数均为零，卷可用 444,227,584 字节。 |
+
+目标 SST 同时分配的采样峰值为 40,960 字节，输入删除后为 4,096 字节。输出在轮转首写前已经创建，已有分配反映在卷可用量中。这次确认了后台 compaction 生命周期与 Bookie 轮转重叠，未测到空间检查后新增的 compaction 分配，也未证明自动 flush 与轮转重叠。该样本不能给出并发工作集的上界或可预留的固定字节数。
+
+两次均在切代后从原目标直连读回 SDK 写入的两个存活 payload，健康关闭并冷启后再次读回。两个定向 reactor 分别运行同一测试方法的不同临时探针，各通过一次，零失败、错误、跳过或重试。探针已撤回，原 Java 源码逐文件比对、test-compile、Spotless 和 Checkstyle 通过。补丁、命令参数、原始 SST 分配块采样（`st_blocks × 512`）、RocksDB 日志和测试回执在 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-index-rotation-parent-ab0d6e12` 的 `put` 和 `compaction` 目录。本次没有填盘或注入 ENOSPC。
+
 #### 已接续 manifest 的目标物理删除回执
 
 已发布的 adopted owner 可独立协商 UIC8，G1 仍负责应用删除事件。查询经原 CONTROL 验权匹配已持久应用的准确事件及本地 tombstone。原维护排除和驱动预留保护共同 Bookie 与选中 Arena，派生索引按原终态清理及 coverage 合同推进。固定路由的 ledger ID 决定 shard 和唯一 Arena，shard 又决定 DATA 文件。恢复和写入验证同一放置规则，因此一次有界扫描可覆盖该 shard 的全部当前分配，并用该 Arena 的 cut 配合共同 Bookie cut 回报。扫描沿原分配身份和使用尾界验证实际记录，包括 COPY 和已复用位置的新代。超时或取消后，资源保留到实际操作终结。

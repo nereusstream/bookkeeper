@@ -1,8 +1,10 @@
 目标按既定 Unified WAL 16 步施工顺序持续实施、验证并同步文档，达到首个可保留数据生产候选的可审查交付。保留步骤 1～4 本地基础、5～7 写入/点读/重启恢复、8～10 索引/回收/长期运行、11～15 网络/MetadataStore/客户端/恢复/删除/rejoin，以及 16 综合验收与运维交付的全部合同。由已验证源码接续未完成项，完整验收后才结束持续目标。
 
-2026-11-07 的实施入口为 [Unified WAL 实施会话](thread://01a1b602-1f60-7742-b241-93ad1c4ee260?hostId=local)，按用户指定使用 `gpt-6.1-sol` / `xhigh`，从 `f99be93f59` 及原工作区 WIP 接续。后续设计取舍和只读检查归 [Unified WAL 规划会话](thread://01a1b5ff-8d6e-7342-aa91-573846b31324?hostId=local)，按用户指定使用 `gpt-6-astra` / `xhigh`。此前规划结论继续适用，原实施会话和其他编码入口停用。
+2026-12-12 起，用户指定唯一的[规划决策会话](thread://01a26866-12e1-7c02-bac9-70621a89be76?hostId=local)使用 `gpt-6.3-astra` / `max`，负责只读核对、节点裁决和验收。唯一的[实施会话](thread://01a26866-9b15-7310-8a46-cac24528eb8a?hostId=local)使用 `gpt-6.3-astra` / `xhigh`，从 `turbo-bk` 的 `ab0d6e12ca` 接续源码、验证、文档和分阶段交付。两会话仅在 Unified WAL 项目内双向互信，直接交换任务、证据和裁决。以下两条为历史记录，旧会话均已停用。
 
-2026-11-28 用户更新了当前配置。规划会话使用 `gpt-6.2-astra` / `xhigh` 负责设计取舍、自动决策和只读验收，原实施会话使用 `gpt-6.2-sol` / `xhigh` 负责源码、真实验证和文档交付。
+2026-11-07，[当时的实施会话](thread://01a1b602-1f60-7742-b241-93ad1c4ee260?hostId=local)使用 `gpt-6.1-sol` / `xhigh`，从 `f99be93f59` 及原工作区 WIP 接续。[当时的规划会话](thread://01a1b5ff-8d6e-7342-aa91-573846b31324?hostId=local)使用 `gpt-6-astra` / `xhigh`，负责设计取舍和只读检查。当时沿用此前规划结论，停用更早的实施会话和其他编码入口。
+
+2026-11-28，用户将上述规划会话调整为 `gpt-6.2-astra` / `xhigh`，负责设计取舍、自动决策和只读验收，实施会话调整为 `gpt-6.2-sol` / `xhigh`，负责源码、真实验证和文档交付。
 
 步骤 15 的离线镜像导入在原 DATA 排他锁内先检查 marker、外部 reference、manifest 摘要和预期 scope，来源无效时在可写控制 owner 和 DATA 恢复同步前拒绝。实际恢复仍复核控制 cut、实例清单、文件摘要和 marker。详见 [local-storage](local-storage/README.md#离线镜像来源预检)。
 
