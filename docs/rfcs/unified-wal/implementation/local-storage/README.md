@@ -519,7 +519,7 @@ Bookie CONTROL 在清理期间仍可推进。独立 `RECOVERY_TERMINAL_BOUNDARY`
 
 现有 DATA I/O 实际遍历 native location rows，验证 UUID/key/locator 编码与总行数上限，最多256个 key 的 WriteBatch删除捕获终态行。全部实际删除成功、回到原票据后，通知每个原 owner 删除同一固定终态集合的 occupied coordinates，保留 DATA/stream 连续前缀及其它 live 坐标；然后使用更新后的 owner cuts执行真实 flush、A/B coverage force及目录同步。整个过程保留暂停的 index 与 Bookie entry gate，到实际 I/O和所有原 owner票据终结后才释放。stopWaiting仅丢弃响应；close超时保留同一图和仍在途资源。
 
-native删除失败返回UNKNOWN，保留占用坐标，不伪造容量；已删除的终态行也不能复活。实际native失败遵循既有不可用/重启重建路径。若删除与owner释放已成功、coverage发布失败，则返回UNKNOWN，保持query-visible删除并解冻准入；后续live写仍可用已安全释放的坐标，restart依Bookie终态及DATA重建或合法持久覆盖，不把失败覆盖当成功。没有自动修复损坏native DB或新的OPEN恢复规则。
+原生删除失败返回 UNKNOWN，保留占用坐标。删除成功后，原 owner 逐个移除终态 key，同时保留对应名额，直到本库的等待式 flush 成功。此后即使可选 coverage 页发布失败，名额也能复用，发布结果仍为 UNKNOWN。若索引本身已确认失败，则继续[暂拒新坐标](#派生索引失败后的新坐标准入)。重启仍依 Bookie 终态和 DATA 重建或验证持久覆盖。
 
 六个新增实际路径验证：300个同context记录跨两个bounded native删除批次，inactive与unknown行保留，晚到tombstone留到下一次；既有normal/read admission阻止取得cut。1/4 worker下，四个shard共用四个坐标预算、四个已分配物理块，分别执行四轮全死清理/FREE/reuse后保留第五代四个live entry并restart读取；清理前新坐标明确背压。另确定性暂停真实native Put，验证先拒绝清理、实际Put结束后去掉旧行并恢复容量；取消等待及page force暂停时close不提前完成；native handle关闭使清理UNKNOWN且不释放坐标；page发布force失败后恢复新写与restart。native monitor/handle仅在测试中通过反射注入真实停顿/生命周期故障，没有mock后端或生产注入开关。
 
@@ -1473,7 +1473,7 @@ RocksDB 9.9.3 的共享 `SstFileManager` 不能在普通 flush 写出 SST 前保
 | 已发布候选 C | 只有连续持久前缀才把 P 移到 `candidates`。原请求返回、取消或超时均不能代替索引交接。每 shard 至多一批在途，最多 256 行，已经包含在 C 中。 |
 | 原生写入及回调 | 未获票据保留 C。成功回调移除相符候选，仍保留 `occupied`。失败保留候选并设置索引故障。原生写入已返回而回调未执行时，hot 和 memtable 可以包含同一个 key。 |
 
-`ManifestSegmentStorage` 用 `share` 将全图 `hotEntries` 分给所有 shard，得到各自的 H。每个 Arena 单独将 `indexedEntries` 分给其映射的 shard，得到各自的 I。两者均按整数商分配，前几个序号各得一份余数。令 O 为 `occupied` 的大小，已含 P 和 C。对已运行的原组批链，计入封批交接中的原组后，`A + P + C ≤ H` 且 `A + O ≤ I`。已占而未能发布的 key 可能永远不再产生本轮 Put，这里保守计入。
+`ManifestSegmentStorage` 用 `share` 将全图 `hotEntries` 分给所有 shard，得到各自的 H。每个 Arena 单独将 `indexedEntries` 分给其映射的 shard，得到各自的 I。两者均按整数商分配，前几个序号各得一份余数。令 O 为 `occupied` 的大小，已含 P 和 C。另以 R 表示该 shard 已移除但仍待刷盘的坐标数。对已运行的原组批链，计入封批交接中的原组后，`A + P + C ≤ H` 且 `A + O + R ≤ I`。已占而未能发布的 key 可能永远不再产生本轮 Put，这里保守计入。
 
 按绑定的 `derived-index` 目录设备归并 shard。以每个 key 独占一批计算，单时点尚未由 owner 完成交接的普通定位输入最多为 `253 × ΣH` 字节。两个映射 shard、全图 8 个 hot 槽的夹具，同盘为 2,024 字节，索引分盘时各为 1,012 字节。这一段可直接按配置算，无需新增逐条计数。若从已知刷盘切点开始，期间无坐标归还，连同已交接的新定位在内按 `253 × ΣI` 保守计一次，不能再加前一项。这个约束不覆盖旧版本或重复的维护写入。
 
@@ -1490,7 +1490,7 @@ RocksDB 9.9.3 的共享 `SstFileManager` 不能在普通 flush 写出 SST 前保
 
 原生 LOG 的[内存表编码](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/db/memtable.cc#L923-L932)在此次配置下每行 Put 为 248 字节、Delete 为 87 字节。上述两行的 flush 输入为 496 字节，Snappy SST 长 1,328 字节，APFS 分配 4,096 字节。上述旧版本两次 257 行覆盖的 flush 输入均为 63,736 字节，SST 分别长 9,660 和 9,617 字节，后者实测分配 12,288 字节。首建绑定和冷重建另有写入与 flush，均未计入上述运行期批次。
 
-同一 owner 的显式维护互斥，索引 checkpoint 只暂停目标 Arena 的 shard。其它库的迟交 Put 和同盘原生工作仍须独立考虑。热槽会反复归还，删除可在 flush 前归还坐标，后续真实 MOVE 也可再次改变同一坐标。现有 H、I 不能单独证明跨回收周期的累计输入、所有未刷版本或 SST 物理增量。普通新写的判断仍应在重复检查后、组批前，不能丢弃已持久 DATA 的定位。已有 SST 已反映在卷余量中。原始批次、回调、文件与日志见 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-index-debt-parent-30b9581f`。本轮仅作核算，未更改准入。
+同一 owner 的显式维护互斥，索引 checkpoint 只暂停目标 Arena 的 shard。其它库的迟交 Put 和同盘原生工作仍须独立考虑。热槽会反复归还，删除可在 flush 前移除坐标，但对应额度仍保留，后续真实 MOVE 也可再次改变同一坐标。现有 H、I 不能单独证明跨回收周期的累计输入、所有未刷版本或 SST 物理增量。普通新写的判断仍应在重复检查后、组批前，不能丢弃已持久 DATA 的定位。已有 SST 已反映在卷余量中。原始批次、回调、文件与日志见 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-index-debt-parent-30b9581f`。本轮仅作核算，未更改准入。
 
 **相同 MOVE 定位的复核。** 在 `ef8812bb74` 上，257 行搬迁前、搬迁后和两源 FREE 后再次 checkpoint，原库序号为 260、517、774。修复后分别为 260、517、517。仓库外探针单独核对了首轮 257 次目标校验、256 加 1 行两批共 61,961 字节。第二轮仍校验 257 个 COPY，零定位写批，coverage 发布序号从 3 推进到 4 并实际 force。健康重开复用该覆盖，在同一索引代发布下一页，读回第 1、256、257 条 COPY。
 
@@ -1520,7 +1520,17 @@ RocksDB 9.9.3 的共享 `SstFileManager` 不能在普通 flush 写出 SST 前保
 
 **失败边界与下一步。** 显式物理删除在子工作实际终结后释放排除。自动清理遇到 UNKNOWN 会记录相应的清理尝试，等报告和排空后释放，搬迁 UNKNOWN 另有退休规则。延续 I/O 复用原票据，关闭先停止准入再排空，调用者超时本身不能释放预算。若 flush 自身报错，Java 索引会置失败，参见[同库新坐标的准入](#派生索引失败后的新坐标准入)。若 flush 已成功但可选页发布失败，页仍未确认，已完成的刷盘则不撤销。这些分支与本轮实测的刷盘前失败分开。
 
-后续[运行期终态清理](#运行期终态索引与坐标回收)已统一原生行和坐标对恢复后缀的判断。其它刷盘前错误仍须独立处理。要使用单轮预算，须在归还后重新准入前证明目标库已覆盖该切点，或继续保留未结算输入。可保守依赖原 owner 暂停期间的[等待式 flush](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/db/db_impl/db_impl_compaction_flush.cc#L2405-L2422) 和[目标内存表完成条件](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/db/db_impl/db_impl_compaction_flush.cc#L2751-L2781)。本轮未依据后台回调、序号、空表或页号单独释放预算，未改生产准入。原始探针、日志及两次在线观察副本见 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-index-flush-gap-parent-9ccbefab`。
+后续[运行期终态清理](#运行期终态索引与坐标回收)已统一原生行和坐标对恢复后缀的判断。其它刷盘前错误下的名额处理见下节。可保守依赖原 owner 暂停期间的[等待式 flush](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/db/db_impl/db_impl_compaction_flush.cc#L2405-L2422) 和[目标内存表完成条件](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/db/db_impl/db_impl_compaction_flush.cc#L2751-L2781)。上述历史实验只做核算。原始探针、日志及两次在线观察副本见 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-index-flush-gap-parent-9ccbefab`。
+
+#### 等待式 flush 前保留已移除的坐标额度
+
+原 worker 每实际移除一个终态 key，就把该 shard 待刷数加一。组批和 DATA 预留均使用 `maxCoordinates − occupied.size() − awaitingFlush`。原有空位不变，重复清理不会再计已移除的 key。计数不保留旧定位、key 或载荷，交给索引校验的条数仍只含当前 occupied。每个运行期 checkpoint 区分等待式 flush 成功和后续页发写。恢复各原 owner 的索引提交时，只有前者成立才清零本库相关 shard 的累计待刷数。后继普通 checkpoint 也能结清前轮。取消、超时、后台 flush、其它库的 checkpoint 或旧页可读均不能单独归还名额。
+
+在 `4b105a7cbe` 上，测试通过执行器既有的 `beforeOperation` 在删除后的第二段 I/O 执行前抛错。这是测试侧定点注入，未模拟自然队列饱和。错误经原票据返回 UNKNOWN。实际终结后，索引可查，终态行和相应 occupied 已移除，活行保留，旧页字节未变。真实的 owner cut 校验或迭代器状态异常也能在等待式 flush 之前退出。两条路径都不能凭任务结束确认刷盘。
+
+原本已满时，父版一轮失败后的首笔新 ADD 使 DATA 偏移从 12,288 增至 16,384。原有一格空位时，先正常使用该格，再经历第二次删除与刷盘前失败，父版仍能从 16,384 写至 20,480。修复后，两种情况下再申请新坐标均暂拒，原偏移、写次数和 DATA 字节不变，等价重复仍成功。随后同库普通 checkpoint 成功，原 grant 分别可再用一格和两格，超过容量继续拒绝。单 Arena 结果只约束坐标复用，未计入维护版本的总输入、SST 或物理分配。原始回执见 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-coordinate-flush-credit-parent-4b105a7c`。
+
+已接续 manifest 沿用原 UNKNOWN 抑制。同一提示本身不能触发自动重试。后续新提示可触发受压清理，显式物理删除须有准确 tombstone，显式搬迁须有合格来源、可用工作额度和排空条件。无新 G1 或其它合格入口时，未证明原 owner 能自行恢复。
 
 #### 派生索引失败后的新坐标准入
 
@@ -1611,7 +1621,7 @@ Bookie 场景在打开目标库时附加测试监听器，让真实自动 compac
 
 ### 已接续 manifest 的终态索引坐标回收
 
-正常 ADD 在组批前遇到 shard 的 occupied 上限时暂拒，并标记坐标压力。已发布的 adopted owner 在原维护节拍，按受压 shard 的清理提示选择单个 Arena。临时 locator 数量、索引故障及普通资源暂忙不触发此清理。控制轮转优先，清理与 FREE 及轮转互斥。已有 DATA、相关读、native Put 和 owner 回调排空后，复用原执行票据和 Bookie 终态快照。按同一租约切点清理准确整账本 tombstone 和已排除的恢复后缀对应的 RocksDB 行，删除成功后才由原 shard owner 归还其 occupied 坐标。操作结果和全部票据实际归还后恢复准入。
+正常 ADD 在组批前遇到 shard 的坐标上限（含待刷名额）时暂拒，并标记坐标压力。已发布的 adopted owner 在原维护节拍，按受压 shard 的清理提示选择单个 Arena。临时 locator 数量、索引故障及普通资源暂忙不触发此清理。控制轮转优先，清理与 FREE 及轮转互斥。已有 DATA、相关读、native Put 和 owner 回调排空后，复用原执行票据和 Bookie 终态快照。按同一租约切点清理准确整账本 tombstone 和已排除的恢复后缀对应的 RocksDB 行，删除成功后才由原 shard owner 移除其 occupied 坐标并保留名额至本库等待式 flush 成功。操作结果和全部票据实际归还后恢复准入。
 
 Bookie 为每个逻辑 shard 保存一个本地控制序号，未触发时为 −1。首次成功应用恢复终态边界或终态 grant close 时，只更新该账本的 shard。新的 G1 DELETE 沿用全图提示范围，更新所有 shard。两者都取命令实际应用的本地 Bookie 序号，不与 G1 事件号比较。相同前缀重申、未 apply、普通 fence、失败的终态升级或其它控制写不会推进提示。重放从原控制记录重建，回退时清空先前候选的结果。原 CONTROL 容量和历史回放预算按配置的 shard 数计入这个数组。
 

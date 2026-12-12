@@ -496,34 +496,40 @@ final class SegmentDerivedIndex implements AutoCloseable {
         }
     }
 
-    /** A failed publication can leave a complete page. Account for it after leaving the index monitor. */
-    private static final class PageWrite implements AutoCloseable {
+    /** A waiting flush and the subsequent optional page write have distinct completion points. */
+    static final class CheckpointProgress implements AutoCloseable {
         private final Runnable account;
-        private boolean started;
+        private boolean flushed;
+        private boolean pageStarted;
 
-        PageWrite(Runnable account) {
+        CheckpointProgress(Runnable account) {
             this.account = account;
+        }
+
+        boolean flushed() {
+            return flushed;
         }
 
         @Override
         public void close() {
-            if (started) {
+            // A failed publication can leave a complete page. Charge it outside the index monitor.
+            if (pageStarted && account != null) {
                 account.run();
             }
         }
     }
 
     Coverage checkpointRuntime(List<SegmentHotDirectory.IndexCut> cuts, SegmentArenaControlLog arena,
-                               SegmentBookieControlLog bookie, SegmentFileIo io, Runnable accountPage)
+                               SegmentBookieControlLog bookie, SegmentFileIo io, CheckpointProgress progress)
             throws IOException {
-        try (var page = accountPage == null ? null : new PageWrite(accountPage)) {
-            return checkpointRuntimeLocked(cuts, arena, bookie, io, page);
+        try (progress) {
+            return checkpointRuntimeLocked(cuts, arena, bookie, io, progress);
         }
     }
 
     /** All original owners paused maintenance after fully indexing their captured DATA prefixes. */
     private synchronized Coverage checkpointRuntimeLocked(List<SegmentHotDirectory.IndexCut> cuts,
-            SegmentArenaControlLog arena, SegmentBookieControlLog bookie, SegmentFileIo io, PageWrite page)
+            SegmentArenaControlLog arena, SegmentBookieControlLog bookie, SegmentFileIo io, CheckpointProgress progress)
             throws IOException {
         requireOpen();
         if (!arena.matchesScope(config, identity)) {
@@ -597,7 +603,7 @@ final class SegmentDerivedIndex implements AutoCloseable {
             }
         }
         pendingCoverage = new Coverage(0, indexGeneration, arenaCut, bookieCut, expected, streams);
-        return checkpoint(io, false, page);
+        return checkpoint(io, false, progress);
     }
 
     /** Bounded native deletion while every original index owner and Bookie entry admission is paused. */
@@ -728,7 +734,8 @@ final class SegmentDerivedIndex implements AutoCloseable {
         return checkpoint(io, true, null);
     }
 
-    private Coverage checkpoint(SegmentFileIo io, boolean failOnPublicationError, PageWrite page) throws IOException {
+    private Coverage checkpoint(SegmentFileIo io, boolean failOnPublicationError, CheckpointProgress progress)
+            throws IOException {
         requireOpen();
         Objects.requireNonNull(io, "io");
         if (pendingCoverage == null) {
@@ -737,6 +744,9 @@ final class SegmentDerivedIndex implements AutoCloseable {
         boolean publishing = false;
         try {
             db.flush(flush);
+            if (progress != null) {
+                progress.flushed = true;
+            }
             Contents contents = contents();
             if (contents.entries() != pendingCoverage.entries()) {
                 throw new IOException("Derived index does not contain the complete selected inventory");
@@ -752,8 +762,8 @@ final class SegmentDerivedIndex implements AutoCloseable {
             try (FileChannel file = FileChannel.open(target, StandardOpenOption.CREATE, StandardOpenOption.READ,
                     StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS)) {
                 var encoded = encodePublication(scope, published, contents.digest());
-                if (page != null) {
-                    page.started = true;
+                if (progress != null) {
+                    progress.pageStarted = true;
                 }
                 io.writeFully(file, encoded, 0);
                 file.truncate(COVERAGE_BYTES);

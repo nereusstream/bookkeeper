@@ -22161,8 +22161,9 @@ public class SegmentProfileInitialSocketClientTest {
         var io = new SegmentFileIo();
         var charges = new AtomicInteger();
         for (var cuts : List.of(List.<SegmentHotDirectory.IndexCut>of(), List.of(own, own), List.of(own, foreign))) {
-            assertThrows(IOException.class, () -> index.checkpointRuntime(cuts, arena, bookie, io,
-                    charges::incrementAndGet));
+            var progress = new SegmentDerivedIndex.CheckpointProgress(charges::incrementAndGet);
+            assertThrows(IOException.class, () -> index.checkpointRuntime(cuts, arena, bookie, io, progress));
+            assertFalse(progress.flushed());
         }
         assertEquals(0, charges.get());
         assertEquals(0, io.writes);

@@ -15969,6 +15969,124 @@ public class SegmentBookieControlLogTest {
     }
 
     @Test
+    public void terminalCleanupKeepsRetiredCapacityUntilARealFlush() throws Exception {
+        assertPendingTerminalFlush(false);
+    }
+
+    @Test
+    public void terminalCleanupKeepsSpareCapacityAcrossTwoUnflushedDeletes() throws Exception {
+        assertPendingTerminalFlush(true);
+    }
+
+    private void assertPendingTerminalFlush(boolean spare) throws Exception {
+        var config = coverageRecoveryConfig("cleanup-before-flush-" + spare);
+        var live = context(52);
+        try (var storage = storage(config, 2, 6, 8, spare ? 12 : 8, 3)) {
+            storage.startNew();
+            installStorage(storage, install(44, 1, (byte) 5), activate(44, 2), install(48, 3, (byte) 5),
+                    activate(48, 4), install(52, 5, (byte) 5), activate(52, 6));
+            storageWrite(storage, live, 1);
+            storageWrite(storage, context(48), 1);
+            var original = checkpointAfterBackpressure(storage, new SegmentFileIo()).coverage();
+            assertEquals(2, original.entries());
+            byte[] page = Files.readAllBytes(SegmentDerivedIndex.publication(config, 0));
+            var index = (SegmentDerivedIndex) storageField(storage, "index");
+            var db = nativeIndexDb(index);
+            var arena = (SegmentArenaControlLog) storageField(storage, "arena");
+            var files = (IsolatedSegmentFiles) storageField(storage, "files");
+            var grant = arena.latestAllocationForShard(0).orElseThrow();
+            var owner = storageOwner(storage, 0);
+            var hot = ((SegmentHotDirectory[]) storageField(storage, "hotDirectories"))[0];
+            var execution = (SegmentExecutionGroup) storageField(storage, "execution");
+            for (int round = 1; round <= (spare ? 2 : 1); round++) {
+                var dead = round == 1 ? context(48) : context();
+                if (round == 2) {
+                    // Spend just the original spare slot. Its new locator also goes through the real index.
+                    storageWrite(storage, dead, 1);
+                    long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                    while ((index.get(dead, 1).isEmpty() || owner.hasPendingCommands()) && System.nanoTime() < end) {
+                        Thread.sleep(1);
+                    }
+                }
+                assertTrue(index.get(dead, 1).isPresent());
+                installStorage(storage, tombstone(dead.ledgerId(), 10 + round));
+                long before = db.getLatestSequenceNumber();
+                failCleanupBeforeFlush(storage, execution.io());
+                assertEquals(before + 1, db.getLatestSequenceNumber());
+                assertEquals(round, db.getLongProperty("rocksdb.num-deletes-active-mem-table"));
+                assertTrue(index.get(dead, 1).isEmpty());
+                assertTrue(index.get(live, 1).isPresent());
+                var removed = new FutureTask<>(() -> !hot.occupied(dead, 1) && hot.occupied(live, 1));
+                assertTrue(owner.control(removed));
+                assertTrue(removed.get(5, TimeUnit.SECONDS));
+                assertArrayEquals(page, Files.readAllBytes(SegmentDerivedIndex.publication(config, 0)));
+                assertFalse(Files.exists(SegmentDerivedIndex.publication(config, 1)));
+            }
+            long offset = files.nextOffset(grant.file());
+            assertTrue(offset + 8192 <= grant.offset() + grant.blocks() * SegmentArenaControlLog.BLOCK_BYTES);
+            var file = IsolatedSegmentFiles.dataPath(config, grant.file());
+            byte[] data = Files.readAllBytes(file);
+            int writes = files.dataIo.writes;
+            var first = storageWriteReply(storage, live, 2);
+            System.out.printf("UW_PENDING_FLUSH spare=%s deletes=%d status=%s writes=%d->%d offset=%d->%d%n",
+                    spare, db.getLongProperty("rocksdb.num-deletes-active-mem-table"), first.status(),
+                    writes, files.dataIo.writes, offset, files.nextOffset(grant.file()));
+            assertEquals(SegmentDataPhysicalDriver.NormalStatus.TRANSIENT_UNAVAILABLE, first.status());
+            assertNull(first.candidate());
+            storageWrite(storage, live, 1);
+            assertEquals(writes, files.dataIo.writes);
+            assertEquals(offset, files.nextOffset(grant.file()));
+            assertArrayEquals(data, Files.readAllBytes(file));
+            var flushed = checkpointAfterBackpressure(storage, new SegmentFileIo()).coverage();
+            assertEquals(original.publication() + 1, flushed.publication());
+            assertEquals(1, flushed.entries());
+            assertEquals(0, db.getLongProperty("rocksdb.num-deletes-active-mem-table"));
+            assertEquals(offset, storageWrite(storage, live, 2).candidate().address().offset());
+            if (spare) {
+                storageWrite(storage, live, 3);
+            }
+            assertEquals(SegmentDataPhysicalDriver.NormalStatus.TRANSIENT_UNAVAILABLE,
+                    storageWriteReply(storage, live, 4).status());
+            assertEquals(grant, arena.latestAllocationForShard(0).orElseThrow());
+            try (var read = storageRead(storage, live, 2).result()) {
+                assertEquals(2, read.result().record().entryId());
+            }
+        }
+    }
+
+    private static void failCleanupBeforeFlush(IsolatedSegmentStorage storage, SegmentIoExecutor io) throws Exception {
+        var hook = SegmentIoExecutor.class.getDeclaredField("beforeOperation");
+        hook.setAccessible(true);
+        assertNull(hook.get(io));
+        var calls = new AtomicInteger();
+        var injected = new RejectedExecutionException("Injected before the publication I/O body");
+        var reply = new CompletableFuture<IsolatedSegmentStorage.IndexCheckpointResult>();
+        var terminal = new CompletableFuture<Void>();
+        var cause = new AtomicReference<Throwable>();
+        var publication = new SegmentFileIo();
+        hook.set(io, (Runnable) () -> {
+            if (calls.incrementAndGet() == 2) {
+                throw injected;
+            }
+        });
+        try {
+            assertTrue(storage.reclaimTerminalEntries(new IsolatedSegmentStorage.IndexCheckpointRequest(
+                    (result, failure) -> {
+                        cause.set(failure);
+                        reply.complete(result);
+                    }, () -> terminal.complete(null)), publication));
+            var result = reply.get(5, TimeUnit.SECONDS);
+            terminal.get(5, TimeUnit.SECONDS);
+            assertEquals(IsolatedSegmentStorage.IndexCheckpointStatus.UNKNOWN, result.status());
+            assertNull(result.coverage());
+            assertSame(injected, cause.get());
+            assertEquals(0, publication.writes);
+        } finally {
+            hook.set(io, null);
+        }
+    }
+
+    @Test
     public void failedNativeFlushRefusesTheFirstNewCoordinateBeforeData() throws Exception {
         var config = coverageRecoveryConfig("failed-cleanup-flush");
         var live = context(52);
@@ -18009,6 +18127,11 @@ public class SegmentBookieControlLogTest {
                 }
             }
             assertNotNull(cut);
+            var charges = new AtomicInteger();
+            var progress = new SegmentDerivedIndex.CheckpointProgress(() -> {
+                assertFalse(Thread.holdsLock(index));
+                charges.incrementAndGet();
+            });
             try (SegmentBookieControlLog.ReclamationLease lease = bookie.protectReclamation(config, identity());
                     IsolatedSegmentFiles.ReclamationGuard guard = files.protectReclamation(arena, 0, lease)) {
                 if (refresh) {
@@ -18020,16 +18143,13 @@ public class SegmentBookieControlLogTest {
                     cuts.add(new SegmentHotDirectory.IndexCut(new SegmentDataRecovery.StreamCoverage(
                             shard, new Generation(1), 1, 0), 0));
                 }
-                var charges = new AtomicInteger();
-                var coverage = index.checkpointRuntime(cuts, arena, bookie, new SegmentFileIo(), () -> {
-                    assertFalse(Thread.holdsLock(index));
-                    charges.incrementAndGet();
-                });
+                var coverage = index.checkpointRuntime(cuts, arena, bookie, new SegmentFileIo(), progress);
+                assertTrue(progress.flushed());
                 assertEquals(1, charges.get());
                 return coverage;
             } finally {
                 FutureTask<Void> resume = new FutureTask<>(() -> {
-                    hot.resumeIndexAfterCheckpoint();
+                    hot.resumeIndexAfterCheckpoint(progress.flushed());
                     return null;
                 });
                 assertTrue(owner.control(resume));

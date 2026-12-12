@@ -65,6 +65,8 @@ final class SegmentHotDirectory {
     private final int maxCoordinates;
     // Occupancy survives locator eviction and unresolved DATA. It stores no locator or payload.
     private Set<Key> occupied = new HashSet<>();
+    // Deleted keys are no longer occupied, but their capacity cannot be reused before the native flush.
+    private int awaitingFlush;
     private Map<Key, Candidate> candidates = new HashMap<>();
     private Map<Key, Admission> pendingKeys = new HashMap<>();
     private Map<SegmentBatchFormat.FrozenBatch, Admission> pendingBatches = new IdentityHashMap<>();
@@ -191,13 +193,17 @@ final class SegmentHotDirectory {
         owner.attachIndexMaintenance(shard, () -> indexNextBatch(shard));
     }
 
+    private int availableCoordinates() {
+        return maxCoordinates - occupied.size() - awaitingFlush;
+    }
+
     boolean canAcceptEntries(int entries) {
         owner.requireOwner();
         if (indexFailure != null || index != null && index.failed()
                 || entries < 0 || entries > maxEntries - candidates.size() - pendingKeys.size()) {
             return false;
         }
-        if (entries > maxCoordinates - occupied.size()) {
+        if (entries > availableCoordinates()) {
             coordinatePressure = true;
             return false;
         }
@@ -225,8 +231,11 @@ final class SegmentHotDirectory {
         return new IndexCut(prefix.indexCoverage(), occupied.size());
     }
 
-    void resumeIndexAfterCheckpoint() {
+    void resumeIndexAfterCheckpoint(boolean flushed) {
         owner.requireOwner();
+        if (flushed) {
+            awaitingFlush = 0;
+        }
         indexPaused = false;
     }
 
@@ -243,6 +252,7 @@ final class SegmentHotDirectory {
             Key key = keys.next();
             if (authority.terminalAtCut(key.context(), key.entryId())) {
                 keys.remove();
+                awaitingFlush++;
             }
         }
         coordinatePressure = false;
@@ -399,7 +409,7 @@ final class SegmentHotDirectory {
             locations.add(parsedLocations.get(i));
         }
         if (keys.size() > maxEntries - candidates.size() - pendingKeys.size()
-                || keys.size() > maxCoordinates - occupied.size()) {
+                || keys.size() > availableCoordinates()) {
             throw new IOException("Hot locator capacity exhausted before DATA submission");
         }
         Admission admission = new Admission(batch, List.copyOf(keys), List.copyOf(locations));
@@ -540,7 +550,7 @@ final class SegmentHotDirectory {
         if (!pendingBatches.isEmpty() || !pendingKeys.isEmpty() || !byPhysical.isEmpty()) {
             throw new IOException("Physical recovery cannot overlap DATA submissions");
         }
-        if (entries.size() > maxCoordinates - occupied.size()
+        if (entries.size() > availableCoordinates()
                 || installHot && entries.size() > maxEntries - candidates.size()) {
             throw new IOException("Hot locator capacity exhausted during physical recovery");
         }

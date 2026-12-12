@@ -2591,6 +2591,7 @@ final class IsolatedSegmentStorage implements AutoCloseable, SegmentProfileAddHa
         private final Consumer<IndexCheckpoint> completed;
         private final IndexPageCheck pageCheck;
         private Runnable accountPage;
+        private SegmentDerivedIndex.CheckpointProgress progress;
         private final Worker[] workers;
         private int ownerTerminated;
         private int ready;
@@ -2644,6 +2645,7 @@ final class IsolatedSegmentStorage implements AutoCloseable, SegmentProfileAddHa
             long cut = SegmentControlCapacity.sum(layout.object(SegmentHotDirectory.IndexCut.class),
                     layout.object(SegmentDataRecovery.StreamCoverage.class), layout.object(Generation.class));
             return SegmentControlCapacity.sum(layout.object(IndexCheckpoint.class),
+                    layout.object(SegmentDerivedIndex.CheckpointProgress.class),
                     layout.object(IndexCheckpointRequest.class), layout.object(AtomicReference.class),
                     layout.object(SegmentFileIo.class), layout.refs(workers), layout.object(ArrayList.class),
                     layout.refs(Math.max(10, 2L * shards)), SegmentControlCapacity.times(workers, worker),
@@ -2781,13 +2783,14 @@ final class IsolatedSegmentStorage implements AutoCloseable, SegmentProfileAddHa
         }
 
         private synchronized void publish() {
+            progress = new SegmentDerivedIndex.CheckpointProgress(accountPage);
             List<SegmentHotDirectory.IndexCut> cuts = new ArrayList<>();
             for (Worker original : workers) {
                 cuts.addAll(original.cuts);
             }
             Worker writer = workers[0];
             writer.ticket.resume(() -> execution.io().submitContinuing(writer.ticket,
-                    () -> coverage = index.checkpointRuntime(cuts, arena, bookie, publicationIo, accountPage),
+                    () -> coverage = index.checkpointRuntime(cuts, arena, bookie, publicationIo, progress),
                     cause -> {
                         if (cause != null) {
                             unavailable(cause);
@@ -2874,8 +2877,9 @@ final class IsolatedSegmentStorage implements AutoCloseable, SegmentProfileAddHa
             }
 
             private void resumeIndexes() {
+                boolean flushed = progress != null && progress.flushed();
                 for (SegmentHotDirectory.IndexCut cut : cuts) {
-                    hotDirectories[cut.stream().shard()].resumeIndexAfterCheckpoint();
+                    hotDirectories[cut.stream().shard()].resumeIndexAfterCheckpoint(flushed);
                 }
             }
 
