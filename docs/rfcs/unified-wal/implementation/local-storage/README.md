@@ -1456,7 +1456,35 @@ RocksDB 9.9.3 的共享 `SstFileManager` 不能在普通 flush 写出 SST 前保
 
 两库在线和关闭后分别核对 10 行、2 行及原 DATA，coverage 为 5 和 1。三个早期探针分别遇到两次原样移层和同一 shard 八个坐标用尽，均未作为通过证据。最终探针改用两个 shard，未扩大坐标或原生并发配置。四批探针补丁、设备与文件快照、原生日志和双库输入见 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-sst-auto-parent-83eaf18c`。
 
-下一步应在普通新坐标通过 `NormalBatcher` 重复检查、进入组批前，按实际索引设备核算将要产生的定位和未刷工作。可先将每个新定位的 77 字节键和 160 字节值与 `SegmentDerivedIndex.append` 实际提交前的 `WriteBatch.getDataSize()` 对照，跟踪已接纳、待 Put 及已写未刷部分。终态删除与 MOVE 替换另核对首批原生修改前的输入。等到 `indexNextBatch` 才拒绝会漏掉已持久 DATA 的定位义务。输入编码量不能当作 SST 输出或物理分配上界。仅靠推迟自动合并仍不能为 flush 提供首写前保护。
+#### 从普通 DATA 到派生索引刷盘
+
+**同一坐标只计算一次。** `NormalBatcher.append` 先查 durable hot、在途物理写、组批中的相同 key 和已占坐标。等价请求沿原结果或已有记录处理，冲突不产生新定位。尚未执行这些检查的入队请求仍须过门。普通新坐标在进入组批前检查设备准入，已授权恢复写共用后续热表容量。
+
+| 同一 shard 的状态 | 对一次新定位的含义 |
+| --- | --- |
+| 组批 A | 只数唯一新 key。等候 refill 时保留原组，拒绝再加入新坐标。封批后同一 owner 在本次调用内把原组移交给物理预留。 |
+| 已预留 P | `hot.reserve` 把 key 放入 `pendingKeys` 和 `occupied`。物理预留前取消会撤销两处。绑定后即使未执行实际 I/O，失败前缀也只退掉载荷，未发布的 key 仍占位，不能视为已可提交 Put。 |
+| 已发布候选 C | 只有连续持久前缀才把 P 移到 `candidates`。原请求返回、取消或超时均不能代替索引交接。每 shard 至多一批在途，最多 256 行，已经包含在 C 中。 |
+| 原生写入及回调 | 未获票据保留 C。成功回调移除相符候选，仍保留 `occupied`。失败保留候选并设置索引故障。原生写入已返回而回调未执行时，hot 和 memtable 可以包含同一个 key。 |
+
+`ManifestSegmentStorage` 用 `share` 将全图 `hotEntries` 分给所有 shard，得到各自的 H。每个 Arena 单独将 `indexedEntries` 分给其映射的 shard，得到各自的 I。两者均按整数商分配，前几个序号各得一份余数。令 O 为 `occupied` 的大小，已含 P 和 C。对已运行的原组批链，计入封批交接中的原组后，`A + P + C ≤ H` 且 `A + O ≤ I`。已占而未能发布的 key 可能永远不再产生本轮 Put，这里保守计入。
+
+按绑定的 `derived-index` 目录设备归并 shard。以每个 key 独占一批计算，单时点尚未由 owner 完成交接的普通定位输入最多为 `253 × ΣH` 字节。两个映射 shard、全图 8 个 hot 槽的夹具，同盘为 2,024 字节，索引分盘时各为 1,012 字节。这一段可直接按配置算，无需新增逐条计数。若从已知刷盘切点开始，期间无坐标归还，连同已交接的新定位在内按 `253 × ΣI` 保守计一次，不能再加前一项。这个约束不覆盖旧版本或重复的维护写入。
+
+**运行期实际编码。** 在 `30b9581ff8` 的仓库外源码副本上，原 JNI 9.9.3 每次 `db.write` 前读取 [WriteBatch 长度](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/java/rocksjni/write_batch.cc#L493-L505)、条数和编码。默认列族的[批头](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/db/write_batch_internal.h#L79-L83)为 12 字节。[Put](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/db/write_batch.cc#L851-L863) 含 1 字节标签、1 字节键长、77 字节键、2 字节值长和 160 字节值。[Delete](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/db/write_batch.cc#L1250-L1263) 只有标签、键长和键。非空批次的总输入为 `12 × 批数 + 241 × Put 行数 + 79 × Delete 行数`。
+
+| 实测角色 | 单行一批 | 256 行一批 | 257 行分 256 + 1 |
+| --- | ---: | ---: | ---: |
+| 普通 append 或 MOVE 覆盖 | 253 | 61,708 | 61,961 |
+| 终态删除 | 91 | 20,236 | 20,327 |
+
+删除与 MOVE 批次在 256 行后复用同一对象，[clear](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/db/write_batch.cc#L254-L260) 后为零行、12 字节。终态清理只删除原租约切点覆盖的行，较晚的 tombstone 在下一次租约才产生一笔单行删除。一次 checkpoint 先删后刷新，MOVE 遍历剩余全部有 selector 的行，已指向当前目标的也会重写。若 D、M 分别为本次删除和覆盖行数，`D + M` 不超过目标库的坐标容量，批数分别向上取整为 `ceil(D/256)`、`ceil(M/256)`。搬迁前后两个 checkpoint 必须分开核算。实测 257 行在 Arena cut 7 全部换位，两源 FREE 后 cut 9 再次发布。没有新 MOVE，257 行已经全部指向目标，两次覆盖仍各写 61,961 字节，两批摘要分别相同。
+
+**交接与物理边界。** 原已发布 manifest 的[迟交 Put 用例](#在线轮转期间的索引提交)已记录 worker 票据为零时仍有待交定位。本次单 Arena 原 owner 写入两个新坐标并等价重复一次，实际 DATA write 两次。暂停首个 Put 的回调时，原生可查一行，C 和 O 均为 2，回调队列为 1。回调全部返回后 C 归零，O 和 memtable 仍各为 2。两笔独立 Put 输入共 506 字节，同两行共用一个批头只需 494 字节。
+
+原生 LOG 的[内存表编码](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/db/memtable.cc#L923-L932)在此次配置下每行 Put 为 248 字节、Delete 为 87 字节。上述两行的 flush 输入为 496 字节，Snappy SST 长 1,328 字节，APFS 分配 4,096 字节。两次 257 行覆盖的 flush 输入均为 63,736 字节，SST 分别长 9,660 和 9,617 字节，后者实测分配 12,288 字节。首建绑定和冷重建另有写入与 flush，均未计入上述运行期批次。
+
+同一 owner 的显式维护互斥，索引 checkpoint 只暂停目标 Arena 的 shard。其它库的迟交 Put 和同盘原生工作仍须独立考虑。热槽会反复归还，删除可在 flush 前归还坐标，旧 selector 也可反复覆盖。现有 H、I 不能单独证明跨回收周期的累计输入、所有未刷版本或 SST 物理增量。下一步可沿原写入和实际 flush 的序号核对仍未覆盖的版本，区分已进入原生库的行和未交付的定位。普通新写的判断仍应在重复检查后、组批前，不能丢弃已持久 DATA 的定位。已有 SST 已反映在卷余量中。原始批次、回调、文件与日志见 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-index-debt-parent-30b9581f`。本轮仅作核算，未更改准入。
 
 #### 运行期索引发布页的空间检查
 
