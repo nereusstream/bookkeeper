@@ -1484,11 +1484,37 @@ RocksDB 9.9.3 的共享 `SstFileManager` 不能在普通 flush 写出 SST 前保
 
 原生 LOG 的[内存表编码](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/db/memtable.cc#L923-L932)在此次配置下每行 Put 为 248 字节、Delete 为 87 字节。上述两行的 flush 输入为 496 字节，Snappy SST 长 1,328 字节，APFS 分配 4,096 字节。上述旧版本两次 257 行覆盖的 flush 输入均为 63,736 字节，SST 分别长 9,660 和 9,617 字节，后者实测分配 12,288 字节。首建绑定和冷重建另有写入与 flush，均未计入上述运行期批次。
 
-同一 owner 的显式维护互斥，索引 checkpoint 只暂停目标 Arena 的 shard。其它库的迟交 Put 和同盘原生工作仍须独立考虑。热槽会反复归还，删除可在 flush 前归还坐标，后续真实 MOVE 也可再次改变同一坐标。现有 H、I 不能单独证明跨回收周期的累计输入、所有未刷版本或 SST 物理增量。下一步可沿原写入和实际 flush 的序号核对仍未覆盖的版本，区分已进入原生库的行和未交付的定位。普通新写的判断仍应在重复检查后、组批前，不能丢弃已持久 DATA 的定位。已有 SST 已反映在卷余量中。原始批次、回调、文件与日志见 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-index-debt-parent-30b9581f`。本轮仅作核算，未更改准入。
+同一 owner 的显式维护互斥，索引 checkpoint 只暂停目标 Arena 的 shard。其它库的迟交 Put 和同盘原生工作仍须独立考虑。热槽会反复归还，删除可在 flush 前归还坐标，后续真实 MOVE 也可再次改变同一坐标。现有 H、I 不能单独证明跨回收周期的累计输入、所有未刷版本或 SST 物理增量。普通新写的判断仍应在重复检查后、组批前，不能丢弃已持久 DATA 的定位。已有 SST 已反映在卷余量中。原始批次、回调、文件与日志见 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-index-debt-parent-30b9581f`。本轮仅作核算，未更改准入。
 
 **相同 MOVE 定位的复核。** 在 `ef8812bb74` 上，257 行搬迁前、搬迁后和两源 FREE 后再次 checkpoint，原库序号为 260、517、774。修复后分别为 260、517、517。仓库外探针单独核对了首轮 257 次目标校验、256 加 1 行两批共 61,961 字节。第二轮仍校验 257 个 COPY，零定位写批，coverage 发布序号从 3 推进到 4 并实际 force。健康重开复用该覆盖，在同一索引代发布下一页，读回第 1、256、257 条 COPY。
 
 已有 19 行完成搬迁、21 行待搬时，父版续搬实测增加 59 个原生版本。修复后的 1 和 4 worker、首次和复用目的 grant 四种组合均只增加 21 个版本。前置校验 19 行不写，后置校验 40 行，仅提交一批 21 行、5,073 字节。另在索引已经指向目标后破坏测试卷上的 COPY，再次刷新仍拒绝并保留 selector，原索引实例进入失败状态。上述差值只对应运行期定位写入，未推导实际空间或性能收益。父版、修复及定向测量见 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-index-move-skip-parent-ef8812bb`。
+
+#### 坐标归还与等待式 flush 之间的窗口
+
+**结论。** 在 `9ccbefabdf` 上，归还的坐标可以在同一库上一次删除还没刷盘时再次使用。按设备汇总的 `253 × ΣI` 只覆盖没有这种复用的一段普通定位输入。把热槽再加一遍也无法表示已删除的历史版本。
+
+**实际路径。** 在独立 APFS 测试卷上使用已发布的双 Arena owner、原 RocksDB 9.9.3 和真实 G1。仓库外的 socket 测试副本用现有开关停自动维护，显式调用 `reclaimAllocation` 和 `reclaimDeletedLedger`。测试只在原 I/O 交接处暂停观察，未注入错误或改写状态。目标库已有 ledger 44 的 256 行，坐标容量 257。只在目标写入 50/1，遗漏 50/0，恢复正常关闭到 `P = -1`。这使 50/1 满足 `hasTerminalExclusion`，只含它的 allocation 3 可以持久 FREE。此时没有整账本 tombstone，`protectTerminalCleanup` 只快照 tombstone，原生清理和 worker 均保留了该行及其坐标，但它已无有效 grant。
+
+先后删除 44、52。每次 `IndexCheckpoint` 都先完成原生删除，再由 worker 归还坐标。首轮停在 `publish` 的 I/O 入口时，结果与实际终态均未到，全图维护仍挡住 52/0，DATA 摘要未变。继续执行后，`checkpointRuntimeLocked` 在检查剩余行的完整 DATA 切点时失败，未进入 `db.flush`，也未置索引 `failed`。两轮均返回 UNKNOWN，扫描 allocation 为零，Arena/Bookie cut 分别保持 19/32、20/37。等到实际排空并解除排除后，同一注册和会话下的 SDK 均能在同库写入并读回新定位。52/0 复用旧偏移 1,052,672，allocation 变为 4、代为 2，54/0 继续使用这份 grant。
+
+| 目标库观察点 | 最新序号 | active 行数（含删除） | 其中 Delete | occupied |
+| --- | ---: | ---: | ---: | ---: |
+| 启动刷盘后 | 1,291 | 0 | 0 | 256 |
+| 50/1 所在分配 FREE 后 | 1,292 | 1 | 0 | 257 |
+| 第一轮归还后及 UNKNOWN 排空后 | 1,548 | 257 | 256 | 1 |
+| 52 写入 127 行后 | 1,675 | 384 | 256 | 128 |
+| 第二轮归还后及 UNKNOWN 排空后 | 1,802 | 511 | 383 | 1 |
+| 54 写入 127 行后 | 1,929 | 638 | 383 | 128 |
+| 测试账本 50 整体删除并成功 checkpoint 后 | 1,930 | 0 | 0 | 127 |
+
+表中各点均无待交候选和 immutable 表。前两轮只见原 coverage 1（切点 16/25、256 行），原 SST 集合未变。最后一轮为 50/1 再写一笔 Delete，真实等待式 flush 后发布 coverage 2（20/44、127 行），返回 REUSABLE，54/126 仍可读。原生 LOG 的 job 4 完成后至 job 5 没有其它 flush。job 5 的单张输入表含 255 个 Put 和 384 个 Delete，共 `255 × 248 + 384 × 87 = 96,648` 字节。新 SST 51 长 9,115 字节，序号范围 1,293 至 1,930，范围不能逐条还原输入。在线复制的 LOG 截止于该表写出，未收录 job 5 的结束行。同步完成的证据来自实际等待调用之后的页回读、结果和终态。
+
+**可用的核算边界。** 按实际索引设备计算。从各库已知成功的等待式 flush 起，若每次归还后都先成功刷盘再开放复用，普通输入可用 `253 × ΣI`，已包含热表及迟交 Put。再单列当前一个目标库的 `79D + 241M + 12 × (ceil(D/256) + ceil(M/256))`。同一 owner 的显式维护互斥只限制同时进行的工作，其它库的原有未刷输入仍在。若未刷期间已归还 R 个坐标，普通输入要按 `253 × (ΣI + R)` 保守计算，并累计期间各次实际维护输入。同盘各库都可能保留上次失败留下的版本。本例在第二轮后 R 为 383，仅 Put 和 Delete 的行编码就有 91,712 字节，尚未加批头。现有 H、I 没有给出跨失败的 R 上界。该反例也不证明内存表无限增长或上述字节可约束 SST、COW 和卷分配。
+
+**失败边界与下一步。** 显式物理删除在子工作实际终结后释放排除。自动清理遇到 UNKNOWN 会记录该 G1 尝试，等报告和排空后释放，搬迁 UNKNOWN 另有退休规则。延续 I/O 复用原票据，关闭先停止准入再排空，调用者超时本身不能释放预算。若 flush 自身报错，Java 索引会置失败，后续异步 Put 报错会阻止该 shard 继续交接，不能从中推出全图已同步停写。若 flush 已成功但可选页发布失败，页仍未确认，已完成的刷盘则不撤销。这些分支与本轮实测的刷盘前失败分开。
+
+下一步先统一租约切点内精确到 entry 的终态排除，保证原生行与坐标采用同一事实。仅修复这条路径仍不能排除其它刷盘前错误。要使用单轮预算，须在归还后重新准入前证明目标库已覆盖该切点，或继续保留未结算输入。可保守依赖原 owner 暂停期间的[等待式 flush](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/db/db_impl/db_impl_compaction_flush.cc#L2405-L2422) 和[目标内存表完成条件](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/db/db_impl/db_impl_compaction_flush.cc#L2751-L2781)。本轮未依据后台回调、序号、空表或页号单独释放预算，未改生产准入。原始探针、日志及两次在线观察副本见 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-index-flush-gap-parent-9ccbefab`。
 
 #### 运行期索引发布页的空间检查
 
