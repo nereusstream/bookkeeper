@@ -654,6 +654,8 @@ final class SegmentArenaControlLog implements AutoCloseable {
     private ManifestSegmentStorage.ManifestWriterBinding manifestWriter;
     private boolean verifiedReconstruction;
     private boolean sessionCloseReserved;
+    private int reusedAllocations;
+    private int pendingReuses;
     private final boolean[] spacePressure;
     private IsolatedSegmentFiles sessionOwner;
     private Command preparedSessionEnd;
@@ -1201,6 +1203,7 @@ final class SegmentArenaControlLog implements AutoCloseable {
                 throw new IllegalArgumentException("Invalid or unresolved control batch");
             }
             long bytes = 0;
+            int reuses = 0;
             first = durableThrough + 1;
             long sequence = first;
             // Validate the complete immutable batch before I/O without retaining its serialized payload.
@@ -1234,11 +1237,13 @@ final class SegmentArenaControlLog implements AutoCloseable {
                         command.type(), physicalGeneration, sequence++,
                         command.operationId(), command.operationGeneration(), command.expectedGeneration(),
                         command.body()));
+                if (command instanceof Allocation allocation && allocation.expectedGeneration() > 0) {
+                    reuses++;
+                }
             }
             long reserved = (sessionCloseReserved || firstOpen) && batch.stream().noneMatch(command ->
                     command instanceof DataSession session && !session.open())
-                    ? sessionCloseBytes(batch.stream().filter(command -> command instanceof Allocation allocation
-                            && allocation.expectedGeneration() > 0).count()) : 0;
+                    ? sessionCloseBytes(reuses) : 0;
             for (int file = 0; file < quarantineReserved.length; file++) {
                 final int target = file;
                 if (quarantineReserved[file] && batch.stream().noneMatch(command ->
@@ -1257,6 +1262,8 @@ final class SegmentArenaControlLog implements AutoCloseable {
             start = nextOffset;
             // Reserve the physical suffix before the first write; failure never reuses its coordinates.
             nextOffset += bytes;
+            // A new file notification can arrive during force or before apply. FREE earns no credit yet.
+            pendingReuses = reuses;
             writing = true;
         }
         try {
@@ -1314,6 +1321,7 @@ final class SegmentArenaControlLog implements AutoCloseable {
             throw failure;
         }
         pending = null;
+        pendingReuses = 0;
         return List.copyOf(results);
     }
 
@@ -1774,7 +1782,7 @@ final class SegmentArenaControlLog implements AutoCloseable {
     }
 
     private long sessionCloseBytes(long additional) throws IOException {
-        long count = currentReusedAllocations().size() + additional;
+        long count = reusedAllocations + additional;
         if (count > (65536 - 144 - 24) / 24) {
             throw new IOException("Reused allocation CLOSED witness capacity exhausted");
         }
@@ -3029,7 +3037,14 @@ final class SegmentArenaControlLog implements AutoCloseable {
         if (!dataFileAvailable(file) || quarantineReserved[file]) {
             return false;
         }
-        long reserved = QUARANTINE_RECORD_BYTES + (sessionCloseReserved ? QUARANTINE_RECORD_BYTES : 0);
+        long reserved = QUARANTINE_RECORD_BYTES;
+        if (sessionCloseReserved) {
+            try {
+                reserved += sessionCloseBytes(pendingReuses);
+            } catch (IOException exhausted) {
+                return false;
+            }
+        }
         for (boolean held : quarantineReserved) {
             if (held) {
                 reserved += QUARANTINE_RECORD_BYTES;
@@ -3797,6 +3812,7 @@ final class SegmentArenaControlLog implements AutoCloseable {
         allocationTails.clear();
         allocations.clear();
         currentAllocations.clear();
+        reusedAllocations = 0;
         issuedAllocationIds.clear();
         allocationHighWatermark = 0;
         streamStarts.clear();
@@ -4415,6 +4431,9 @@ final class SegmentArenaControlLog implements AutoCloseable {
             allocations.remove(start);
             retiredSlots.put(start, retained);
             currentAllocations.remove(target.allocationId());
+            if (predecessor.command().expectedGeneration() > 0) {
+                reusedAllocations--;
+            }
             committedCopies.remove(target.allocationId());
             addRetirement(facts);
             allocationTails.remove(target.allocationId());
@@ -4460,6 +4479,9 @@ final class SegmentArenaControlLog implements AutoCloseable {
         allocations.put(start, grant);
         retiredSlots.remove(start);
         currentAllocations.put(command.allocationId(), grant);
+        if (command.expectedGeneration() > 0) {
+            reusedAllocations++;
+        }
         grantFreeSession = false;
         recordIssuedAllocationId(command.allocationId());
         streamStarts.putIfAbsent(stream, command.streamFirstSequence());

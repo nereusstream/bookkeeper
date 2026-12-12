@@ -495,6 +495,16 @@ Bookie发布页位于每个superblock的offset8192，Arena仍在4096，两owner�
 最终模型回执 `unified-wal-model-r5vaebxq`：69个输入及父提交处3份合同哈希，118个checksum已逐项核对；13个完整正向配置通过，26个指定性质反例。新增reuse正例23 generated / 20 distinct / queue 0 / depth-diameter 9。Java204与模型69个输入逐项匹配当前待提交文件，历史source/design/receipt绑定保持不变。中间 `ylS6jXjK`、`WG4m55RP`、`g8W0sGwn` 的必要失败定位/新增覆盖断言验证已完成，最终回执包含全部源码与测试变化；保留首轮失败定位回执 `ylS6jXjK`；两个被替代的完成run已清理，不作为最终结果。
 
 
+#### 复用分配下的故障隔离与 CLOSE 预留
+
+DATA 入队前，Arena 为每个首次申请故障通知的文件保留一条 160 字节的 `DEVICE_STATE` 隔离记录。同文件并发请求共享该记录。控制日志还须容纳其它文件已预留的通知、启用轮转时的两条 208 字节提交，以及当前 writer 的健康 CLOSE。没有复用分配时 CLOSE 为 160 字节。有 n 个当前复用分配时，CLOSE 需要 `168 + 24 × n` 字节，仍受单条控制记录上限约束。
+
+成功应用复用 ALLOC 时增加计数，成功应用相应 FREE 时扣减，重放沿用同一逻辑。控制批次在锁内占用日志后缀时，一并记下可能新增的复用分配数量。直到该批次完成 apply，另一文件申请故障通知都要计入这部分 CLOSE 增量。未生效的 FREE 不提前释放预留。反向顺序下，控制批次仍须给先取得的故障通知留足空间。
+
+父版 `4b4e9699be` 在已有一个复用分配时仍按 160 字节估算 CLOSE。真实控制日志尾为 9520 字节，余量 752 字节时仍接纳普通 DATA。注入 DATA force 失败后，隔离记录因 `SegmentControlCapacityException` 被拒绝，重新打开日志只看到未关闭会话。修复后同一请求在入队前返回 false，输入额度归还，无 DATA 写入，轮转请求可见，未受损的 writer 可以写完 192 字节 CLOSE。
+
+正好剩余 768 字节时，原 grant 仍可写。注入同一故障后，日志增加 160 字节，冷读确认持久隔离，失败会话没有健康 CLOSE。双文件对照在复用 ALLOC 的 force 期间和 force 返回后、apply 前分别申请另一文件的首次通知。两个时点在 752 字节时都拒绝，在 768 字节时都接纳。这里验证的是日志上限内的逻辑预留，实际控制 I/O 失败与文件系统空间另行处理。回执见 `/Users/liusinan/.codex/artifacts/unified-wal/arena-quarantine-close-parent-4b4e9699`。
+
 ### 运行期终态索引与坐标回收
 
 2026-10-04，隔离图新增 `reclaimTerminalEntries(IndexCheckpointRequest)`，复用既有 checkpoint 的固定原 worker 集、DATA 票据/I/O、native 单 CF 与持久 coverage 发布。普通 checkpoint 的行为保持原范围；本入口在每个原 owner 已将 DATA/prefix/hot 全部交给实际 query-visible native index 后暂停 Put。存在未终结的 Put、未发布批次或 owner 拒绝时，解冻已暂停的部分并返回 TRANSIENT_UNAVAILABLE，不删除行或释放坐标。没有清理线程、另一套调度队列或逐 entry 控制记录。

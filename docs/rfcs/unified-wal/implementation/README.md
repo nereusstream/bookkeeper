@@ -273,6 +273,8 @@ DATA durable → hot locator → local result
 
 [固定多 Arena 的统一本地 owner](local-storage/README.md#固定多-arena-的统一本地-owner) 接通一组全局 worker/I/O/input 和每 Arena 独立的分配、DATA、索引及恢复。整图预算在打开资源前检查，健康重开使用同一批持锁预检。受保护 FREE 限于本地能力。已采用且从 schema 3 冷启的图可[自动或显式在线轮转受压的共享 Bookie](local-storage/README.md#已接续共同-bookie-的在线显式轮转)。已从 schema 4 恢复的 Arena 可[有界排空后自动或显式在线轮转控制日志](local-storage/README.md#已接续-arena-的在线显式轮转)。成功后均在原注册下恢复 SDK 服务。步骤 10 的长期压力、维护协同和共享 filesystem 预算仍待验收。
 
+Arena 的[故障隔离与 CLOSE 预留](local-storage/README.md#复用分配下的故障隔离与-close-预留)在 DATA 入队前按已生效及在途的复用分配核算关闭记录，另计各文件的隔离通知和轮转提交。控制日志余量不足时拒绝新的预留，保留已有通知。
+
 已接续的 owned manifest 启动时用 `DiskChecker` 检查实际根。发布前由原 cold executor 完成一次有效的[共享文件系统采样](local-storage/README.md#已接续-manifest-的共享文件系统低余量基线)，发布后按原配置周期刷新。普通 ADD 在重复判定之后、组批前读取采样状态。警告线只告警，超过硬线后新坐标暂拒，低于恢复低水位才重新接纳。已接纳的数据、恢复、读、必要控制和原注册保持其原有路径。Arena 内部维护块和控制日志预留各自约束对应资源。RFC-0003 §13.1 的并发 SST/flush/compaction 及控制轮转所需文件系统字节预留仍待完成。
 
 [共享 Bookie 双槽轮转的同盘测量](local-storage/README.md#共享文件系统压力下的-bookie-双槽轮转空间)已在前台比例暂拒期间验证一次真实 schema 3 在线切代。旧活动代回收以前，两槽和新旧 journal 并存时，同盘可用空间在采样中少了 12,288 字节。该测试记录单次轮转的文件占用及独立的 codec 逻辑上界。并发维护的文件系统字节预算仍需验证。

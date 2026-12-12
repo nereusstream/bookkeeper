@@ -16309,6 +16309,179 @@ public class SegmentBookieControlLogTest {
     }
 
     @Test
+    public void reusedTailAndQuarantineMustBothFitBeforeDataSubmission() throws Exception {
+        for (int remaining : new int[] {768, 752}) {
+            var config = coverageRecoveryConfig("reused-quarantine-" + remaining);
+            var journal = config.directory().resolve("arena-control");
+            long limit = REUSED_GRANT_END + remaining;
+            boolean submitted;
+            try (var arenaFiles = IsolatedSegmentFiles.create(config, identity());
+                    var arena = SegmentArenaControlLog.open(config, identity(), limit);
+                    var bookie = SegmentBookieControlLog.open(config, identity(), 1024 * 1024,
+                            key((byte) 3), VALIDATOR)) {
+                bookie.submitBatch(List.of(install(1, (byte) 5), activate(2)));
+                var grant = prepareReusedGrant(arenaFiles, arena, bookie);
+                assertEquals(SegmentArenaControlLog.Status.APPLIED_DURABLE,
+                        arena.submitBatch(List.of(grant)).get(0).status());
+                assertEquals(List.of(grant), arena.currentReusedAllocations());
+                assertEquals(remaining, limit - Files.size(journal));
+                assertEquals(grant.allocationId(), arenaFiles.appendAddress(arena, 0,
+                        new Generation(1), 1, 4096).allocation());
+                var group = SegmentExecutionGroup.start(config, new SegmentExecutionGroup.Settings(
+                        1, 2, 2, 1, 4096, 4096, 12287, Duration.ofSeconds(5)));
+                var owner = group.owner(0);
+                var allocator = new SegmentArenaControlDriver(owner, group.io(), arena);
+                var driver = new SegmentDataPhysicalDriver(0, owner, group.io(), arenaFiles, arena,
+                        new SegmentPhysicalPrefix(owner, 0, new Generation(1), 1, 4),
+                        new SegmentHotDirectory(owner, config, identity(), 4));
+                var results = new CopyOnWriteArrayList<SegmentDataPhysicalDriver.NormalResult>();
+                var failure = new AtomicReference<Throwable>();
+                var done = new CountDownLatch(1);
+                arenaFiles.dataIo = new SegmentFileIo(Integer.MAX_VALUE, -1, 1, false);
+                try {
+                    var batcher = refillingBatcher(driver, owner, bookie, allocator, 1);
+                    var input = sourceInput(group, context(), 1);
+                    submitted = batcher.submit(input, bookie.admitNormal(context(), filled(20, (byte) 5)).orElseThrow(),
+                            collectNormal(results, failure, done));
+                    if (submitted) {
+                        assertTrue(done.await(5, TimeUnit.SECONDS));
+                        assertEquals(SegmentDataPhysicalDriver.NormalStatus.UNKNOWN, results.get(0).status());
+                        assertNotNull(failure.get());
+                    }
+                    assertTrue(group.shutdown(Duration.ofSeconds(5)));
+                    assertInputResourcesRetired(input);
+                    assertEquals(0, group.inputs().usedBytes());
+                    assertNull(owner.failure());
+                } finally {
+                    assertTrue(group.shutdown(Duration.ofSeconds(5)));
+                }
+                var cause = failure.get() == null ? null : failure.get().getCause();
+                System.out.printf("UW_REUSED_QUARANTINE limit=%d remaining=%d submitted=%s forces=%d"
+                                + " durable=%s rotation=%s journal=%d failure=%s suppressed=%s%n",
+                        limit, remaining, submitted, arenaFiles.dataIo.forces, arena.hasDurableQuarantine(0),
+                        arena.rotationRequired(), Files.size(journal), cause,
+                        cause == null ? "[]" : Arrays.toString(cause.getSuppressed()));
+                if (submitted) {
+                    assertEquals(1, arenaFiles.dataIo.forces);
+                    assertEquals("Injected force failure", cause.getMessage());
+                    assertThrows(IOException.class, arenaFiles::close);
+                } else {
+                    assertTrue(results.isEmpty());
+                    assertTrue(arena.rotationRequired());
+                    assertEquals(4096, arenaFiles.nextOffset(0));
+                    assertEquals(0, arenaFiles.dataIo.writes);
+                    assertEquals(REUSED_GRANT_END, Files.size(journal));
+                    arenaFiles.close();
+                    assertEquals(REUSED_GRANT_END + 192, Files.size(journal));
+                }
+            }
+            try (var replay = SegmentArenaControlLog.open(config, identity(), limit)) {
+                System.out.printf("UW_REUSED_REPLAY remaining=%d durable=%s unclosed=%s%n",
+                        remaining, replay.hasDurableQuarantine(0), replay.hasUnclosedDataSession());
+                assertEquals(remaining == 768, submitted);
+                assertEquals(submitted, replay.hasDurableQuarantine(0));
+                assertEquals(submitted, replay.hasUnclosedDataSession());
+                if (submitted) {
+                    assertEquals(REUSED_GRANT_END + 160, Files.size(journal));
+                    assertFalse(replay.dataFileAvailable(0));
+                }
+            }
+        }
+    }
+
+    @Test
+    public void otherFileQuarantineAccountsForReusedGrantBeforeApply() throws Exception {
+        for (int remaining : new int[] {768, 752}) {
+            var config = new IsolatedSegmentConfig(temporary.getRoot().toPath().resolve("pending-reuse-" + remaining),
+                    1, 4, 2, 4L * 1024 * 1024, 4096, 1024, 16, "FILE_CHANNEL", "OFF", "SYSTEM", "PARK");
+            var journal = config.directory().resolve("arena-control");
+            var held = new AtomicBoolean();
+            var atForce = new CountDownLatch(1);
+            var release = new CountDownLatch(1);
+            var controlIo = new SegmentFileIo(Integer.MAX_VALUE, -1, -1, false, () -> {
+                if (held.get()) {
+                    atForce.countDown();
+                    await(release);
+                }
+            });
+            try (var files = IsolatedSegmentFiles.create(config, identity());
+                    var arena = SegmentArenaControlLog.open(config, identity(),
+                            REUSED_GRANT_END + remaining, controlIo);
+                    var bookie = SegmentBookieControlLog.open(config, identity(), 1024 * 1024,
+                            key((byte) 3), VALIDATOR)) {
+                var grant = prepareReusedGrant(files, arena, bookie);
+                var group = SegmentExecutionGroup.start(config, new SegmentExecutionGroup.Settings(
+                        1, 2, 4, 1, 4096, 4096, 12287, Duration.ofSeconds(5)));
+                var allocator = new SegmentArenaControlDriver(group.owner(0), group.io(), arena);
+                try {
+                    if (remaining < 768) {
+                        try (var prior = allocator.reserveFailure(1)) {
+                            assertNotNull(prior);
+                            assertThrows(SegmentControlCapacityException.class,
+                                    () -> arena.appendDurably(List.of(grant)));
+                            assertEquals(REUSED_GRANT_END - 192, Files.size(journal));
+                        }
+                    }
+                    held.set(true);
+                    var write = new FutureTask<>(() -> arena.appendDurably(List.of(grant)));
+                    new Thread(write, "reused-grant-append").start();
+                    boolean duringForce;
+                    try {
+                        assertTrue(atForce.await(5, TimeUnit.SECONDS));
+                        assertEquals(REUSED_GRANT_END, Files.size(journal));
+                        try (var notice = allocator.reserveFailure(1)) {
+                            duringForce = notice != null;
+                        }
+                    } finally {
+                        release.countDown();
+                    }
+                    var durable = write.get(5, TimeUnit.SECONDS);
+                    assertTrue(arena.currentReusedAllocations().isEmpty());
+                    boolean beforeApply;
+                    try (var notice = allocator.reserveFailure(1)) {
+                        beforeApply = notice != null;
+                    }
+                    assertEquals(SegmentArenaControlLog.Status.APPLIED_DURABLE,
+                            arena.applyDurable(durable).get(0).status());
+                    assertEquals(List.of(grant), arena.currentReusedAllocations());
+                    System.out.printf("UW_REUSED_PENDING remaining=%d duringForce=%s beforeApply=%s%n",
+                            remaining, duringForce, beforeApply);
+                    assertEquals(remaining == 768, duringForce);
+                    assertEquals(remaining == 768, beforeApply);
+                } finally {
+                    release.countDown();
+                    assertTrue(group.shutdown(Duration.ofSeconds(5)));
+                    files.close();
+                }
+                assertEquals(REUSED_GRANT_END + 192, Files.size(journal));
+            }
+        }
+    }
+
+    // File header, OPEN, initial allocation, empty FREE, 24 idempotent allocations and the new grant.
+    private static final long REUSED_GRANT_END = 4096 + 160 + 192 + 272 + 24 * 192 + 192;
+
+    private static SegmentArenaControlLog.Allocation prepareReusedGrant(IsolatedSegmentFiles files,
+            SegmentArenaControlLog arena, SegmentBookieControlLog bookie) throws Exception {
+        files.startSession(arena);
+        var original = reclaimableAllocation(101, 4096);
+        arena.submitBatch(List.of(original));
+        try (var free = arena.prepareFree(new UUID(0, 301), 101, files, bookie, ByteBuffer.allocate(4096))) {
+            assertEquals(SegmentArenaControlLog.Status.APPLIED_DURABLE,
+                    arena.submitBatch(List.of(free)).get(0).status());
+        }
+        for (int i = 0; i < 2; i++) {
+            for (var result : arena.submitBatch(java.util.Collections.nCopies(12, original))) {
+                assertEquals(SegmentArenaControlLog.Status.ALREADY_DURABLE, result.status());
+            }
+        }
+        var grant = arena.planPools(List.of(new SegmentArenaControlLog.PoolRequest(0, new Generation(1), 1, 1)))
+                .get(0).orElseThrow();
+        assertEquals(2, grant.expectedGeneration());
+        return grant;
+    }
+
+    @Test
     public void reusedPartialWriteAndForceFailureKeepOpenSessionUnrecoverable() throws Exception {
         for (boolean partial : new boolean[] {true, false}) {
             IsolatedSegmentConfig config = coverageRecoveryConfig("failed-reused-" + partial);
