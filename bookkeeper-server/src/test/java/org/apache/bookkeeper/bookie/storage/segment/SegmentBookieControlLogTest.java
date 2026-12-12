@@ -17701,7 +17701,13 @@ public class SegmentBookieControlLogTest {
                     cuts.add(new SegmentHotDirectory.IndexCut(new SegmentDataRecovery.StreamCoverage(
                             shard, new Generation(1), 1, 0), 0));
                 }
-                return index.checkpointRuntime(cuts, arena, bookie, new SegmentFileIo());
+                var charges = new AtomicInteger();
+                var coverage = index.checkpointRuntime(cuts, arena, bookie, new SegmentFileIo(), () -> {
+                    assertFalse(Thread.holdsLock(index));
+                    charges.incrementAndGet();
+                });
+                assertEquals(1, charges.get());
+                return coverage;
             } finally {
                 FutureTask<Void> resume = new FutureTask<>(() -> {
                     hot.resumeIndexAfterCheckpoint();

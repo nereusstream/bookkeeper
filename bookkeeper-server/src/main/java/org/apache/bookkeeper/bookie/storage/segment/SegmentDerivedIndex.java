@@ -490,10 +490,35 @@ final class SegmentDerivedIndex implements AutoCloseable {
         }
     }
 
+    /** A failed publication can leave a complete page. Account for it after leaving the index monitor. */
+    private static final class PageWrite implements AutoCloseable {
+        private final Runnable account;
+        private boolean started;
+
+        PageWrite(Runnable account) {
+            this.account = account;
+        }
+
+        @Override
+        public void close() {
+            if (started) {
+                account.run();
+            }
+        }
+    }
+
+    Coverage checkpointRuntime(List<SegmentHotDirectory.IndexCut> cuts, SegmentArenaControlLog arena,
+                               SegmentBookieControlLog bookie, SegmentFileIo io, Runnable accountPage)
+            throws IOException {
+        try (var page = accountPage == null ? null : new PageWrite(accountPage)) {
+            return checkpointRuntimeLocked(cuts, arena, bookie, io, page);
+        }
+    }
+
     /** All original owners paused maintenance after fully indexing their captured DATA prefixes. */
-    synchronized Coverage checkpointRuntime(List<SegmentHotDirectory.IndexCut> cuts,
-                                              SegmentArenaControlLog arena, SegmentBookieControlLog bookie,
-                                              SegmentFileIo io) throws IOException {
+    private synchronized Coverage checkpointRuntimeLocked(List<SegmentHotDirectory.IndexCut> cuts,
+            SegmentArenaControlLog arena, SegmentBookieControlLog bookie, SegmentFileIo io, PageWrite page)
+            throws IOException {
         requireOpen();
         if (!arena.matchesScope(config, identity)) {
             throw new IOException("Runtime index checkpoint needs the complete original owner set");
@@ -566,7 +591,7 @@ final class SegmentDerivedIndex implements AutoCloseable {
             }
         }
         pendingCoverage = new Coverage(0, indexGeneration, arenaCut, bookieCut, expected, streams);
-        return checkpoint(io, false);
+        return checkpoint(io, false, page);
     }
 
     /** Bounded native deletion while every original index owner and Bookie entry admission is paused. */
@@ -689,10 +714,10 @@ final class SegmentDerivedIndex implements AutoCloseable {
 
     /** Flush the single CF, then force a bounded independent coverage page. Never publish a memtable cut. */
     synchronized Coverage checkpoint(SegmentFileIo io) throws IOException {
-        return checkpoint(io, true);
+        return checkpoint(io, true, null);
     }
 
-    private Coverage checkpoint(SegmentFileIo io, boolean failOnPublicationError) throws IOException {
+    private Coverage checkpoint(SegmentFileIo io, boolean failOnPublicationError, PageWrite page) throws IOException {
         requireOpen();
         Objects.requireNonNull(io, "io");
         if (pendingCoverage == null) {
@@ -715,7 +740,11 @@ final class SegmentDerivedIndex implements AutoCloseable {
             publishing = true;
             try (FileChannel file = FileChannel.open(target, StandardOpenOption.CREATE, StandardOpenOption.READ,
                     StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS)) {
-                io.writeFully(file, encodePublication(scope, published, contents.digest()), 0);
+                var encoded = encodePublication(scope, published, contents.digest());
+                if (page != null) {
+                    page.started = true;
+                }
+                io.writeFully(file, encoded, 0);
                 file.truncate(COVERAGE_BYTES);
                 io.force(file, true);
             }

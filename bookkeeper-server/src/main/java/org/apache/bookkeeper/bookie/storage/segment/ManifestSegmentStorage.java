@@ -3361,11 +3361,11 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
                 var check = indexPageCheck(member, () -> manifestCompaction == this);
                 checkpoint = new IsolatedSegmentStorage.IndexCheckpoint(observed, io, cleanup, execution,
                         settings.workers(), member.files, member.arena, bookie, member.index, hot, lease -> {
-                            var published = check.prepare(lease);
-                            if (cleanup && published == null) {
+                            var accountPage = check.prepare(lease);
+                            if (cleanup && accountPage == null) {
                                 initialPageRefused = true;
                             }
-                            return published;
+                            return accountPage;
                         }, ignored -> { });
             }
             checkpoint.start();
