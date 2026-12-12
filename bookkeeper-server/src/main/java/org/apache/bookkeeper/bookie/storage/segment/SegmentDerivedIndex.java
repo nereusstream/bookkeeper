@@ -129,7 +129,7 @@ final class SegmentDerivedIndex implements AutoCloseable {
     private final Options options;
     private final WriteOptions writes;
     private final FlushOptions flush;
-    private RocksDB db;
+    private final RocksDB db;
     private UUID indexGeneration;
     private Coverage pendingCoverage;
     private boolean closed;
@@ -1011,6 +1011,24 @@ final class SegmentDerivedIndex implements AutoCloseable {
         requireOpen();
         if (!config.sameStorageScope(expected) || !identity.equals(storage) || db == null) {
             throw new IOException("Original derived index scope or recovery is unavailable");
+        }
+    }
+
+    // Only the drained manifest CONTROL ticket may borrow this DB. Close waits for that ticket.
+    // Neither native operation may hold the index monitor while waiting for background work.
+    void pauseBackgroundWork() throws IOException {
+        try {
+            db.pauseBackgroundWork();
+        } catch (RocksDBException failure) {
+            throw new IOException("Cannot pause derived index at " + directory(config), failure);
+        }
+    }
+
+    void continueBackgroundWork() throws IOException {
+        try {
+            db.continueBackgroundWork();
+        } catch (RocksDBException failure) {
+            throw new IOException("Cannot resume derived index at " + directory(config), failure);
         }
     }
 

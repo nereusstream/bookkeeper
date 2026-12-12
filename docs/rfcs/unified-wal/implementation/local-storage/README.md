@@ -1357,7 +1357,7 @@ Arena 身份查询回归、原 Bookie 身份查询回归和显式 Arena 轮转�
 
 共同 Bookie 和指定 Arena 的显式、自动在线轮转共用一次交接。排空窗口中，原请求和索引任务仍能完成。轮转取得控制驱动预留后，在各 worker 的票据锁下复核 DATA 和 CONTROL 都没有未归还的票据，并暂停新的索引提交。若 Put 先入队且尚未终结，轮转退回。若轮转先取得排除，定位和对应的 hot 额度保留，等待下一轮提交。两条路径均不在票据锁内做文件 I/O。
 
-未交接的尝试只释放已取得的预留。已交接的操作在实际 CONTROL 工作返回、原 lease 和文件保护释放后恢复索引提交，并唤醒各 worker。成功和首写前空间拒绝都沿该出口返回。调用方超时、关闭或退休沿用原停止准入和实际排空流程，超时本身不释放排除，释放也不重新开启已停止的服务。该保护限于 Java 提交路径，不暂停 RocksDB 自己的 flush 或 compaction，不能代替同盘物理空间预留。
+未交接的尝试只释放已取得的预留。已交接的操作在实际 CONTROL 工作返回、原 lease 和文件保护释放后恢复索引提交，并唤醒各 worker。成功和首写前空间拒绝都沿该出口返回。调用方超时、关闭或退休沿用原停止准入和实际排空流程，超时本身不释放排除，释放也不重新开启已停止的服务。这一层只排除 Java 提交，同盘 RocksDB 的后台工作由下文的原生暂停处理。
 
 `adoptedManifestDefersLateIndexPutUntilOnlineRotationFinishes` 使用两个 worker、真实 SDK 写入、G1 删除压力和原 RocksDB。单笔 ADD 返回时还可能有 Arena 故障通知票据待归还。回归让两笔 ADD 先后完成，再在第一笔 Put 实际终结、第二笔待提交的间隙推进轮转。父版在第一槽写入前已能查到第二笔。修复后此时查询为空，worker 1 进入 park。轮转结束后没有新请求或 owner 查询，第二笔自动进入 RocksDB，pending 和 hot 候选归零，SDK 读回相同 payload。Bookie 从 cut 108 发布 root 110，随后在 111 应用原 G1 DELETE。
 
@@ -1365,7 +1365,7 @@ Arena 身份查询回归、原 Bookie 身份查询回归和显式 Arena 轮转�
 
 #### 控制空间检查前暂停同盘 RocksDB 的受控实验
 
-在 `0afd3f87eb` 上临时接入原生暂停，验证共同 Bookie 在线轮转的可行性。探针已撤回，当前实现仍只排除 Java 索引提交。RocksDB 日志记录版本 9.9.3 和 Git 提交 `14d3046a53dd`。该版 [DBImpl](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/db/db_impl/db_impl_compaction_flush.cc#L1559-L1584) 的 `PauseBackgroundWork` 等待已调度的 flush、compaction 和底层 compaction 归零，再增加后台暂停计数，调用没有期限参数。[后台调度](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/db/db_impl/db_impl_compaction_flush.cc#L2678-L2688)在该计数非零时返回。每次成功暂停需要一次对应的 `ContinueBackgroundWork`，最后一次恢复才重新调度。未暂停就恢复会返回错误，[JNI](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/java/rocksjni/rocksjni.cc#L2737-L2757) 将非成功状态转为异常。
+在 `0afd3f87eb` 上临时接入原生暂停，验证共同 Bookie 在线轮转的可行性。探针已撤回。RocksDB 日志记录版本 9.9.3 和 Git 提交 `14d3046a53dd`。该版 [DBImpl](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/db/db_impl/db_impl_compaction_flush.cc#L1559-L1584) 的 `PauseBackgroundWork` 等待已调度的 flush、compaction 和底层 compaction 归零，再增加后台暂停计数，调用没有期限参数。[后台调度](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/db/db_impl/db_impl_compaction_flush.cc#L2678-L2688)在该计数非零时返回。每次成功暂停需要一次对应的 `ContinueBackgroundWork`，最后一次恢复才重新调度。未暂停就恢复会返回错误，[JNI](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/java/rocksjni/rocksjni.cc#L2737-L2757) 将非成功状态转为异常。
 
 实验沿用终态清理和目标物理删除触发的第 4 个 L0 文件，测试监听器在原生 job 7 的 `onCompactionBegin` 暂停该任务。Java 索引提交已暂停，Bookie lease 和各 DATA 文件保护已取得。原 CONTROL I/O 线程按启动时绑定的控制根及索引目录身份复核设备号，依次暂停同一 512 MiB APFS 镜像上的空 Arena 2 和有数据的 Arena 1，未暂停另一 128 MiB 镜像上的 Arena 0。进入 JNI 时不持有 storage gate、Bookie、Arena 或索引 monitor。线程栈显示正在等待 Arena 1 的原生暂停返回，原 scheduler 继续执行，轮转还未查询 FileStore 可用量或写文件。
 
@@ -1373,6 +1373,22 @@ Arena 身份查询回归、原 Bookie 身份查询回归和显式 Arena 轮转�
 - 自动轮转中，让同一个等待跨过 3 秒期限。原会话撤销 writable 和 service-info 后，250 ms 关闭返回未排空。7 把文件锁、3 个 DB 句柄、原 CONTROL 票据和接收额度仍保留。释放 job 7 后，迟到的暂停成功返回，探针复核发现原操作已过期，逆序恢复两库。轮转空间读取和写入均为零。最终关闭释放全部句柄、锁和接收额度。
 
 两次使用同一临时补丁和同一测试方法，分别验证显式重试和自动超时。没有模拟暂停或恢复 API 抛错，未验证指定 Arena 轮转、永久挂起、OS 或外部写入者，也未建立物理预留。撤回探针后原源码哈希、test-compile、Spotless 和 Checkstyle 通过。补丁、原生调用时序、日志和 XML 在 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-native-pause-parent-0afd3f87`。
+
+#### 在线轮转暂停同盘索引的后台工作
+
+已接续的 schema 3 Bookie 和 schema 4 Arena 共用 `OnlineControlRotation`。原 worker 暂停 Java 索引提交、共同 Bookie lease 和各 DATA 保护均已取得后，CONTROL I/O 线程复用启动时绑定的目录身份。它按本次控制根的设备号逐一选择同盘的原索引实例，包括没有映射 shard 的 Arena。不同盘的库不暂停。周期使用率采样不提供此次轮转所需的实时空间或暂停证明。
+
+等待 `pauseBackgroundWork` 时不持有 storage gate、控制日志或索引 monitor。每次成功返回先把原索引写入按成员数预留的数组，再复核活性、期限和路径身份。读取轮转可用量前再次核对设备和暂停对象，首写仍需通过原身份、授权与控制前驱检查。操作结束时，在同一 CONTROL I/O 内逆序调用 `continueBackgroundWork`，范围仅限已确认暂停的实例。部分获取、固定容量拒绝、空间暂拒、写入失败和切代复核都走此出口。
+
+恢复一个库失败时仍尝试其余库，保留原始错误和各次恢复失败。暂停或恢复失败会停止准入并撤销注册，已经切换的根不会回滚。只有全部恢复成功的普通空间暂拒才沿用原重试语义。等待跨过期限时可以先撤注册，DB、锁和票据等实际 I/O 排空后才释放。原生调用永久不返回时没有强制回收保证。该排除只覆盖本实例选中设备上的派生索引后台任务，不预订文件系统字节，也不约束其他进程。
+
+正式回归复用原三 Arena 夹具。用 `bookkeeper.test.arenaRotationScratch` 将一个成员放到独立的 256 MiB APFS 卷，其余成员和共同 Bookie 使用 1 GiB 测试卷。Bookie 场景把 Arena 0 放到异盘，轮转查空间时确认只暂停了 Arena 1 和无 shard 的 Arena 2。指定 Arena 场景把 Arena 1 放到异盘，只暂停该库，原注册下按新采样自动重试。
+
+Bookie 场景在打开目标库时附加测试监听器，让真实自动 compaction 在开始回调中等待。原生暂停在途时，原调度器仍能推进，轮转没有查空间或写文件。放行后，受控不足触发零写暂拒，显式重试等原 CONTROL 票据交还后执行。切代 3→4 后原库继续写入并完成 flush。超时变体在任务未放行时撤注册，短时关闭保留 DB、锁和票据，迟到返回后才完成关闭。
+
+另两项故障测试只在 Java 包装层注入异常。第三库暂停前抛错时依次恢复 1、0。三库都暂停、空间暂拒且库 1 实际恢复后抛错时，恢复顺序仍为 2、1、0。两者均撤注册，后者保留空间暂拒及恢复异常。没有实测 JNI 自身失败或 DB 始终无法恢复的情况。
+
+首次联合运行中，测试收到空间暂拒后立即重试，遇到原 CONTROL 回调尚可占用票据的窗口。测试改为等票据交还后重试一次。最终同一 reactor 的 8 项 socket、1 项编码计划和 2 项采样测试通过，零失败、错误、跳过或重试。原目标健康冷启后读回了恢复索引工作后追加的 entry 1。Spotless 与 Checkstyle 通过。分版源码、首次失败和最终回执见 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-native-index-rotation-parent-de094577`。
 
 #### 已接续 manifest 的目标物理删除回执
 

@@ -86,6 +86,15 @@ final class ManifestFilesystemPressure {
             shardDevices = List.copyOf(shardDevices);
         }
 
+        BoundPath directory(Path root) throws IOException {
+            for (var bound : paths) {
+                if (bound.directory() && bound.path().equals(root)) {
+                    return bound;
+                }
+            }
+            throw new IOException("Directory outside the original manifest filesystem scope: " + root);
+        }
+
         Map<Long, DeviceSpace> sample(SpaceReader spaceReader) throws IOException {
             var devices = new LinkedHashMap<Long, BoundPath>();
             for (BoundPath path : paths) {
@@ -180,6 +189,14 @@ final class ManifestFilesystemPressure {
 
     long usableBytes(FileStore store) throws IOException {
         return spaceReader.usableBytes(store);
+    }
+
+    /** Only the initial sample binds paths. Refreshes keep that scope and replace the usage observation. */
+    synchronized Scope boundScope() throws IOException {
+        if (retired || scope == null) {
+            throw new IOException("Manifest filesystem scope is not active");
+        }
+        return scope;
     }
 
     void useSpaceReaderForTest(SpaceReader reader) {

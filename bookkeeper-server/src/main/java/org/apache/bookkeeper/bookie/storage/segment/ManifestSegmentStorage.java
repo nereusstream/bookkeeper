@@ -26,6 +26,7 @@ import java.io.InterruptedIOException;
 import java.net.InetSocketAddress;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.FileStore;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.NoSuchFileException;
@@ -2941,6 +2942,7 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
         return base.withRecoveryDependencies(manifest.arenas().size(), maximumRows)
                 .withAdditionalData(manifestImageDataBytes())
                 .withAdditionalControl(SegmentControlCapacity.sum(
+                        SegmentControlCapacity.Layout.hotSpot().refs(manifest.arenas().size()),
                         manifestContinuationControlBytes(manifest, controlLogBytes, pendingEntries),
                         SegmentArenaControlLog.controlCapacity(SegmentControlCapacity.Layout.hotSpot(),
                                 controlLogBytes, pendingEntries, manifest.arenas().stream()
@@ -4146,6 +4148,9 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
         private final CompletableFuture<Boolean> result = new CompletableFuture<>();
         private final IsolatedSegmentFiles.ReclamationGuard[] paused = new IsolatedSegmentFiles.ReclamationGuard[
                 members.size()];
+        private final SegmentDerivedIndex[] pausedIndexes = new SegmentDerivedIndex[members.size()];
+        private ManifestFilesystemPressure.Scope filesystems;
+        private ManifestFilesystemPressure.BoundPath controlRoot;
         private int arenaReservations;
         private int pausedWorkers;
         private SegmentBookieControlLog.ReclamationLease lease;
@@ -4181,9 +4186,97 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
                 }
             }
             var io = rotationIo.get();
+            Throwable failure = null;
+            try {
+                pauseIndexes();
+                rotateJournal(io);
+            } catch (IOException | RuntimeException | Error failed) {
+                failure = failed;
+                throw failed;
+            } finally {
+                resumeIndexes(failure);
+            }
+        }
+
+        private void pauseIndexes() throws IOException {
+            try {
+                requireLive();
+                filesystems = owner.service.rotationFilesystemScope();
+                controlRoot = filesystems.directory((target == null ? control : target.config).directory());
+                // Include open indexes with no mapped shard. DATA and its index need not share a device.
+                for (int i = 0; i < members.size(); i++) {
+                    var member = members.get(i);
+                    var path = filesystems.directory(SegmentDerivedIndex.directory(member.config));
+                    path.requireCurrent();
+                    if (path.identity().device() != controlRoot.identity().device()) {
+                        continue;
+                    }
+                    var index = member.index;
+                    index.requireStartupRecovered(member.config, member.identity);
+                    controlRoot.requireCurrent();
+                    requireLive();
+                    index.pauseBackgroundWork();
+                    pausedIndexes[i] = index;
+                    requireLive();
+                    path.requireCurrent();
+                    controlRoot.requireCurrent();
+                }
+                requireLive();
+            } catch (IOException | RuntimeException | Error failed) {
+                authorityLost = true;
+                throw failed;
+            }
+        }
+
+        private void resumeIndexes(Throwable primary) throws IOException {
+            IOException lost = null;
+            for (int i = pausedIndexes.length - 1; i >= 0; i--) {
+                if (pausedIndexes[i] == null) {
+                    continue;
+                }
+                try {
+                    pausedIndexes[i].continueBackgroundWork();
+                } catch (IOException | RuntimeException | Error failed) {
+                    authorityLost = true;
+                    // A failed resume must not escape as a retryable pre-write capacity refusal.
+                    if (lost == null) {
+                        lost = new IOException("Cannot restore manifest index background work", primary);
+                    }
+                    lost.addSuppressed(failed);
+                }
+            }
+            if (lost != null) {
+                throw lost;
+            }
+        }
+
+        private void requireIndexDevices() throws IOException {
+            controlRoot.requireCurrent();
+            for (int i = 0; i < members.size(); i++) {
+                var member = members.get(i);
+                var path = filesystems.directory(SegmentDerivedIndex.directory(member.config));
+                path.requireCurrent();
+                if (path.identity().device() == controlRoot.identity().device() && pausedIndexes[i] != member.index) {
+                    throw new IOException("Online rotation lost its original paused index");
+                }
+            }
+        }
+
+        private long usableBytes(FileStore store) throws IOException {
+            try {
+                requireIndexDevices();
+                requireLive();
+            } catch (IOException | RuntimeException failed) {
+                authorityLost = true;
+                throw failed;
+            }
+            return owner.service.usableFilesystemBytes(store);
+        }
+
+        private void rotateJournal(SegmentFileIo io) throws IOException {
             if (target == null) {
                 var permit = new BookieHistoryRotation(bookie, bookie.retainedManifestCut(), this::checkAuthority,
-                        owner.service::usableFilesystemBytes, this::requireLive);
+                        this::usableBytes, this::requireLive);
                 root = bookie.rotateManifestBookie(io, permit);
                 verifyContinuationBookieRotation(history.startup(), history.recovery(), history.paths(),
                         permit.history(), root);
@@ -4191,7 +4284,7 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
                 int ordinal = members.indexOf(target);
                 var permit = new ArenaHistoryRotation(target.arena, ordinal, history.startup().maximumRows(),
                         lease.cut(), history.recovery(), history.openVector(), this::checkAuthority,
-                        owner.service::usableFilesystemBytes, this::requireLive);
+                        this::usableBytes, this::requireLive);
                 root = target.arena.rotateOpenManifestContinuation(io, permit, paused[ordinal]);
                 try (var actual = openContinuationArena(target, history.startup(), history.recovery(), ordinal, true)) {
                     target.arena.verifyOpenManifestRoot(actual, root, permit);
@@ -4215,6 +4308,7 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
                     throw new IOException("Online manifest control rotation lost its original native scope");
                 }
                 publication.requireOnlineRegistration(deadline);
+                requireIndexDevices();
                 if (!history.paths().equals(recoveryPathIdentities())) {
                     throw new IOException("Online manifest control rotation lost its locked paths");
                 }
