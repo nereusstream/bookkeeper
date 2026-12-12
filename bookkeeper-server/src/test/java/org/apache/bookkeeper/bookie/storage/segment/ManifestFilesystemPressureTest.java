@@ -118,6 +118,21 @@ public class ManifestFilesystemPressureTest {
             assertTrue(pressure.hasUsableBytesAfter(device, exact, refused));
             pressure.initial(System.nanoTime() + TimeUnit.SECONDS.toNanos(5)).get();
             assertTrue(pressure.admits(0));
+            pressure.indexPageSpace(device, budget);
+            assertTrue(pressure.admits(0));
+            pressure.indexPageSpace(device, budget - 1);
+            pressure.setRotationMinimums(List.of(), null);
+            assertFalse(pressure.admits(0));
+            if (other != null) {
+                assertTrue(pressure.admits(1));
+            }
+            var larger = new ManifestFilesystemPressure.RotationMinimum(device, budget + 1, System.nanoTime());
+            pressure.setRotationMinimums(List.of(larger), null);
+            pressure.indexPageSpace(device, 0);
+            pressure.initial(System.nanoTime() + TimeUnit.SECONDS.toNanos(5)).get();
+            assertFalse(pressure.admits(0));
+            pressure.setRotationMinimums(List.of(), null);
+            assertTrue(pressure.admits(0));
         } finally {
             pressure.stop();
             scheduler.shutdown();

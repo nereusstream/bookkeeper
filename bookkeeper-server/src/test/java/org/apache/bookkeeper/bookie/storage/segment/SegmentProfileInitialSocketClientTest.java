@@ -19909,6 +19909,11 @@ public class SegmentProfileInitialSocketClientTest {
     }
 
     @Test
+    public void adoptedManifestRechecksSharedSpaceAfterCoveragePageRefusalAndPublication() throws Exception {
+        observeManifestNativeClosedCohort(ManifestClosedAudit.OWNED_SHARED_INDEX_PAGE);
+    }
+
+    @Test
     public void adoptedManifestProtectsRotationBytesBeforeFirstControlPressure() throws Exception {
         long total = Files.getFileStore(temporary.getRoot().toPath()).getTotalSpace();
         assumeTrue("32 KiB free must be distinguishable from a full filesystem at float precision",
@@ -20049,7 +20054,7 @@ public class SegmentProfileInitialSocketClientTest {
         OWNED_AUTO_ARENA_IDENTITY_TIMEOUT, OWNED_ONLINE_BOOKIE_INDEX, OWNED_PAUSE_FAILURE, OWNED_RESUME_FAILURE,
         OWNED_ONLINE_ARENA_ROTATION, OWNED_AUTO_ARENA_ROTATION, OWNED_ONLINE_ARENA_TIMEOUT,
         OWNED_ONLINE_ARENA_ROW_LIMIT, OWNED_ONLINE_ARENA_BYTE_LIMIT, OWNED_AUTO_ARENA_SLOW_POLL,
-        OWNED_SHARED_ARENA_BYTES, OWNED_ARENA_ROTATION_SPEND, OWNED_BEFORE_ARENA_PRESSURE,
+        OWNED_SHARED_ARENA_BYTES, OWNED_ARENA_ROTATION_SPEND, OWNED_SHARED_INDEX_PAGE, OWNED_BEFORE_ARENA_PRESSURE,
         OWNED_AUTO_FREE, OWNED_AUTO_FREE_READ_FAULT,
         OWNED_AUTO_FREE_DRAIN,
         OWNED_COMPACTION, OWNED_COMPACTION_PAGE_LIMIT, OWNED_COMPACTION_ROW_LIMIT,
@@ -20116,7 +20121,8 @@ public class SegmentProfileInitialSocketClientTest {
         }
 
         boolean sharedArenaPressure() {
-            return this == OWNED_SHARED_ARENA_BYTES || this == OWNED_ARENA_ROTATION_SPEND;
+            return this == OWNED_SHARED_ARENA_BYTES || this == OWNED_ARENA_ROTATION_SPEND
+                    || this == OWNED_SHARED_INDEX_PAGE;
         }
 
         boolean usesReusedTailFixtures() {
@@ -20406,7 +20412,8 @@ public class SegmentProfileInitialSocketClientTest {
                 }
                 assertNull(registry.readPeer(bookie).peer());
                 for (int i = 0; i < paths.size(); i++) {
-                    if (audit.reclaimsIndexCoordinates() && i == 0) {
+                    if ((audit.reclaimsIndexCoordinates() || audit == ManifestClosedAudit.OWNED_SHARED_INDEX_PAGE)
+                            && i == 0) {
                         var deleted = readPublicProfileMetadata(fixture, paths.get(i));
                         assertEquals(nativeBefore.get(i).birthZxid(), deleted.birthZxid());
                         assertTrue(deleted.version() > nativeBefore.get(i).version());
@@ -21378,6 +21385,15 @@ public class SegmentProfileInitialSocketClientTest {
                     assertTrue(index.get(dead, 0).isPresent());
                     assertTrue(index.get(live, 0).isPresent());
                     assertEquals(1, page.checks.get());
+                    var scope = page.pressure.boundScope();
+                    assertEquals(0, arena.onlineManifestRotationBudget());
+                    long minimum = scope.foregroundBudgets().get(page.device);
+                    assertEquals(SegmentDerivedIndex.COVERAGE_BYTES, minimum);
+                    if (!scope.shardDevices().get(1).contains(page.device)) {
+                        assertTrue(page.pressure.admits(1));
+                    }
+                    System.out.printf("UW_PAGE_MINIMUM device=%d rotation=0 foreground=%d neighbor=%s%n",
+                            page.device, minimum, page.pressure.admits(1));
                     assertReadPayload(direct, neighbor, bytes(900, 7));
                     assertReadPayload(direct, live, livePayload);
                     awaitIdentityRotationCondition(() -> !page.group.owner(0).hasPendingCommands()
@@ -21441,7 +21457,7 @@ public class SegmentProfileInitialSocketClientTest {
                 assertNotNull("Terminal cleanup did not publish the selected Arena's coordinate cut", coverage);
                 if (pageLimit) {
                     assertEquals(4, page.checks.get());
-                    page.pressure.useSpaceReaderForTest(java.nio.file.FileStore::getUsableSpace);
+                    page.awaitForegroundSample();
                 }
                 assertEquals(1, coverage.entries());
                 assertEquals(arenaCut, coverage.arenaCut());
@@ -21519,6 +21535,11 @@ public class SegmentProfileInitialSocketClientTest {
 
         CoveragePageSpace(SegmentManifestResourceService active, ManifestSegmentStorage storage,
                 ManifestWireLayout layout, int ordinal, SegmentDerivedIndex index) throws Exception {
+            this(active, storage, layout, ordinal, index, true);
+        }
+
+        CoveragePageSpace(SegmentManifestResourceService active, ManifestSegmentStorage storage,
+                ManifestWireLayout layout, int ordinal, SegmentDerivedIndex index, boolean separate) throws Exception {
             var service = manifestField(active, "service", SegmentManifestOwnedService.class);
             pressure = manifestField(service, "filesystemPressure", ManifestFilesystemPressure.class);
             group = manifestField(storage, "execution", SegmentExecutionGroup.class);
@@ -21527,7 +21548,7 @@ public class SegmentProfileInitialSocketClientTest {
             var config = layout.manifest().arenaConfig(layout.runtime(), ordinal);
             target = Files.getFileStore(config.directory());
             device = (long) Files.getAttribute(config.directory(), "unix:dev");
-            if (System.getProperty("bookkeeper.test.arenaRotationScratch") != null) {
+            if (separate && System.getProperty("bookkeeper.test.arenaRotationScratch") != null) {
                 assertNotEquals(Files.getFileStore(layout.manifest().controlDirectory()), target);
             }
             for (int slot = 0; slot < 2; slot++) {
@@ -21576,6 +21597,12 @@ public class SegmentProfileInitialSocketClientTest {
         void recover() {
             recovered.set(true);
             awaitDeviceSample(pressure, device, 4096);
+        }
+
+        void awaitForegroundSample() {
+            pressure.useSpaceReaderForTest(java.nio.file.FileStore::getUsableSpace);
+            awaitDeviceSample(pressure, device, SegmentDerivedIndex.COVERAGE_BYTES);
+            awaitIdentityRotationCondition(() -> pressure.admits(0), "Waiting for space after coverage publication");
         }
     }
 
@@ -22404,7 +22431,7 @@ public class SegmentProfileInitialSocketClientTest {
                         outcome = automatic.result(retryPage ? 3 : 1);
                         if (space != null) {
                             assertEquals(4, space.checks.get());
-                            space.pressure.useSpaceReaderForTest(java.nio.file.FileStore::getUsableSpace);
+                            space.awaitForegroundSample();
                         }
                         operation = automatic.operationId();
                         if (audit.limitsCompactionRows()) {
@@ -23995,6 +24022,8 @@ public class SegmentProfileInitialSocketClientTest {
         var configuration = new ServerConfiguration();
         if (spent || audit == ManifestClosedAudit.OWNED_BEFORE_ARENA_PRESSURE) {
             configuration.setDiskUsageThreshold(Math.nextDown(1f)).setDiskCheckInterval(spent ? 2000 : 100);
+        } else if (audit == ManifestClosedAudit.OWNED_SHARED_INDEX_PAGE) {
+            configuration.setDiskCheckInterval(200);
         }
         var budget = manifestWireBudget(ManifestSegmentStorage.manifestContinuationCapacity(layout.capacity(),
                 manifest, startup.maximumRows(), layout.limits().controlLogBytes(),
@@ -24029,6 +24058,10 @@ public class SegmentProfileInitialSocketClientTest {
                 service.configureAutomaticRotationForTest(null, null);
             }
             assertTrue(arena.recoveredManifestImage());
+            if (audit == ManifestClosedAudit.OWNED_SHARED_INDEX_PAGE) {
+                assertSharedIndexPageAdmission(fixture, layout, active, storage, sdk, registry, address, session);
+                return;
+            }
             if (!automatic) {
                 assertFalse(active.rotatePressuredArena(arenaId, Duration.ofSeconds(5)));
             }
@@ -24435,6 +24468,141 @@ public class SegmentProfileInitialSocketClientTest {
             LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(10));
         }
         return after;
+    }
+
+    private static void assertSharedIndexPageAdmission(Fixture fixture, ManifestWireLayout layout,
+            SegmentManifestResourceService active, ManifestSegmentStorage storage, BookKeeper sdk,
+            ZKProfileRegistrationStore registry, InetSocketAddress address, long session) throws Exception {
+        var manifest = layout.manifest();
+        String bookieId = manifest.bookieId().toString();
+        int target = manifest.arenaForShard(0);
+        int other = manifest.arenaForShard(1);
+        assertNotEquals(target, other);
+        var bookie = manifestField(storage, "bookie", SegmentBookieControlLog.class);
+        var arena = manifestMember(storage, target, "arena", SegmentArenaControlLog.class);
+        var index = manifestMember(storage, target, "index", SegmentDerivedIndex.class);
+        var neighbor = manifestMember(storage, other, "arena", SegmentArenaControlLog.class);
+        var files = manifestMember(storage, other, "files", IsolatedSegmentFiles.class);
+        var otherIndex = manifestMember(storage, other, "index", SegmentDerivedIndex.class);
+        var space = new CoveragePageSpace(active, storage, layout, target, index, false);
+        var pressure = space.pressure;
+        assertEquals(Set.of(space.device), pressure.boundScope().shardDevices().get(1));
+        var dead = fixture.retainedReadContexts.stream().filter(context -> context.ledgerId() == 44)
+                .findFirst().orElseThrow();
+        var request = publicCreateRequest(fixture, 51);
+        var context = publicProfileCreateContext(request);
+        var readable = new HashSet<>(fixture.retainedReadContexts);
+        readable.add(context);
+        fixture.retainedReadContexts = Set.copyOf(readable);
+        var metadata = new ProfileLedgerMetadataStore(fixture.zk, (AbstractZkLedgerManager) fixture.manager,
+                ZooDefs.Ids.OPEN_ACL_UNSAFE, Duration.ofSeconds(5));
+        var deletes = new ProfileDeleteCoordinator(fixture.reservations, metadata, fixture.cold);
+        byte[] warm = bytes(41, 51);
+        byte[] next = bytes(73, 52);
+        var writer = (ProfileLedgerHandle) sdk.createProfileLedger(request).get(10, TimeUnit.SECONDS);
+        try (var direct = ProfileNormalDataClient.connect(fixture.clientGroup, fixture.peerTls, address,
+                "apache.bookkeeper.org", bookieId, manifest.incarnation().value(), 2, 1060,
+                Duration.ofSeconds(5)).get(5, TimeUnit.SECONDS)) {
+            assertEquals(0, writer.addEntry(warm));
+            awaitManifestPut(space.group.owner(1), otherIndex, context, 0);
+            assertEquals(dead, commitManifestColdDelete(deletes, sdk, dead.ledgerId()).ledger());
+            awaitIdentityRotationCondition(() -> bookie.hasTerminalTombstone(dead), "Missing terminal DELETE");
+            var grant = neighbor.latestAllocationForShard(1).orElseThrow();
+            long offset = files.nextOffset(grant.file());
+            assertTrue(offset + 8192 <= grant.offset() + grant.blocks() * SegmentArenaControlLog.BLOCK_BYTES);
+            long epoch = neighbor.dataSessionEpoch();
+            long bookieCut = bookie.appliedThrough();
+            long arenaCut = arena.appliedThrough();
+            long neighborCut = neighbor.appliedThrough();
+            long publication = index.coverage().orElseThrow().publication();
+            long budget = SegmentControlRotation.manifestRotationBudget(layout.limits().controlLogBytes());
+            var data = manifestDataDigests(layout);
+            record Probe(ProfileStatus.StatusClass status, ProfileStatus.DurableResult result,
+                         long appended, boolean changed) { }
+            var probes = new ArrayList<Probe>();
+            for (int usable : List.of(4095, 4096)) {
+                awaitIdentityRotationCondition(() -> !space.group.owner(0).hasPendingCommands()
+                        && !space.group.owner(1).hasPendingCommands(), "Neighbor tickets are still active");
+                var sampled = new CountDownLatch(1);
+                var release = new CountDownLatch(1);
+                var resume = new CountDownLatch(1);
+                long before = System.nanoTime();
+                pressure.useSpaceReaderForTest(store -> {
+                    if (space.checking(store)) {
+                        return usable;
+                    }
+                    long high = store.getUsableSpace();
+                    sampled.countDown();
+                    await(release);
+                    return high;
+                });
+                try {
+                    await(sampled);
+                    var earlier = pressure.terminal();
+                    assertTrue(pressure.admits(1));
+                    long started = System.nanoTime();
+                    var attempt = storage.reclaimDeletedLedger(dead, fixture.cold, 1, 1, Duration.ofSeconds(5));
+                    var result = attempt.result().get(6, TimeUnit.SECONDS);
+                    attempt.completion().get(5, TimeUnit.SECONDS);
+                    assertEquals(SegmentProfilePhysicalDelete.Status.PENDING, result.status());
+                    assertNull(result.failure());
+                    assertEquals(usable == 4095 ? 0 : 1, result.scannedAllocations());
+                    assertEquals(usable == 4095 ? 1 : 2, space.checks.get());
+                    assertEquals(usable == 4095, index.get(dead, 0).isPresent());
+                    assertEquals(usable == 4095 ? publication : publication + 1,
+                            index.coverage().orElseThrow().publication());
+                    if (usable == 4095) {
+                        space.assertUnchanged();
+                    }
+                    for (int late = 0; late < 2; late++) {
+                        if (late == 1) {
+                            pressure.useSpaceReaderForTest(store -> {
+                                await(resume);
+                                return store.getUsableSpace();
+                            });
+                            release.countDown();
+                            earlier.get(5, TimeUnit.SECONDS);
+                            assertTrue(pressure.hasUsableBytesAfter(space.device, budget, before));
+                        }
+                        assertFalse(pressure.hasUsableBytesAfter(space.device, budget, started));
+                        assertRegisteredManifest(registry, bookieId, address, 4, session);
+                        assertReadPayload(direct, context, warm);
+                        assertEquals(ProfileStatus.DurableResult.APPLIED,
+                                normalNeighborAdd(fixture, direct, request, context, 0, warm).durableResult());
+                        var response = normalNeighborAdd(fixture, direct, request, context,
+                                usable == 4095 ? 1 : 2, next);
+                        var probe = new Probe(response.statusClass(), response.durableResult(),
+                                files.nextOffset(grant.file()) - offset, !data.equals(manifestDataDigests(layout)));
+                        probes.add(probe);
+                        System.out.printf("UW_PAGE_NEIGHBOR dev=%d usable=%d publication=%d scan=%d late=%d %s%n",
+                                space.device, usable, index.coverage().orElseThrow().publication(),
+                                result.scannedAllocations(), late, probe);
+                        assertEquals(bookieCut, bookie.appliedThrough());
+                        assertEquals(arenaCut, arena.appliedThrough());
+                        assertEquals(neighborCut, neighbor.appliedThrough());
+                    }
+                } finally {
+                    pressure.useSpaceReaderForTest(java.nio.file.FileStore::getUsableSpace);
+                    release.countDown();
+                    resume.countDown();
+                }
+                awaitDeviceSample(pressure, space.device, budget);
+                assertTrue(pressure.admits(1));
+            }
+            assertEquals(Collections.nCopies(4, new Probe(ProfileStatus.StatusClass.TRANSIENT_UNAVAILABLE,
+                    ProfileStatus.DurableResult.NONE, 0, false)), probes);
+            for (int id = 1; id <= 2; id++) {
+                assertEquals(id, writer.addEntry(next));
+                assertReadPayload(direct, context, id, next);
+            }
+            assertEquals(grant, neighbor.latestAllocationForShard(1).orElseThrow());
+            assertEquals(epoch, neighbor.dataSessionEpoch());
+            assertEquals(offset + 8192, files.nextOffset(grant.file()));
+            assertRegisteredManifest(registry, bookieId, address, 4, session);
+            writer.closeAsync().get(30, TimeUnit.SECONDS);
+        } finally {
+            writer.stopLocalWrites().get(10, TimeUnit.SECONDS);
+        }
     }
 
     private static void assertSharedArenaPressure(Fixture fixture, ManifestWireLayout layout,

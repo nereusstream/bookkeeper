@@ -2571,10 +2571,10 @@ final class IsolatedSegmentStorage implements AutoCloseable, SegmentProfileAddHa
         }
     }
 
-    /** Only a confirmed shortage before native changes may return false. */
+    /** Return the action for a verified publication, or null only for a confirmed pre-write shortage. */
     @FunctionalInterface
     interface IndexPageCheck {
-        boolean available(SegmentBookieControlLog.ReclamationLease lease) throws IOException;
+        Runnable prepare(SegmentBookieControlLog.ReclamationLease lease) throws IOException;
     }
 
     /** Fixed original worker set; no extra threads, queue, control slot or per-shard DATA ticket. */
@@ -2590,6 +2590,7 @@ final class IsolatedSegmentStorage implements AutoCloseable, SegmentProfileAddHa
         private final SegmentHotDirectory[] hotDirectories;
         private final Consumer<IndexCheckpoint> completed;
         private final IndexPageCheck pageCheck;
+        private Runnable pagePublished;
         private final Worker[] workers;
         private int ownerTerminated;
         private int ready;
@@ -2701,7 +2702,8 @@ final class IsolatedSegmentStorage implements AutoCloseable, SegmentProfileAddHa
                         }
                         if (pageCheck != null) {
                             try {
-                                if (!pageCheck.available(cleanupLease)) {
+                                pagePublished = pageCheck.prepare(cleanupLease);
+                                if (pagePublished == null) {
                                     unavailable(null);
                                     return;
                                 }
@@ -2784,13 +2786,17 @@ final class IsolatedSegmentStorage implements AutoCloseable, SegmentProfileAddHa
                 cuts.addAll(original.cuts);
             }
             Worker writer = workers[0];
-            writer.ticket.resume(() -> execution.io().submitContinuing(writer.ticket,
-                    () -> coverage = index.checkpointRuntime(cuts, arena, bookie, publicationIo), cause -> {
-                        if (cause != null) {
-                            unavailable(cause);
-                        }
-                        finishWorkers();
-                    }));
+            writer.ticket.resume(() -> execution.io().submitContinuing(writer.ticket, () -> {
+                coverage = index.checkpointRuntime(cuts, arena, bookie, publicationIo);
+                if (pagePublished != null) {
+                    pagePublished.run();
+                }
+            }, cause -> {
+                if (cause != null) {
+                    unavailable(cause);
+                }
+                finishWorkers();
+            }));
         }
 
         private synchronized void finishWorkers() {

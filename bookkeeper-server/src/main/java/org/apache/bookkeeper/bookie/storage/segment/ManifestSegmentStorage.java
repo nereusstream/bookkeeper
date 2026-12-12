@@ -906,13 +906,15 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
                 onlineHistory == null ? 0 : bookie.onlineManifestRotationBudget()));
         var memberFiles = new ArrayList<List<Set<Long>>>(members.size());
         var nativeIo = new NativeIOImpl();
-        for (var member : members) {
+        for (int ordinal = 0; ordinal < members.size(); ordinal++) {
+            var member = members.get(ordinal);
             var root = ManifestFilesystemPressure.BoundPath.bind(member.config.directory(), true);
             var index = ManifestFilesystemPressure.BoundPath.bind(SegmentDerivedIndex.directory(member.config), true);
             paths.add(root);
             paths.add(index);
+            long page = manifest.shardArenas().contains(ordinal) ? SegmentDerivedIndex.COVERAGE_BYTES : 0;
             journals.add(new ManifestFilesystemPressure.Journal(root, member.arena::manifestRestartJournal,
-                    onlineHistory == null ? 0 : member.arena.onlineManifestRotationBudget()));
+                    onlineHistory == null ? 0 : Math.max(page, member.arena.onlineManifestRotationBudget())));
             member.files.requireOwnedData(nativeIo);
             var files = new ArrayList<Set<Long>>(member.config.dataFiles());
             for (int file = 0; file < member.config.dataFiles(); file++) {
@@ -3359,11 +3361,11 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
                 var check = indexPageCheck(member, () -> manifestCompaction == this);
                 checkpoint = new IsolatedSegmentStorage.IndexCheckpoint(observed, io, cleanup, execution,
                         settings.workers(), member.files, member.arena, bookie, member.index, hot, lease -> {
-                            boolean available = check.available(lease);
-                            if (cleanup && !available) {
+                            var published = check.prepare(lease);
+                            if (cleanup && published == null) {
                                 initialPageRefused = true;
                             }
-                            return available;
+                            return published;
                         }, ignored -> { });
             }
             checkpoint.start();
@@ -3571,10 +3573,11 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
                 }
                 if (usable < SegmentDerivedIndex.COVERAGE_BYTES) {
                     member.indexPageRefusal = new IndexPageRefusal(device, System.nanoTime());
-                    return false;
+                    owner.service.indexPageSpace(device, usable);
+                    return null;
                 }
                 member.indexPageRefusal = null;
-                return true;
+                return () -> owner.service.indexPageSpace(device, usable - SegmentDerivedIndex.COVERAGE_BYTES);
             }
         };
     }
