@@ -287,8 +287,9 @@ final class SegmentManifestOwnedService implements AutoCloseable {
         return filesystemPressure.hasUsableBytesAfter(refusal.device, refusal.plannedBytes, refusal.refusedAt);
     }
 
-    void setRotationMinimums(List<ManifestFilesystemPressure.RotationMinimum> minimums) {
-        filesystemPressure.setRotationMinimums(minimums);
+    void setRotationMinimums(List<ManifestFilesystemPressure.RotationMinimum> minimums,
+            ManifestFilesystemPressure.RotationSpend spend) {
+        filesystemPressure.setRotationMinimums(minimums, spend);
     }
 
     /** Select which path wins in the controlled fixture, or inject an actual I/O deadline window. */

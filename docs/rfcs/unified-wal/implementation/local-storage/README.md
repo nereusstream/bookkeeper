@@ -1338,6 +1338,14 @@ Arena 身份查询回归、原 Bookie 身份查询回归和显式 Arena 轮转�
 
 异盘对照把受压 Arena 放在独立的 256 MiB 镜像。核对邻居 shard 的原始设备集合不含受压设备，拒绝后其准入仍开放，目标 socket 继续读回邻居数据。此处核验的是异盘准入和读取，未在异盘对照中提交新 ADD。父版、修复及双卷回执见 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-shared-refusal-parent-b2232c56`。
 
+#### 成功切代后的普通写入
+
+共同 Bookie 和指定 Arena 在线轮转沿用首写前的实际可用字节 U 和本次编码计划 P。只有切代成功、回读通过并恢复索引后，原 owner 才在解除全图排除前比较 `U - P` 与该设备的普通新写门槛 F。若 `U - P < F`，依赖此设备的新坐标须等轮转完成后开始的合格采样。较早开始的高值采样迟到、其它控制根更新或解除限制都不能提前恢复准入。若 `U - P >= F`，本次切代不额外延迟前台。原有比例、迟滞、采样有效期和已知空间不足的限制继续生效。
+
+这项检查只记录需要重新采样的设备和完成时点。它不反复扣减下一次采样，不提前抵扣旧文件回收，也不改变维护重试使用的原始读数。P 表示编码写入量，不能据此推断实际物理占用。
+
+在独立 APFS 测试卷上，受压 Arena 的真实在线轮转从第 3 代切到第 4 代，cut 142→144。测试让首写检查读到 `U = F = 168384`，从新根第一槽 payload 按双槽计划核出 `P = 46976`，计算余量 121,408 字节。父版 `07b5681425` 切代后仍允许同盘邻居使用旧采样，entry 1 返回 `OK/APPLIED`，偏移从 2,105,344 增至 2,109,440。修复后，在切代刚完成、旧高值采样迟到以及新采样为 168,383 字节三个时点，目标 socket 都返回 `TRANSIENT_UNAVAILABLE/NONE`。DATA 摘要、原偏移和控制 cut 35、144、19 保持不变。每次原坐标均可读，等价重复仍成功。恢复真实足额采样后，原注册、epoch 和 grant 下的 SDK 追加与目标读回通过。采样器另验证计算余量等于 F 时无需等待，以及独立设备准入不受影响。测试未实际填盘，回执见 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-rotation-spend-parent-07b56814`。
+
 #### 共享文件系统压力下的 Bookie 双槽轮转空间
 
 共同 Bookie 的 schema 3 在线轮转沿原 CONTROL 票据和排除执行。每一槽先用 `TRUNCATE_EXISTING` 覆盖旧 image，force 并回读，再在旧活动 journal 追加并 force 一条 208 字节 checkpoint commit，之后在该槽的既有 superblock 发布旧 root 配新 Reference。两槽独立验证后，新 journal 写入并 force 8192 字节的身份页和 root 页，再将两个既有 publication 页切到新 root。最后 force 原 `bookie-control` 标记，切换活动描述符并回收旧活动代。这段时期两份完整新 image、两个 publication 与新旧活动 journal 同时存在。

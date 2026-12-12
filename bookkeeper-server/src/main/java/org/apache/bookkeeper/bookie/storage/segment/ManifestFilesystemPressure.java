@@ -148,6 +148,8 @@ final class ManifestFilesystemPressure {
         }
     }
 
+    record RotationSpend(long device, long remainingBytes) { }
+
     private record Observation(boolean[] admits, Map<Long, DeviceSpace> usage, long started, long expires) { }
 
     enum Band {
@@ -175,6 +177,7 @@ final class ManifestFilesystemPressure {
     private Scope scope;
     private Map<Long, Long> rotationBudgets;
     private final Set<Long> reportedShortfalls = new HashSet<>();
+    private final Map<Long, Long> spentAt = new HashMap<>();
     private Map<Long, Band> bands = Map.of();
     private List<RotationMinimum> rotationMinimums = List.of();
     private volatile Observation observation;
@@ -211,8 +214,12 @@ final class ManifestFilesystemPressure {
     }
 
     /** Serialize with sample publication, never with filesystem I/O. Reusing a sample cannot extend its lifetime. */
-    synchronized void setRotationMinimums(List<RotationMinimum> minimums) {
+    synchronized void setRotationMinimums(List<RotationMinimum> minimums, RotationSpend spend) {
         rotationMinimums = List.copyOf(minimums);
+        if (spend != null && spend.remainingBytes() < rotationBudgets.getOrDefault(spend.device(), 0L)) {
+            // A successful rotation consumed the observed margin. Only a later sample can grant it again.
+            spentAt.put(spend.device(), System.nanoTime());
+        }
         var sampled = observation;
         if (sampled != null) {
             publish(sampled.usage(), sampled.started(), sampled.expires());
@@ -232,6 +239,8 @@ final class ManifestFilesystemPressure {
                 ready.remove(minimum.device());
             }
         }
+        spentAt.entrySet().removeIf(entry -> started - entry.getValue() > 0 && ready.contains(entry.getKey()));
+        ready.removeAll(spentAt.keySet());
         var admits = new boolean[scope.shardDevices().size()];
         for (int shard = 0; shard < admits.length; shard++) {
             admits[shard] = ready.containsAll(scope.shardDevices().get(shard));

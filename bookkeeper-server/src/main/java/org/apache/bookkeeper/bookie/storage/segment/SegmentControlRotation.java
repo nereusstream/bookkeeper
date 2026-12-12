@@ -20,6 +20,7 @@ package org.apache.bookkeeper.bookie.storage.segment;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
+import java.nio.file.FileStore;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.NoSuchFileException;
@@ -56,8 +57,13 @@ final class SegmentControlRotation {
         return images + commits + publications + FIRST_RECORD + page;
     }
 
+    @FunctionalInterface
+    interface RotationSpaceReader {
+        long usableBytes(FileStore store, long plannedBytes) throws IOException;
+    }
+
     static void requireManifestWriteSpace(IsolatedSegmentConfig config, Owner owner, long generation,
-            long plannedBytes, ManifestFilesystemPressure.SpaceReader reader,
+            long plannedBytes, RotationSpaceReader reader,
             SegmentDataRecovery.AuditCheckpoint authority, SegmentDataRecovery.AuditCheckpoint predecessor)
             throws IOException {
         var directory = config.directory();
@@ -69,7 +75,7 @@ final class SegmentControlRotation {
         var optional = List.of(SegmentControlCheckpoint.path(config, owner, 0),
                 SegmentControlCheckpoint.path(config, owner, 1), path(config, owner, generation + 1));
         var identities = rotationFileIdentities(required, optional, filesystem.device());
-        long usable = reader.usableBytes(Files.getFileStore(directory));
+        long usable = reader.usableBytes(Files.getFileStore(directory), plannedBytes);
         if (usable < 0) {
             throw new IOException("Invalid usable bytes for the manifest control filesystem");
         }

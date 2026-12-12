@@ -97,9 +97,25 @@ public class ManifestFilesystemPressureTest {
             }
             assertTrue(pressure.hasUsableBytesAfter(device, exact, refused));
             pressure.setRotationMinimums(List.of(new ManifestFilesystemPressure.RotationMinimum(
-                    device, exact, refused)));
+                    device, exact, refused)), null);
             assertFalse(pressure.admits(0));
             pressure.useSpaceReaderForTest(store -> selected.equals(store) ? budget : store.getTotalSpace() / 2);
+            pressure.initial(System.nanoTime() + TimeUnit.SECONDS.toNanos(5)).get();
+            assertTrue(pressure.admits(0));
+            pressure.setRotationMinimums(List.of(), new ManifestFilesystemPressure.RotationSpend(device, budget));
+            assertTrue(pressure.admits(0));
+            pressure.setRotationMinimums(List.of(), new ManifestFilesystemPressure.RotationSpend(device, budget - 1));
+            assertFalse(pressure.admits(0));
+            pressure.setRotationMinimums(List.of(), null);
+            assertFalse(pressure.admits(0));
+            if (other != null) {
+                assertTrue(pressure.admits(1));
+                pressure.setRotationMinimums(List.of(), new ManifestFilesystemPressure.RotationSpend(
+                        other.identity().device(), 0));
+                assertFalse(pressure.admits(0));
+                assertTrue(pressure.admits(1));
+            }
+            assertTrue(pressure.hasUsableBytesAfter(device, exact, refused));
             pressure.initial(System.nanoTime() + TimeUnit.SECONDS.toNanos(5)).get();
             assertTrue(pressure.admits(0));
         } finally {
@@ -124,18 +140,18 @@ public class ManifestFilesystemPressureTest {
             assertTrue(pressure.admits(0));
             var larger = new ManifestFilesystemPressure.RotationMinimum(device, total / 2, System.nanoTime());
             var smaller = new ManifestFilesystemPressure.RotationMinimum(device, total / 4, System.nanoTime());
-            pressure.setRotationMinimums(List.of(larger, smaller));
+            pressure.setRotationMinimums(List.of(larger, smaller), null);
             assertFalse(pressure.admits(0));
             pressure.initial(System.nanoTime() + TimeUnit.SECONDS.toNanos(5)).get();
             assertTrue(pressure.admits(0));
             pressure.useSpaceReaderForTest(store -> total / 2 - 1);
             pressure.initial(System.nanoTime() + TimeUnit.SECONDS.toNanos(5)).get();
             assertFalse(pressure.admits(0));
-            pressure.setRotationMinimums(List.of(smaller));
+            pressure.setRotationMinimums(List.of(smaller), null);
             assertTrue(pressure.admits(0));
             pressure.useSpaceReaderForTest(store -> total / 100);
             pressure.initial(System.nanoTime() + TimeUnit.SECONDS.toNanos(5)).get();
-            pressure.setRotationMinimums(List.of());
+            pressure.setRotationMinimums(List.of(), null);
             assertFalse(pressure.admits(0));
             pressure.useSpaceReaderForTest(store -> total / 12);
             pressure.initial(System.nanoTime() + TimeUnit.SECONDS.toNanos(5)).get();
