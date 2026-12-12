@@ -1419,6 +1419,25 @@ A 的输入 42、49、50、51、52 合计长 27,720 字节。A 的 53（inode 29
 
 原注册持续有效，两库活数据及 ledger 45 原锚均可读。原服务正常注销并归还额度，冷启后再次读回。临时探针最终一项通过，前三次夹具准备错误分别涉及 SDK 打开限制、误把旧 coverage 当成当前有效页、系统 Python 的文件查询参数，均不计入通过结果。已撤回临时 Java 改动并核对源码，重新编译与样式检查通过。原生日志、事件时序、文件身份及各阶段补丁见 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-concurrent-index-parent-05d4fb61`。
 
+#### 共享 SstFileManager 的限额时点
+
+RocksDB 9.9.3 的共享 `SstFileManager` 不能在普通 flush 写出 SST 前保证同盘余量。本机 arm64 JNI 内嵌版本为 `v9.9.3`、提交 `14d3046a53dd`。[普通 flush](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/db/db_impl/db_impl_compaction_flush.cc#L361-L388)先通知完成，再登记文件。登记总长达到或超过限额时，当前库才报告空间错误。
+
+以 `5ccfa8cdd4` 的两个独立 `SegmentDerivedIndex` 目录为样本。两库沿用同一测试身份，各从自己的 DATA 和控制文件恢复 ledger 44、45 的定位。原配置保留 1 MiB 写缓冲、最多两个缓冲、两个后台任务、关闭 WAL 和等待 flush。独立 JVM 在两库已有绑定 SST 后重新打开，只在真实 open 时附加同一个 manager 和各自的事件监听器。原生日志确认两库的 manager 地址相同。[打开时登记存量文件](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/db/db_impl/db_impl_open.cc#L2245-L2262)，两份已有 SST 各长 1,168 字节。仅把该 manager 的上限设为 2,337 字节。独立 256 MiB APFS 卷未填满。
+
+| 观察点 | manager 跟踪字节 | SST 分配字节 | FileStore 可用字节 |
+| --- | ---: | ---: | ---: |
+| 两库已打开，A 写入两行后 | 2,336 | 8,192 | 258,269,184 |
+| A 的 flush 报错后 | 3,690 | 12,288 | 258,265,088 |
+| B 在 A 报错后写入两行 | 3,690 | 12,288 | 258,265,088 |
+| B 的 flush 报错后 | 5,044 | 16,384 | 258,260,992 |
+
+两库的 `append` 均经真实 WriteBatch 成功，memtable 各有两条，定位可查。各自 job 3 的表创建与 flush 完成回调都已看到本库 `000015.sst` 长 1,354 字节，此时 manager 仍未登记它。随后两库分别触发后台错误，原 `checkpointRuntime` 均报 flush 失败，coverage 页写入和 force 均为零。原生日志为 `Space limit reached`，[JNI 子码映射](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/java/rocksjni/portal.h#L563-L584)只给出 `IOError/Undefined`。两次错误后的 `rocksdb.background-errors` 读数仍为零。A 出错没有阻止 B 的新写。
+
+直接 JNI 诊断还能读到 160 字节的原定位值，但用相同字节重写原坐标时报错。把限额改回 0 后，两库立即重写仍失败，约 4.97 秒和 10.00 秒后分别收到[错误恢复](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/file/sst_file_manager_impl.cc#L264-L352)回调，随后同值重写成功。两个 Java 索引实例仍因原 flush 失败拒绝读取。关闭 B、A 后再释放 manager，新打开的索引可读回两行。关闭时两次诊断重写各产生一份 1,300 字节 SST。最后 manager 已撤销所有登记，六份 SST 仍在，合计分配 24,576 字节。登记长度不能替代分配量，也不能从已反映存量文件的可用空间再扣一次。整卷变化还包括其它文件。
+
+自动 compaction 本次只核对同版本源码。[选出输入后](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/db/db_impl/db_impl_compaction_flush.cc#L3700-L3721)，[共享估算](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/file/sst_file_manager_impl.cc#L159-L216)将登记总长、在途 compaction 估算、本次输入文件长度和配置缓冲相加。超过非零限额时重新排队，等值允许启动。[实际输出完成后](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/db/compaction/compaction_job.cc#L1688-L1714)仍可能触发限额错误。下一步可沿前述双 Arena 的真实自动 compaction，分开观察输入估算不足时的重排与同时发生的 flush，核对解除限制后的进展。不能直接用该 manager 做首写前预留。此次未接入已发布 owner，未验证真实满盘或跨进程预留。临时探针只编译在仓库外，源码补丁、版本哈希、原生日志与双库输入见 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-sst-manager-parent-5ccfa8cd`。
+
 #### 运行期索引发布页的空间检查
 
 已接续 manifest 的终态清理、目标物理删除和搬迁前后两次 checkpoint 使用原 worker 和 I/O 票据。原 worker 暂停相关索引提交，原 I/O 取得 Bookie 保护和必要的 MOVE 保护后，先核对 coverage 页所需空间，再允许删除 native 行、刷新 MOVE 定位、交还坐标或 flush。单 Arena 和非接续入口维持原合同。
