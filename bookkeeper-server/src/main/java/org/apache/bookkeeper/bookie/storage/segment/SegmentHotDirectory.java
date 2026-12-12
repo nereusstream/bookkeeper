@@ -332,7 +332,7 @@ final class SegmentHotDirectory {
             return;
         }
         List<SegmentPointRead.Location> batch = List.copyOf(locations);
-        indexInFlight = owner.submit(shard, new SegmentOwnerLoop.Command() {
+        indexInFlight = owner.submitIndex(shard, new SegmentOwnerLoop.Command() {
             @Override
             public void run(SegmentOwnerLoop.Ticket ticket) {
                 indexIo.submit(ticket, () -> index.append(batch), failure -> {

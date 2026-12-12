@@ -19827,6 +19827,11 @@ public class SegmentProfileInitialSocketClientTest {
     }
 
     @Test
+    public void adoptedManifestDefersLateIndexPutUntilOnlineRotationFinishes() throws Exception {
+        observeManifestNativeClosedCohort(ManifestClosedAudit.OWNED_ONLINE_BOOKIE_INDEX);
+    }
+
+    @Test
     public void adoptedManifestAutomaticallyRotatesPressuredBookieAfterTheLastPin() throws Exception {
         observeManifestNativeClosedCohort(ManifestClosedAudit.OWNED_AUTO_BOOKIE_ROTATION);
     }
@@ -19977,7 +19982,7 @@ public class SegmentProfileInitialSocketClientTest {
         OWNED_BOOKIE_ROTATION, OWNED_ARENA_ROTATION, OWNED_CROSS_JVM, OWNED_ROTATION_CAPACITY,
         OWNED_ONLINE_BOOKIE_ROTATION, OWNED_AUTO_BOOKIE_ROTATION, OWNED_ONLINE_BOOKIE_TIMEOUT,
         OWNED_ONLINE_BOOKIE_ROW_LIMIT, OWNED_ONLINE_BOOKIE_BYTE_LIMIT, OWNED_AUTO_BOOKIE_IDENTITY_TIMEOUT,
-        OWNED_AUTO_ARENA_IDENTITY_TIMEOUT,
+        OWNED_AUTO_ARENA_IDENTITY_TIMEOUT, OWNED_ONLINE_BOOKIE_INDEX,
         OWNED_ONLINE_ARENA_ROTATION, OWNED_AUTO_ARENA_ROTATION, OWNED_ONLINE_ARENA_TIMEOUT,
         OWNED_ONLINE_ARENA_ROW_LIMIT, OWNED_ONLINE_ARENA_BYTE_LIMIT, OWNED_AUTO_ARENA_SLOW_POLL,
         OWNED_AUTO_FREE, OWNED_AUTO_FREE_READ_FAULT,
@@ -20023,6 +20028,7 @@ public class SegmentProfileInitialSocketClientTest {
 
         boolean rotatesBookieOnline() {
             return this == OWNED_ONLINE_BOOKIE_ROTATION || this == OWNED_ONLINE_BOOKIE_TIMEOUT
+                    || this == OWNED_ONLINE_BOOKIE_INDEX
                     || this == OWNED_ONLINE_BOOKIE_ROW_LIMIT || this == OWNED_ONLINE_BOOKIE_BYTE_LIMIT
                     || this == OWNED_AUTO_BOOKIE_ROTATION
                     || this == OWNED_AUTO_BOOKIE_IDENTITY_TIMEOUT || this == OWNED_AUTO_ARENA_IDENTITY_TIMEOUT;
@@ -20996,9 +21002,9 @@ public class SegmentProfileInitialSocketClientTest {
         }
         assertManifestContinuationRefusesWrongClose(fixture, layout, firstOpen, requirementsRoot, recovery, registry,
                 address, journals.get(0), cuts.get(0));
-        // This fixed shard maps to the four-MiB Arena, with a full old extent and room for a new one.
+        // Use shard 0 for the late Put case so shard 1 still has a fresh grant after cold restart.
         byte[] payload = bytes(41, 49);
-        var request = publicCreateRequest(fixture, 49);
+        var request = publicCreateRequest(fixture, audit == ManifestClosedAudit.OWNED_ONLINE_BOOKIE_INDEX ? 48 : 49);
         var context = publicProfileCreateContext(request);
         var scoped = new HashSet<>(fixture.retainedReadContexts);
         scoped.add(context);
@@ -24183,6 +24189,11 @@ public class SegmentProfileInitialSocketClientTest {
             if (!automatic) {
                 assertFalse(active.rotatePressuredBookie(Duration.ofSeconds(5)));
             }
+            if (audit == ManifestClosedAudit.OWNED_ONLINE_BOOKIE_INDEX) {
+                assertLateIndexPutDuringRotation(fixture, layout, firstOpen, sdk, active, storage, original);
+                assertRegisteredManifest(registry, bookieId, address, 4, session);
+                return;
+            }
             var epochs = new long[manifest.arenas().size()];
             var oldGrantAppendable = new boolean[epochs.length];
             for (int i = 0; i < epochs.length; i++) {
@@ -24337,6 +24348,126 @@ public class SegmentProfileInitialSocketClientTest {
                     System.nanoTime() + TimeUnit.SECONDS.toNanos(5)));
         }
         assertNull(registry.readPeer(bookieId).peer());
+    }
+
+    private static void assertLateIndexPutDuringRotation(Fixture fixture, ManifestWireLayout layout,
+            ManifestFirstOpenFixture firstOpen, BookKeeper sdk, SegmentManifestResourceService active,
+            ManifestSegmentStorage storage, SegmentControlRotation.Root original) throws Exception {
+        var group = manifestField(storage, "execution", SegmentExecutionGroup.class);
+        var owner = group.owner(1);
+        assertNotSame(group.owner(0), owner);
+        var hot = manifestField(storage, "hot", SegmentHotDirectory[].class)[1];
+        var index = manifestMember(storage, layout.manifest().arenaForShard(1), "index", SegmentDerivedIndex.class);
+        var bookie = manifestField(storage, "bookie", SegmentBookieControlLog.class);
+        var request = publicCreateRequest(fixture, 51);
+        var context = publicProfileCreateContext(request);
+        var readable = new HashSet<>(fixture.retainedReadContexts);
+        readable.add(context);
+        fixture.retainedReadContexts = Set.copyOf(readable);
+        var writer = (ProfileLedgerHandle) sdk.createProfileLedger(request).get(10, TimeUnit.SECONDS);
+        var ready = new CompletableFuture<Thread>();
+        var resume = new CountDownLatch(1);
+        var attempted = new CountDownLatch(1);
+        var releaseWrite = new CountDownLatch(1);
+        try {
+            fillManifestBookieReserve(storage, layout, request, original.generation(), storage.controls());
+            long cut = bookie.appliedThrough();
+            // Let the first Put return its ticket, then stop just before the next pump picks up entry 1.
+            var pumps = manifestField(owner, "indexMaintenance", Runnable[].class);
+            var install = new FutureTask<Void>(() -> {
+                var pump = pumps[1];
+                pumps[1] = () -> {
+                    if (hot.candidate(context, 1).isEmpty() || hot.candidate(context, 0).isPresent()) {
+                        pump.run();
+                        return;
+                    }
+                    pumps[1] = pump;
+                    ready.complete(Thread.currentThread());
+                    await(resume);
+                    pump.run();
+                    attempted.countDown();
+                };
+                return null;
+            });
+            assertTrue(owner.control(install));
+            install.get(5, TimeUnit.SECONDS);
+            byte[] payload = bytes(33, 51);
+            long deadline;
+            synchronized (index) {
+                assertEquals(0, writer.addEntry(bytes(17, 50)));
+                assertEquals(1, writer.addEntry(payload));
+                firstOpen.deleteEmpty().call();
+                deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                while ((!bookie.rotationRequired() || owner.controlPending() != 0 || owner.pending() != 1)
+                        && System.nanoTime() < deadline) {
+                    Thread.sleep(1);
+                }
+                assertTrue(bookie.rotationRequired());
+                assertEquals(0, owner.controlPending());
+                assertEquals(1, owner.pending());
+                assertFalse(active.rotatePressuredBookie(Duration.ofSeconds(5)));
+            }
+            Thread worker = ready.get(5, TimeUnit.SECONDS);
+            assertFalse(owner.hasPendingCommands());
+            assertTrue(index.get(context, 0).isPresent());
+            assertTrue(index.get(context, 1).isEmpty());
+            var io = new SegmentFileIo(Integer.MAX_VALUE, -1, -1, false, null, () -> {
+                resume.countDown();
+                await(releaseWrite);
+            }, null);
+            var rotation = new FutureTask<Boolean>(() -> active.rotatePressuredBookie(Duration.ofSeconds(15), io));
+            new Thread(rotation, "manifest-late-index-rotation").start();
+            try {
+                await(attempted);
+                deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                while ((owner.pending() != 0 || LockSupport.getBlocker(worker) != owner)
+                        && System.nanoTime() < deadline) {
+                    Thread.sleep(1);
+                }
+                assertSame(owner, LockSupport.getBlocker(worker));
+                assertFalse(rotation.isDone());
+                assertEquals(0, io.writes);
+                assertEquals(0, owner.pending());
+                assertTrue("Put reached RocksDB during rotation", index.get(context, 1).isEmpty());
+            } finally {
+                releaseWrite.countDown();
+                assertTrue(rotation.get(20, TimeUnit.SECONDS));
+            }
+            // Do not wake the idle worker with an owner query or another request.
+            deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while ((index.get(context, 1).isEmpty() || owner.pending() != 0) && System.nanoTime() < deadline) {
+                Thread.sleep(1);
+            }
+            assertTrue(index.get(context, 1).isPresent());
+            assertEquals(0, owner.pending());
+            var drained = new FutureTask<Boolean>(() -> hot.candidateCount() == 0 && hot.indexFailure() == null);
+            assertTrue(owner.control(drained));
+            assertTrue(drained.get(5, TimeUnit.SECONDS));
+            var root = SegmentControlRotation.publication(layout.runtime(), SegmentControlFormat.Owner.BOOKIE,
+                    original.second().slot(), null);
+            assertEquals(original.generation() + 1, root.generation());
+            assertEquals(cut + 2, root.through());
+            var deleted = fixture.retainedReadContexts.stream().filter(ledger -> ledger.ledgerId() == 46)
+                    .findFirst().orElseThrow();
+            deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+            while (!bookie.hasTerminalTombstone(deleted) && System.nanoTime() < deadline) {
+                Thread.sleep(1);
+            }
+            assertTrue(bookie.hasTerminalTombstone(deleted));
+            assertEquals(root.through() + 1, bookie.appliedThrough());
+            System.out.printf("UW_MANIFEST_DEFERRED_PUT worker=%s cut=%d root=%d delete=%d pending=%d%n",
+                    worker.getName(), cut, root.through(), bookie.appliedThrough(), owner.pending());
+            writer.closeAsync().get(30, TimeUnit.SECONDS);
+            try (var reader = sdk.openProfileLedgerReadOnly(context.ledgerId(), fixture.password)
+                    .get(10, TimeUnit.SECONDS);
+                    var entries = reader.readAsync(1, 1).get(5, TimeUnit.SECONDS)) {
+                assertArrayEquals(payload, entries.getEntry(1).getEntryBytes());
+            }
+        } finally {
+            resume.countDown();
+            releaseWrite.countDown();
+            writer.stopLocalWrites().get(10, TimeUnit.SECONDS);
+        }
     }
 
     private static void assertBookieRotationWaitsForUsableBytes(SegmentManifestResourceService active,

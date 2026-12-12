@@ -139,6 +139,7 @@ final class SegmentOwnerLoop {
     private int controlPending;
     private int notificationPending;
     private boolean accepting = true;
+    private boolean indexPausedForRotation;
     private volatile Throwable failure;
     private int nextShard;
     private SegmentBufferPool pool;
@@ -242,10 +243,18 @@ final class SegmentOwnerLoop {
     }
 
     boolean submit(int shard, Command command) {
+        return submit(shard, command, false);
+    }
+
+    boolean submitIndex(int shard, Command command) {
+        return submit(shard, command, true);
+    }
+
+    private boolean submit(int shard, Command command, boolean index) {
         requireShard(shard);
         Objects.requireNonNull(command, "command");
         synchronized (gate) {
-            if (!accepting || pending == capacity) {
+            if (!accepting || pending == capacity || index && indexPausedForRotation) {
                 return false;
             }
             Ticket ticket = new Ticket(command, false);
@@ -393,6 +402,25 @@ final class SegmentOwnerLoop {
         synchronized (gate) {
             return pending != 0 || controlPending != 0;
         }
+    }
+
+    /** A returned DATA ticket can leave a durable locator for the next index pump. */
+    boolean tryPauseIndexForRotation() {
+        synchronized (gate) {
+            if (!accepting || indexPausedForRotation || pending != 0 || controlPending != 0) {
+                return false;
+            }
+            indexPausedForRotation = true;
+            return true;
+        }
+    }
+
+    void resumeIndexAfterRotation() {
+        synchronized (gate) {
+            indexPausedForRotation = false;
+        }
+        // A worker with only deferred hot locations has no outstanding ticket to wake it.
+        wakeup();
     }
 
     boolean hasMaintenanceBuffers(int required) {

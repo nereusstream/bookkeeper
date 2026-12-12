@@ -1330,7 +1330,7 @@ Arena 身份查询回归、原 Bookie 身份查询回归和显式 Arena 轮转�
 
 在已接续的 manifest 上，`ManifestSegmentStorage.tryStartOnlineRotation` 对共同 Bookie 和指定 Arena 使用相同的互斥检查。自动终态清理、DATA 搬迁和目标物理删除分别持有 `indexCleanup`、`manifestCompaction` 和 `physicalDelete`，这些操作中的 `IndexCheckpoint` 与在线轮转互斥。它们通过 `SegmentDerivedIndex.checkpointRuntime` 等待 RocksDB flush 完成，再写入并 force 覆盖页。
 
-普通 Put 走另一条路径。每个 shard 的 `SegmentHotDirectory.indexNextBatch` 通过原 owner 提交 DATA 票据，直到 `index.append` 和完成回调返回才扣减 pending。轮转检查到已有票据时不启动。该检查只观察当时的 owner 工作，未冻结尚未提交的索引任务。后续的索引身份检查也不等待 RocksDB 自身的全部后台任务。
+普通 Put 走另一条路径。每个 shard 的 `SegmentHotDirectory.indexNextBatch` 通过原 owner 提交 DATA 票据，直到 `index.append` 和完成回调返回才扣减 pending。轮转检查到已有票据时不启动。以下基线只观察当时的 owner 工作，尚未覆盖[已确认 DATA 的延后索引提交](#在线轮转期间的索引提交)。索引身份检查也不等待 RocksDB 自身的全部后台任务。
 
 在 `ab0d6e12ca` 上临时扩展 `adoptedManifestReclaimsTerminalIndexCoordinatesUnderAddPressure`。三 Arena、四个 DATA 文件、索引和共同 Bookie 均在同一独立 512 MiB APFS 镜像，逐路径核对 FileStore 与设备号。每个索引配置 1 MiB block cache 和两个 1 MiB 写缓冲。首次测量中，目标 RocksDB 报告 memtable 合计 2,048 字节，三个现有 SST 逻辑长度合计 23,261 字节，按文件分配块合计 28,672 字节。全图三个索引目录连同 coverage 已分配 741,376 字节，整卷可用 444,473,344 字节。
 
@@ -1350,6 +1350,18 @@ Arena 身份查询回归、原 Bookie 身份查询回归和显式 Arena 轮转�
 目标 SST 同时分配的采样峰值为 40,960 字节，输入删除后为 4,096 字节。输出在轮转首写前已经创建，已有分配反映在卷可用量中。这次确认了后台 compaction 生命周期与 Bookie 轮转重叠，未测到空间检查后新增的 compaction 分配，也未证明自动 flush 与轮转重叠。该样本不能给出并发工作集的上界或可预留的固定字节数。
 
 两次均在切代后从原目标直连读回 SDK 写入的两个存活 payload，健康关闭并冷启后再次读回。两个定向 reactor 分别运行同一测试方法的不同临时探针，各通过一次，零失败、错误、跳过或重试。探针已撤回，原 Java 源码逐文件比对、test-compile、Spotless 和 Checkstyle 通过。补丁、命令参数、原始 SST 分配块采样（`st_blocks × 512`）、RocksDB 日志和测试回执在 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-index-rotation-parent-ab0d6e12` 的 `put` 和 `compaction` 目录。本次没有填盘或注入 ENOSPC。
+
+#### 在线轮转期间的索引提交
+
+在 `80fc24b9e7` 上，同一 shard 连续两笔 ADD 可以先后确认。第一笔 Put 尚未返回时，第二笔定位保留在 hot 中。第一笔 Put 的完成回调交还最后一张票据后，轮转能看到空闲 worker。此时第二笔 Put 还没有入队。原实现中，它可以在 Bookie 已通过空间检查、即将写第一槽 image 时进入 RocksDB。
+
+共同 Bookie 和指定 Arena 的显式、自动在线轮转共用一次交接。排空窗口中，原请求和索引任务仍能完成。轮转取得控制驱动预留后，在各 worker 的票据锁下复核 DATA 和 CONTROL 都没有未归还的票据，并暂停新的索引提交。若 Put 先入队且尚未终结，轮转退回。若轮转先取得排除，定位和对应的 hot 额度保留，等待下一轮提交。两条路径均不在票据锁内做文件 I/O。
+
+未交接的尝试只释放已取得的预留。已交接的操作在实际 CONTROL 工作返回、原 lease 和文件保护释放后恢复索引提交，并唤醒各 worker。成功和首写前空间拒绝都沿该出口返回。调用方超时、关闭或退休沿用原停止准入和实际排空流程，超时本身不释放排除，释放也不重新开启已停止的服务。该保护限于 Java 提交路径，不暂停 RocksDB 自己的 flush 或 compaction，不能代替同盘物理空间预留。
+
+`adoptedManifestDefersLateIndexPutUntilOnlineRotationFinishes` 使用两个 worker、真实 SDK 写入、G1 删除压力和原 RocksDB。单笔 ADD 返回时还可能有 Arena 故障通知票据待归还。回归让两笔 ADD 先后完成，再在第一笔 Put 实际终结、第二笔待提交的间隙推进轮转。父版在第一槽写入前已能查到第二笔。修复后此时查询为空，worker 1 进入 park。轮转结束后没有新请求或 owner 查询，第二笔自动进入 RocksDB，pending 和 hot 候选归零，SDK 读回相同 payload。Bookie 从 cut 108 发布 root 110，随后在 111 应用原 G1 DELETE。
+
+初版修复的 19 项定向用例覆盖 owner 票据、异步索引、Bookie 和 Arena 按字节暂拒后重试以及超时退出。将 Arena 排空期限和 Bookie 优先级复核放在全部 worker 暂停后，最终版本通过上述回归、Arena 原窗口内排空和按字节暂拒后重试三项。两轮均零失败、错误、跳过或重试，Spotless 与 Checkstyle 通过。分版源码绑定和红绿回执见 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-late-index-put-parent-80fc24b9`。
 
 #### 已接续 manifest 的目标物理删除回执
 

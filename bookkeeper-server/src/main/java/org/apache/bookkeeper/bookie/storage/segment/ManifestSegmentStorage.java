@@ -4077,10 +4077,8 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
                     : !target.arena.recoveredManifestImage() || !target.arena.rotationRequired()) {
                 return null;
             }
-            for (int worker = 0; worker < settings.workers(); worker++) {
-                if (execution.owner(worker).hasPendingCommands()) {
-                    return null;
-                }
+            if (!workersDrained()) {
+                return null;
             }
             for (var member : members) {
                 if (!member.files.quiescentForControlRotation(member.arena)) {
@@ -4105,6 +4103,13 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
                         return null;
                     }
                     operation.arenaReservations++;
+                }
+                // Index pumps submit directly to their owners, outside the storage admission gate.
+                for (int worker = 0; worker < settings.workers(); worker++) {
+                    if (!execution.owner(worker).tryPauseIndexForRotation()) {
+                        return null;
+                    }
+                    operation.pausedWorkers++;
                 }
                 if (drain != null && (System.nanoTime() - drain.deadline >= 0 || canAutomaticallyRotateBookie())) {
                     return null;
@@ -4142,6 +4147,7 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
         private final IsolatedSegmentFiles.ReclamationGuard[] paused = new IsolatedSegmentFiles.ReclamationGuard[
                 members.size()];
         private int arenaReservations;
+        private int pausedWorkers;
         private SegmentBookieControlLog.ReclamationLease lease;
         private SegmentControlRotation.Root root;
         private boolean authorityLost;
@@ -4324,6 +4330,9 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
             controls.releaseMaintenance();
             if (onlineControlRotation == this) {
                 onlineControlRotation = null;
+            }
+            for (int worker = 0; worker < pausedWorkers; worker++) {
+                execution.owner(worker).resumeIndexAfterRotation();
             }
         }
 

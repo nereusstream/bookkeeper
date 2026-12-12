@@ -279,7 +279,7 @@ DATA durable → hot locator → local result
 
 共同 Bookie 的 schema 3 与[指定 Arena 的 schema 4 在线轮转](local-storage/README.md#已接续-arena-的在线显式轮转)均在首写前检查各自控制设备的 FileStore 可用字节是否覆盖本次编码计划。可用量不足时保留原根和注册，自动重试等该设备的新采样达到计划值。全图并发维护的实际空间预留仍待完成。
 
-[同盘索引维护与控制轮转](local-storage/README.md#同盘索引维护与控制轮转)的受控测量确认，已提交的索引 Put 会阻止 Bookie 轮转启动。索引检查点结束后，RocksDB 后台 compaction 可以持续到轮转第一槽写入前。该次新旧 SST 并存时目标库共分配 40,960 字节。未测到控制空间检查之后的额外 SST 分配，未给出并发预留上界。
+[同盘索引维护与控制轮转](local-storage/README.md#同盘索引维护与控制轮转)的受控测量确认，已提交的索引 Put 会阻止 Bookie 轮转启动。共同 Bookie 和指定 Arena 在[在线轮转期间](local-storage/README.md#在线轮转期间的索引提交)也会延后尚未入队的 Put，交还预留后唤醒原 worker。索引检查点结束后，RocksDB 后台 compaction 仍可持续到轮转第一槽写入前。该次新旧 SST 并存时目标库共分配 40,960 字节。未测到控制空间检查之后的额外 SST 分配，未给出并发预留上界。
 
 [周转后的恢复行数核验](local-storage/README.md#周转后按原恢复行数额度冷启) 验证同一已发布实例多轮 SDK 写读、G1 删除与同宽 DATA 复用。原 28 行配置在健康 CLOSE 后因整图合计 30 行拒绝冷启，各子账、日志和目标索引仍有余量。随后同盘显式配置 30 行，原受控启动入口成功注册并从目标读回存活数据。固定恢复额度下的持续可恢复性尚未达成。
 
