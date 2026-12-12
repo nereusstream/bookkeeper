@@ -26,6 +26,7 @@ import static org.junit.Assert.assertTrue;
 
 import java.io.IOException;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
 import java.util.Set;
@@ -53,6 +54,53 @@ public class ManifestFilesystemPressureTest {
         assertEquals(pressured, ManifestFilesystemPressure.Band.observe(.93f, .95f, .90f, .85f, pressured));
         assertEquals(pressured, ManifestFilesystemPressure.Band.observe(.90f, .95f, .90f, .85f, pressured));
         assertEquals(warning, ManifestFilesystemPressure.Band.observe(.89f, .95f, .90f, .85f, pressured));
+    }
+
+    @Test
+    public void foregroundRequiresOneRotationButExactRetryCanUseLess() throws Exception {
+        var first = temporary.newFolder().toPath().toRealPath();
+        var second = temporary.newFolder().toPath().toRealPath();
+        var firstArena = ManifestFilesystemPressure.BoundPath.bind(first, true);
+        var secondArena = ManifestFilesystemPressure.BoundPath.bind(second, true);
+        long device = firstArena.identity().device();
+        assertEquals(device, secondArena.identity().device());
+        var firstLog = Files.createFile(first.resolve("arena-control"));
+        var secondLog = Files.createFile(second.resolve("arena-control"));
+        long budget = SegmentControlRotation.manifestRotationBudget(32768);
+        var separate = System.getProperty("bookkeeper.test.arenaRotationScratch");
+        var other = separate == null ? null : ManifestFilesystemPressure.BoundPath.bind(
+                Path.of(separate).toRealPath(), true);
+        var paths = other == null ? List.of(firstArena, secondArena) : List.of(firstArena, secondArena, other);
+        var shards = other == null ? List.of(Set.of(device))
+                : List.of(Set.of(device), Set.of(other.identity().device()));
+        var scope = new ManifestFilesystemPressure.Scope(paths, List.of(
+                new ManifestFilesystemPressure.Journal(firstArena, () -> firstLog, budget),
+                new ManifestFilesystemPressure.Journal(secondArena, () -> secondLog,
+                        SegmentControlRotation.manifestRotationBudget(16384))), shards);
+        var scheduler = Executors.newSingleThreadScheduledExecutor();
+        var pressure = new ManifestFilesystemPressure(() -> scope, new DiskChecker(Math.nextDown(1f), .90f),
+                Math.nextDown(1f), 100, Duration.ofSeconds(5), scheduler, Runnable::run);
+        try {
+            long exact = SegmentControlRotation.manifestWriteBytes(2, 20248, false);
+            long refused = System.nanoTime();
+            pressure.useSpaceReaderForTest(store -> budget - 1);
+            pressure.initial(System.nanoTime() + TimeUnit.SECONDS.toNanos(5)).get();
+            assertFalse(pressure.admits(0));
+            if (other != null) {
+                assertTrue(other.identity().device() != device);
+                assertTrue(pressure.admits(1));
+            }
+            assertTrue(pressure.hasUsableBytesAfter(device, exact, refused));
+            pressure.setRotationMinimums(List.of(new ManifestFilesystemPressure.RotationMinimum(
+                    device, exact, refused)));
+            assertFalse(pressure.admits(0));
+            pressure.useSpaceReaderForTest(store -> budget);
+            pressure.initial(System.nanoTime() + TimeUnit.SECONDS.toNanos(5)).get();
+            assertTrue(pressure.admits(0));
+        } finally {
+            pressure.stop();
+            scheduler.shutdown();
+        }
     }
 
     @Test

@@ -39,6 +39,12 @@ final class SegmentControlRotation {
     static final int CHECKPOINT_COMMIT_BYTES = 208;
     static final int CHECKPOINT_IMAGE_COMMIT_BYTES = CHECKPOINT_COMMIT_BYTES + 16;
 
+    /** The second image must still fit after charging the first commit and its row prefix. */
+    static long manifestRotationBudget(long logBytes) {
+        int payload = Math.toIntExact(SegmentControlCapacity.imageBytes(logBytes)) - CHECKPOINT_IMAGE_COMMIT_BYTES;
+        return manifestWriteBytes(2, payload, false);
+    }
+
     static long manifestWriteBytes(int missing, int payload, boolean republishFirst) {
         long images = missing * (SegmentControlCheckpoint.IMAGE_PREFIX_BYTES + (long) payload);
         if (missing == 2) {

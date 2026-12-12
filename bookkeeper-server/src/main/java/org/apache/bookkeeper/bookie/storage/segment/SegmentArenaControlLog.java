@@ -3451,6 +3451,11 @@ final class SegmentArenaControlLog implements AutoCloseable {
         return recoveredManifestImage;
     }
 
+    synchronized long onlineManifestRotationBudget() {
+        return recoveredManifestImage && rotationReserveBytes() != 0
+                ? SegmentControlRotation.manifestRotationBudget(maxLogBytes) : 0;
+    }
+
     void requireOpenManifestRotation(IsolatedSegmentFiles writer,
             IsolatedSegmentFiles.ReclamationGuard protection) throws IOException {
         synchronized (this) {

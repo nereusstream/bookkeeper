@@ -1314,6 +1314,16 @@ Arena 身份查询回归、原 Bookie 身份查询回归和显式 Arena 轮转�
 
 删除填充后，采样自动恢复同一注册下的准入。原 SDK writer 以 3/3/3 在同一 grant 完成 entry 1，目标读回原 payload，原偏移上出现序号 258 的完整 4096 字节帧。关停后正常注销，两种接收额度归零。临时探针与阈值及采样关停回归同一 reactor 共三项通过，零失败、错误、跳过和重试。关停回归在实际 cold 工作未返回时复用同一终态等待对象，并验证退休后的结果不能更新准入。镜像用例保留安全完成操作的空间，证据限于比例背压和该 APFS 布局。完整回执见 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-filesystem-pressure-parent-86a305dc`。
 
+#### 首次轮转压力前的普通写入门槛
+
+已接续的 manifest 在首次采样时绑定控制目录及其设备号。只有具备原在线维护历史、日志容量允许保留两次 checkpoint 提交，且确实恢复出 schema 3 历史的 Bookie 或 schema 4 镜像的 Arena 才计入。仅有目录、旧控制日志或已打开的索引不提供这项资格。原 owner 同一时间只执行一次在线轮转，同设备按符合条件的控制根取最大值。每次有效采样把该预算与设备可用量比较，并按原 shard 的控制根、索引与 DATA 设备依赖发布普通新写准入。
+
+令 L 为显式配置的 `ControlLogBytes`，B 为 `SegmentControlCapacity.imageBytes(L)`，即 `min(2 × L, Integer.MAX_VALUE)`。双槽预检要求第一槽 payload P 加上第一条 commit 及其镜像行前缀的 224 字节仍不超过 B。因此按 `manifestWriteBytes(2, B - 224, false)` 计一次可编码计划的上界，覆盖尚余一条提交并补发布第一槽以及零条提交的续作。L 为 32 KiB 时预算为 168,384 字节，1 MiB 时为 4,231,616 字节。
+
+首次采样和后续刷新均执行该门槛。低于预算时，设备第一次进入不足状态会报告设备号、可用量、总量和预算。若该卷可达余量始终过低，依赖它的普通新坐标会持续暂拒，预算不会自动缩小。达到预算时仍须满足原使用率、恢复低水位、采样新鲜度和已知拒绝后的时序要求。自动维护重试只比较当前精确计划，首写前仍在原 CONTROL I/O 上重新核验。采样后已接纳的组批、refill、索引和外部写入仍可能消耗空间。这个门槛未预订物理块，未覆盖持续多轮的净增长、并发 SST、元数据和写时复制。
+
+父版 `ecfceaf6a9` 的目标 listener 在独立 1 GiB APFS 卷上先用 SDK 写入 ledger 50 的 entry 0。此时 Bookie 和目标 Arena 均无轮转请求或拒绝。测试将硬线配置为 `Math.nextDown(1f)`，冷采样受控返回 32,768 字节，使用率 0.9999695 仍在硬线以内。已有 grant 上的 entry 1 返回 `OK/APPLIED`，偏移从 1,056,768 增至 1,060,864。接入门槛后同一请求返回 `TRANSIENT_UNAVAILABLE/NONE`，偏移、DATA 摘要和两个控制 cut 27、20 均不变。旧坐标可读，等价重复返回 APPLIED。恢复实际读数后，原 SDK 在同一注册与 grant 上追加并从目标读回。该测试使用受控读数，未填满卷。若测试卷过大导致单精度使用率舍入为 1，无法建立此比例合格的前提，用例会明确跳过。回执见 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-rotation-floor-parent-ecfceaf6`。
+
 #### 在线轮转空间不足时的同盘新写入
 
 共同 Bookie 或指定 Arena 在线轮转在首写前确认 `SpaceRefusal` 后，原 owner 在解除全图排除前把各控制 cut 的有效字节需求一并交给 `ManifestFilesystemPressure`。设备依赖沿用启动时绑定的共同控制根、所属 Arena 控制根、索引目录和实际 DATA 文件。普通新坐标即使已有 grant，也要满足这些设备的全部条件。原 worker 只读采样快照。已接纳的组批、等价重复、读、授权恢复与必要控制沿用原入口。
@@ -1330,7 +1340,7 @@ Arena 身份查询回归、原 Bookie 身份查询回归和显式 Arena 轮转�
 
 共同 Bookie 的 schema 3 在线轮转沿原 CONTROL 票据和排除执行。每一槽先用 `TRUNCATE_EXISTING` 覆盖旧 image，force 并回读，再在旧活动 journal 追加并 force 一条 208 字节 checkpoint commit，之后在该槽的既有 superblock 发布旧 root 配新 Reference。两槽独立验证后，新 journal 写入并 force 8192 字节的身份页和 root 页，再将两个既有 publication 页切到新 root。最后 force 原 `bookie-control` 标记，切换活动描述符并回收旧活动代。这段时期两份完整新 image、两个 publication 与新旧活动 journal 同时存在。
 
-按 codec，每份 image 长度至多为 `4224 + min(2 × controlLogBytes, Integer.MAX_VALUE)`。32 KiB 控制上限时，两份 image 各至多 69,760 字节。对已轮转且两份 publication 均存在的图，从轮转开始到旧活动代释放，新增逻辑文件长度至多 148,128 字节。该数计入两份完整 image、两个 208 字节 commit 和 8192 字节新 journal，未抵扣覆盖前的 image 长度。原标记和四次 publication 写入为既有页覆盖，不增加文件长度。加上这些页覆盖，正常完整一次轮转的编码写入量至多 168,608 字节，不含目录及文件系统元数据。两种数值都属于 codec 和逻辑文件边界。实际可用空间还受分配对齐、写时复制及同盘并发写入影响。
+按 codec，每份 image 长度至多为 `4224 + min(2 × controlLogBytes, Integer.MAX_VALUE)`。32 KiB 控制上限时，两份 image 各至多 69,760 字节。对已轮转且两份 publication 均存在的图，从轮转开始到旧活动代释放，新增逻辑文件长度至多 148,128 字节。该数计入两份完整 image、两个 208 字节 commit 和 8192 字节新 journal，未抵扣覆盖前的 image 长度。原标记和四次 publication 写入为既有页覆盖，不增加文件长度。加上这些页覆盖，两槽分别按独立上限相加得到 168,608 字节的宽界。利用两槽预检的约束，[普通新写的编码预算](#首次轮转压力前的普通写入门槛)收紧至 168,384 字节。实际可用空间还受分配对齐、写时复制及同盘并发写入影响。
 
 基线 `7be742f34e` 在独立 256 MiB APFS 镜像上复用三 Arena、四 DATA 和共同 Bookie 32 KiB 控制上限。驱动使用已有显式轮转入口。SDK 预热完成后，同盘容量为 268,394,496 字节，可用 176,152,576 字节，测量范围内六个控制文件实占 94,208 字节。填充后原采样超过 95% 硬线。在控制门限尚未触发时，目标已对原 grant 的新坐标返回普通暂拒，已有坐标可读且未追加 DATA。之后原 CONTROL driver 接纳真实重放并持久写到 cut 108，末帧为重复 ACTIVATE，旧 journal 长度 32,344 字节，尚余 424 字节。新的 G1 DELETE 触发实际控制门限，游标等到轮转之后才推进。
 

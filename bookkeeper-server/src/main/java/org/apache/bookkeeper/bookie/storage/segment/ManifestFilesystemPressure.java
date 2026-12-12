@@ -69,7 +69,7 @@ final class ManifestFilesystemPressure {
         }
     }
 
-    record Journal(BoundPath root, Supplier<Path> active) {
+    record Journal(BoundPath root, Supplier<Path> active, long rotationBytes) {
         void requireCurrentDevice() throws IOException {
             Path path = active.get();
             if (!root.path().equals(path.getParent())
@@ -94,6 +94,17 @@ final class ManifestFilesystemPressure {
                 }
             }
             throw new IOException("Directory outside the original manifest filesystem scope: " + root);
+        }
+
+        Map<Long, Long> rotationBudgets() {
+            // All control roots share one online rotation slot.
+            var budgets = new HashMap<Long, Long>();
+            for (var journal : journals) {
+                if (journal.rotationBytes() > 0) {
+                    budgets.merge(journal.root().identity().device(), journal.rotationBytes(), Math::max);
+                }
+            }
+            return Map.copyOf(budgets);
         }
 
         Map<Long, DeviceSpace> sample(SpaceReader spaceReader) throws IOException {
@@ -162,6 +173,8 @@ final class ManifestFilesystemPressure {
     private volatile SpaceReader spaceReader = FileStore::getUsableSpace;
 
     private Scope scope;
+    private Map<Long, Long> rotationBudgets;
+    private final Set<Long> reportedShortfalls = new HashSet<>();
     private Map<Long, Band> bands = Map.of();
     private List<RotationMinimum> rotationMinimums = List.of();
     private volatile Observation observation;
@@ -210,7 +223,7 @@ final class ManifestFilesystemPressure {
         // Rotations are single-flight. Each live cut must fit individually on its device.
         var ready = new HashSet<Long>();
         bands.forEach((device, band) -> {
-            if (band != Band.PRESSURED) {
+            if (band != Band.PRESSURED && usage.get(device).usable() >= rotationBudgets.getOrDefault(device, 0L)) {
                 ready.add(device);
             }
         });
@@ -297,10 +310,24 @@ final class ManifestFilesystemPressure {
                 if (retired || deadline - now <= 0) {
                     throw new IOException("Manifest filesystem sample expired or retired");
                 }
-                scope = selected;
+                if (scope == null) {
+                    rotationBudgets = selected.rotationBudgets();
+                    scope = selected;
+                }
                 bands = next;
                 publish(Map.copyOf(usage), started, now + freshness);
             }
+            // Only the cold sampler logs transitions. Maintenance still checks its exact plan against raw usage.
+            rotationBudgets.forEach((device, budget) -> {
+                var space = usage.get(device);
+                if (space.usable() >= budget) {
+                    reportedShortfalls.remove(device);
+                } else if (reportedShortfalls.add(device)) {
+                    LOG.warn("Manifest device {} blocks new foreground DATA with {} usable of {} bytes,"
+                                    + " online control rotation budget {} bytes",
+                            device, space.usable(), space.total(), budget);
+                }
+            });
             next.forEach((device, band) -> {
                 if (band != previous.getOrDefault(device, Band.NORMAL)) {
                     if (band == Band.WARNING) {

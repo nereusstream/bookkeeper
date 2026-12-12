@@ -901,7 +901,8 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
         var journals = new ArrayList<ManifestFilesystemPressure.Journal>();
         var shared = ManifestFilesystemPressure.BoundPath.bind(control.directory(), true);
         paths.add(shared);
-        journals.add(new ManifestFilesystemPressure.Journal(shared, bookie::manifestRestartJournal));
+        journals.add(new ManifestFilesystemPressure.Journal(shared, bookie::manifestRestartJournal,
+                onlineHistory == null ? 0 : bookie.onlineManifestRotationBudget()));
         var memberFiles = new ArrayList<List<Set<Long>>>(members.size());
         var nativeIo = new NativeIOImpl();
         for (var member : members) {
@@ -909,7 +910,8 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
             var index = ManifestFilesystemPressure.BoundPath.bind(SegmentDerivedIndex.directory(member.config), true);
             paths.add(root);
             paths.add(index);
-            journals.add(new ManifestFilesystemPressure.Journal(root, member.arena::manifestRestartJournal));
+            journals.add(new ManifestFilesystemPressure.Journal(root, member.arena::manifestRestartJournal,
+                    onlineHistory == null ? 0 : member.arena.onlineManifestRotationBudget()));
             member.files.requireOwnedData(nativeIo);
             var files = new ArrayList<Set<Long>>(member.config.dataFiles());
             for (int file = 0; file < member.config.dataFiles(); file++) {

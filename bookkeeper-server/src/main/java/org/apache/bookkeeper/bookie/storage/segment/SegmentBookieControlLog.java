@@ -1393,6 +1393,11 @@ final class SegmentBookieControlLog implements AutoCloseable {
         return cutHistory;
     }
 
+    synchronized long onlineManifestRotationBudget() {
+        return cutHistory != null && rotationReserveBytes() != 0
+                ? SegmentControlRotation.manifestRotationBudget(maxLogBytes) : 0;
+    }
+
     void requireOwnedJournals(NativeIOImpl nativeIo, ReclamationLease lease) throws IOException {
         FileChannel active;
         Path journal;

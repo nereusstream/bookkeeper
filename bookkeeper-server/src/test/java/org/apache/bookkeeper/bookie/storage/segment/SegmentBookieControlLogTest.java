@@ -800,6 +800,16 @@ public class SegmentBookieControlLogTest {
         assertEquals(49480L, SegmentControlRotation.manifestWriteBytes(1, 20472, false));
         assertEquals(53576L, SegmentControlRotation.manifestWriteBytes(1, 20472, true));
         assertEquals(20480L, SegmentControlRotation.manifestWriteBytes(0, 0, false));
+        assertEquals(168384L, SegmentControlRotation.manifestRotationBudget(32768));
+        assertEquals(4231616L, SegmentControlRotation.manifestRotationBudget(1024 * 1024));
+        for (long limit : new long[] {32768, Integer.MAX_VALUE / 2, Integer.MAX_VALUE / 2L + 1, Long.MAX_VALUE}) {
+            int payload = Math.toIntExact(SegmentControlCapacity.imageBytes(limit));
+            long budget = SegmentControlRotation.manifestRotationBudget(limit);
+            assertEquals(2L * payload + 37312, budget);
+            assertTrue(SegmentControlRotation.manifestWriteBytes(1, payload, true) <= budget);
+            assertTrue(SegmentControlRotation.manifestWriteBytes(1, payload, false) <= budget);
+            assertTrue(SegmentControlRotation.manifestWriteBytes(0, 0, false) <= budget);
+        }
     }
 
     @Test
