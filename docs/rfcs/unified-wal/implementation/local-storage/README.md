@@ -1436,7 +1436,27 @@ RocksDB 9.9.3 的共享 `SstFileManager` 不能在普通 flush 写出 SST 前保
 
 直接 JNI 诊断还能读到 160 字节的原定位值，但用相同字节重写原坐标时报错。把限额改回 0 后，两库立即重写仍失败，约 4.97 秒和 10.00 秒后分别收到[错误恢复](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/file/sst_file_manager_impl.cc#L264-L352)回调，随后同值重写成功。两个 Java 索引实例仍因原 flush 失败拒绝读取。关闭 B、A 后再释放 manager，新打开的索引可读回两行。关闭时两次诊断重写各产生一份 1,300 字节 SST。最后 manager 已撤销所有登记，六份 SST 仍在，合计分配 24,576 字节。登记长度不能替代分配量，也不能从已反映存量文件的可用空间再扣一次。整卷变化还包括其它文件。
 
-自动 compaction 本次只核对同版本源码。[选出输入后](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/db/db_impl/db_impl_compaction_flush.cc#L3700-L3721)，[共享估算](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/file/sst_file_manager_impl.cc#L159-L216)将登记总长、在途 compaction 估算、本次输入文件长度和配置缓冲相加。超过非零限额时重新排队，等值允许启动。[实际输出完成后](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/db/compaction/compaction_job.cc#L1688-L1714)仍可能触发限额错误。下一步可沿前述双 Arena 的真实自动 compaction，分开观察输入估算不足时的重排与同时发生的 flush，核对解除限制后的进展。不能直接用该 manager 做首写前预留。此次未接入已发布 owner，未验证真实满盘或跨进程预留。临时探针只编译在仓库外，源码补丁、版本哈希、原生日志与双库输入见 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-sst-manager-parent-5ccfa8cd`。
+自动 compaction [选出输入后](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/db/db_impl/db_impl_compaction_flush.cc#L3700-L3721)，[共享估算](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/file/sst_file_manager_impl.cc#L159-L216)将登记总长、在途 compaction 估算、本次输入文件长度和配置缓冲相加。超过非零限额时重新排队，等值允许启动。[实际输出完成后](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/db/compaction/compaction_job.cc#L1688-L1714)仍可能触发限额错误。上述 flush 实验未接入已发布 owner，未验证真实满盘或跨进程预留。临时探针只编译在仓库外，源码补丁、版本哈希、原生日志与双库输入见 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-sst-manager-parent-5ccfa8cd`。
+
+#### 自动 compaction 的空间拒绝与重排
+
+同一版 JNI 的共享 manager 能在自动合并输出前暂缓任务，但未限制累计重试次数或等待时长。原生 flush [先安装新版本并调度](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/db/db_impl/db_impl_compaction_flush.cc#L301-L303)，有监听器时[通知期间释放 DB 锁](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/db/db_impl/db_impl_compaction_flush.cc#L929-L962)。触发挑选的最后一份 SST 此时可能尚未登记。空间不足会取消本次选择并重新入队，[后台等待约一秒后再调度](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/db/db_impl/db_impl_compaction_flush.cc#L3436-L3502)。[设置限额或缓冲](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/file/sst_file_manager_impl.cc#L131-L140)只更新值，不主动唤醒任务。
+
+在 `83eaf18cbe` 的独立 256 MiB APFS 镜像上，两个原单 Arena 存储实例共享同一个测试 manager。沿用原 DATA 写入、异步定位和运行期 checkpoint，保持自动合并及 L0 触发数 4。上限为 67,108,864 字节，合并缓冲为 67,096,576 字节，两者相差 12,288 字节。这些数值只用于区分两种检查。A 每轮向 ledger 44、45 各追加一个新坐标。前两次自动挑选只把绑定文件 8 和首份业务文件 9 原样移到 L6。第五轮发布后，L0 的 10 至 13 四份文件键范围相交，L6 的 9 也覆盖这一范围。
+
+原 LOG 连续三次报告空间不足和 `Compaction too large`，间隔各约 1.005 秒。第二次与第三次之间，B 沿原路径写入两条定位，flush 生成 1,344 字节 SST，成功发布 coverage 1。A 的六个 SST 身份与长度保持，没有新合并输出。等待时 A 的 running 为 1，累计错误数从 2 增至 3，未收到硬错误回调。不能据此把 running 解读为正在写文件。
+
+只将合并缓冲恢复为 0，保持原上限，没有新写、手工合并或重开。约 967 毫秒后，原调度启动 job 13，约 1,004 毫秒时合并完成。日志确认本次输入为文件 9 至 13，共 6,750 字节，10 条记录全部保留，输出 14 长 1,571 字节，五个输入随后删除。按恢复前的稳定登记量，`10430 + 6750 > 12288`。三次拒绝日志未列输入编号，不能追认它们与 job 13 用了相同输入。
+
+| 观察点 | manager 跟踪字节 | SST 分配字节 | FileStore 可用字节 |
+| --- | ---: | ---: | ---: |
+| A 第二次被拒 | 9,086 | 28,672 | 232,476,672 |
+| B 发布后，A 第三次被拒 | 10,430 | 32,768 | 232,464,384 |
+| A 的五份输入已删除 | 5,251 | 16,384 | 232,480,768 |
+
+两库在线和关闭后分别核对 10 行、2 行及原 DATA，coverage 为 5 和 1。三个早期探针分别遇到两次原样移层和同一 shard 八个坐标用尽，均未作为通过证据。最终探针改用两个 shard，未扩大坐标或原生并发配置。四批探针补丁、设备与文件快照、原生日志和双库输入见 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-sst-auto-parent-83eaf18c`。
+
+下一步应在普通新坐标通过 `NormalBatcher` 重复检查、进入组批前，按实际索引设备核算将要产生的定位和未刷工作。可先将每个新定位的 77 字节键和 160 字节值与 `SegmentDerivedIndex.append` 实际提交前的 `WriteBatch.getDataSize()` 对照，跟踪已接纳、待 Put 及已写未刷部分。终态删除与 MOVE 替换另核对首批原生修改前的输入。等到 `indexNextBatch` 才拒绝会漏掉已持久 DATA 的定位义务。输入编码量不能当作 SST 输出或物理分配上界。仅靠推迟自动合并仍不能为 flush 提供首写前保护。
 
 #### 运行期索引发布页的空间检查
 
