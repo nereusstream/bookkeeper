@@ -289,7 +289,7 @@ Arena 的[故障隔离与 CLOSE 预留](local-storage/README.md#复用分配下�
 
 [运行期终态清理](local-storage/README.md#运行期终态索引与坐标回收)按同一 Bookie 租约切点判断每个原生定位和热表坐标。整账本 tombstone 排除准确 context 的全部记录，已应用的恢复终态前缀 P 只排除大于 P 的 entry。晚到的终态变化留给后续租约。清理本身不生成 G1 回执，也不授予新的 FREE 权限。
 
-终态 key 从索引和热表移除后，[对应名额保留至本库等待式 flush 成功](local-storage/README.md#等待式-flush-前保留已移除的坐标额度)。刷盘前失败仍可使用原有空位。后继 checkpoint 可以结清多轮删除，可选页发布失败不会撤销已完成的 flush。原 manifest 不会仅因相同提示下的一次 UNKNOWN 自动重试。
+终态 key 从索引和热表移除后，[对应名额保留至本库等待式 flush 成功](local-storage/README.md#等待式-flush-前保留已移除的坐标额度)。刷盘前失败仍可使用原有空位。后继 checkpoint 可以结清多轮删除，可选页发布失败不会撤销已完成的 flush。若已接续 manifest 的自动清理实际移除了坐标，索引仍健康且尚未完成 flush，原调度器可[补做一次 checkpoint](local-storage/README.md#自动清理在刷盘前中断后的单次补刷)。再次中断时保留未刷名额，不循环重试。
 
 单 Arena 正常关闭后，[旧 coverage 的增量恢复](local-storage/README.md#持久覆盖辅助的正常恢复切片)也按重放后的终态前缀逐条过滤。原 grant 仍有效时，旧页内已排除的后缀不再阻止发布下一页。可读的 MOVE 目标仍须通过原 COPY 校验。
 

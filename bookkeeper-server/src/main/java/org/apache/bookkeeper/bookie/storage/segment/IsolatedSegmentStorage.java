@@ -2609,6 +2609,22 @@ final class IsolatedSegmentStorage implements AutoCloseable, SegmentProfileAddHa
         private boolean coordinatesStarted;
         private int coordinatesDone;
 
+        boolean flushed() {
+            return progress != null && progress.flushed();
+        }
+
+        /** Only queried at completion, after the original workers have returned their cuts. */
+        boolean retiredWithoutFlush() {
+            if (!flushed()) {
+                for (Worker worker : workers) {
+                    if (worker.retiredCoordinates) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
         IndexCheckpoint(IndexCheckpointRequest request, SegmentFileIo publicationIo, boolean cleanup,
                 SegmentExecutionGroup execution, int workerCount, IsolatedSegmentFiles files,
                 SegmentArenaControlLog arena, SegmentBookieControlLog bookie, SegmentDerivedIndex index,
@@ -2757,7 +2773,13 @@ final class IsolatedSegmentStorage implements AutoCloseable, SegmentProfileAddHa
                         try {
                             for (int i = 0; i < worker.cuts.size(); i++) {
                                 int shard = worker.cuts.get(i).stream().shard();
-                                worker.cuts.set(i, hotDirectories[shard].retireTerminalCoordinates(cleanupLease));
+                                var hot = hotDirectories[shard];
+                                int before = hot.awaitingFlush();
+                                try {
+                                    worker.cuts.set(i, hot.retireTerminalCoordinates(cleanupLease));
+                                } finally {
+                                    worker.retiredCoordinates |= hot.awaitingFlush() > before;
+                                }
                             }
                         } catch (IOException failure) {
                             unavailable(failure);
@@ -2854,6 +2876,7 @@ final class IsolatedSegmentStorage implements AutoCloseable, SegmentProfileAddHa
             private boolean ready;
             private boolean terminal;
             private boolean coordinatesReady;
+            private boolean retiredCoordinates;
 
             private Worker(int id) {
                 this.id = id;
@@ -2877,9 +2900,8 @@ final class IsolatedSegmentStorage implements AutoCloseable, SegmentProfileAddHa
             }
 
             private void resumeIndexes() {
-                boolean flushed = progress != null && progress.flushed();
                 for (SegmentHotDirectory.IndexCut cut : cuts) {
-                    hotDirectories[cut.stream().shard()].resumeIndexAfterCheckpoint(flushed);
+                    hotDirectories[cut.stream().shard()].resumeIndexAfterCheckpoint(flushed());
                 }
             }
 

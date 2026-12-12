@@ -197,6 +197,11 @@ final class SegmentHotDirectory {
         return maxCoordinates - occupied.size() - awaitingFlush;
     }
 
+    int awaitingFlush() {
+        owner.requireOwner();
+        return awaitingFlush;
+    }
+
     boolean canAcceptEntries(int entries) {
         owner.requireOwner();
         if (indexFailure != null || index != null && index.failed()

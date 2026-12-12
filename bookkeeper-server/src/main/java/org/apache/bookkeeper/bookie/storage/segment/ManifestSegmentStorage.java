@@ -666,6 +666,11 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
         ArenaRotationBlock rotationBlock;
         IndexPageRefusal indexPageRefusal;
         long indexCleanupAttemptedThrough = -1;
+        SegmentDerivedIndex pendingIndexFlush;
+
+        boolean needsIndexFlush() {
+            return pendingIndexFlush != null && pendingIndexFlush == index && !index.failed();
+        }
 
         Member(IsolatedSegmentConfig config, SegmentFileHeader identity, List<Path> locks) {
             this.config = config;
@@ -819,6 +824,7 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
             for (int i = 0; i < shardCounts.length; i++) {
                 var config = manifest.arenaConfig(runtime, i);
                 data = SegmentControlCapacity.sum(data, SegmentDerivedIndex.CONFIGURED_CAPACITY_BYTES,
+                        layout.reference(), // Pending automatic flush for this member.
                         SegmentDataRecovery.inventoryCapacity(config, limits.indexedEntries()),
                         SegmentDataRecovery.manifestScanCapacity(config, limits.controlLogBytes(),
                                 limits.indexedEntries()),
@@ -3367,7 +3373,7 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
                                 initialPageRefused = true;
                             }
                             return accountPage;
-                        }, ignored -> { });
+                        }, done -> indexCheckpointCompleted(member, done));
             }
             checkpoint.start();
             return true;
@@ -3598,26 +3604,48 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
         return pages;
     }
 
+    // A successful flush settles this DB's entire outstanding count, even if its optional page then fails.
+    private void indexCheckpointCompleted(Member member, IsolatedSegmentStorage.IndexCheckpoint checkpoint) {
+        if (checkpoint.flushed()) {
+            synchronized (gate) {
+                member.pendingIndexFlush = null;
+            }
+        }
+    }
+
+    private boolean needsIndexCleanup(Member member, int shard) {
+        return hot[shard].coordinatePressure()
+                && member.indexCleanupAttemptedThrough < bookie.indexCleanupThrough(shard);
+    }
+
     private MaintenanceDrain selectIndexCleanupDrain(Duration timeout) {
         if (bookie.rotationRequired() || System.nanoTime() - automaticIndexRetryAt < 0) {
             return null;
         }
+        int settle = -1;
         for (int shard = 0; shard < hot.length; shard++) {
             var member = members.get(manifest.arenaForShard(shard));
-            if (hot[shard].coordinatePressure()
-                    && member.indexCleanupAttemptedThrough < bookie.indexCleanupThrough(shard)
-                    && !member.arena.rotationRequired() && canRetryIndexPage(member)) {
+            boolean cleanup = needsIndexCleanup(member, shard);
+            if (!cleanup && (settle >= 0 || !member.needsIndexFlush())) {
+                continue;
+            }
+            if (member.arena.rotationRequired() || !canRetryIndexPage(member)) {
+                continue;
+            }
+            if (cleanup) {
                 return new MaintenanceDrain(member, shard, null, timeout);
             }
+            settle = shard;
         }
-        return null;
+        return settle < 0 ? null
+                : new MaintenanceDrain(members.get(manifest.arenaForShard(settle)), settle, null, timeout);
     }
 
     private ManifestIndexCleanup tryStartIndexCleanup(MaintenanceDrain drain) {
         var member = drain.target;
-        long through = bookie.indexCleanupThrough(drain.cleanupShard);
+        boolean cleanup = needsIndexCleanup(member, drain.cleanupShard);
         if (bookie.rotationRequired() || member.arena.rotationRequired()
-                || member.indexCleanupAttemptedThrough >= through) {
+                || !cleanup && !member.needsIndexFlush()) {
             clearMaintenanceDrain();
             return null;
         }
@@ -3636,31 +3664,42 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
         if (System.nanoTime() - drain.deadline >= 0) {
             return null;
         }
-        indexCleanup = new ManifestIndexCleanup(member, through);
+        indexCleanup = new ManifestIndexCleanup(member, cleanup, cleanup
+                ? bookie.indexCleanupThrough(drain.cleanupShard) : member.indexCleanupAttemptedThrough);
         clearMaintenanceDrain();
         return indexCleanup;
     }
 
     private final class ManifestIndexCleanup {
         private final Member member;
+        private final boolean cleanup;
         private final long through;
         private final IsolatedSegmentStorage.IndexCheckpoint checkpoint;
         private boolean reported;
         private boolean terminal;
 
-        ManifestIndexCleanup(Member member, long through) {
+        ManifestIndexCleanup(Member member, boolean cleanup, long through) {
             this.member = member;
+            this.cleanup = cleanup;
             this.through = through;
             var request = new IsolatedSegmentStorage.IndexCheckpointRequest(this::completed, this::drained);
-            checkpoint = new IsolatedSegmentStorage.IndexCheckpoint(request, new SegmentFileIo(), true, execution,
+            checkpoint = new IsolatedSegmentStorage.IndexCheckpoint(request, new SegmentFileIo(), cleanup, execution,
                     settings.workers(), member.files, member.arena, bookie, member.index, hot,
-                    indexPageCheck(member, () -> indexCleanup == this), ignored -> { });
+                    indexPageCheck(member, () -> indexCleanup == this), done -> indexCheckpointCompleted(member, done));
         }
 
         private void completed(IsolatedSegmentStorage.IndexCheckpointResult result, Throwable failure) {
             synchronized (gate) {
                 if (result.status() != IsolatedSegmentStorage.IndexCheckpointStatus.TRANSIENT_UNAVAILABLE) {
-                    member.indexCleanupAttemptedThrough = through;
+                    if (cleanup) {
+                        member.indexCleanupAttemptedThrough = through;
+                        if (checkpoint.retiredWithoutFlush() && !member.index.failed()) {
+                            member.pendingIndexFlush = member.index;
+                        }
+                    } else {
+                        // Only a preflight refusal or a busy worker can defer this one follow-up checkpoint.
+                        member.pendingIndexFlush = null;
+                    }
                     if (result.status() == IsolatedSegmentStorage.IndexCheckpointStatus.UNKNOWN) {
                         LOG.warn("Unconfirmed terminal index cleanup for Arena {} at Bookie sequence {}",
                                 member.identity.arenaId(), through, failure);
@@ -5351,7 +5390,7 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
                 checkpoint = new IsolatedSegmentStorage.IndexCheckpoint(request, new SegmentFileIo(), true,
                         execution, settings.workers(), member.files, member.arena, bookie, member.index, hot,
                         indexPageCheck(member, () -> physicalDelete == this && !stopped.getAsBoolean()),
-                        ignored -> { });
+                        done -> indexCheckpointCompleted(member, done));
             }
             checkpoint.start();
             return true;
@@ -5846,6 +5885,7 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
                     bookieGuard = null;
                     for (Member member : members) {
                         member.files = null;
+                        member.pendingIndexFlush = null;
                         member.index = null;
                         member.arena = null;
                         member.allocator = null;

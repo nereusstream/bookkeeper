@@ -20054,6 +20054,16 @@ public class SegmentProfileInitialSocketClientTest {
     }
 
     @Test
+    public void adoptedManifestSettlesInterruptedSuffixCleanupWithoutAnotherAdd() throws Exception {
+        observeManifestNativeClosedCohort(ManifestClosedAudit.OWNED_INDEX_SUFFIX_RETRY);
+    }
+
+    @Test
+    public void adoptedManifestStopsAfterOneInterruptedSuffixSettlement() throws Exception {
+        observeManifestNativeClosedCohort(ManifestClosedAudit.OWNED_INDEX_SUFFIX_TWICE);
+    }
+
+    @Test
     public void adoptedManifestRetriesSameIndexCleanupWhenCoveragePageFits() throws Exception {
         observeManifestWithSeparateArena(ManifestClosedAudit.OWNED_INDEX_PAGE_LIMIT);
     }
@@ -20085,7 +20095,8 @@ public class SegmentProfileInitialSocketClientTest {
         OWNED_AUTO_COMPACTION_ROW_LIMIT, OWNED_AUTO_COMPACTION_INCOMPLETE_FREE,
         OWNED_AUTO_COMPACTION_ADVANCE, OWNED_CHURN_COLD_ROWS,
         OWNED_INDEX_CLEANUP, OWNED_INDEX_CLEANUP_DRAIN, OWNED_INDEX_PAGE_LIMIT, OWNED_INDEX_SUFFIX,
-        OWNED_INDEX_SUFFIX_ONLY, OWNED_NATIVE_PAUSE, OWNED_NATIVE_PAUSE_TIMEOUT;
+        OWNED_INDEX_SUFFIX_ONLY, OWNED_INDEX_SUFFIX_RETRY, OWNED_INDEX_SUFFIX_TWICE,
+        OWNED_NATIVE_PAUSE, OWNED_NATIVE_PAUSE_TIMEOUT;
 
         boolean continuesWriter() {
             return this == OWNED_CONTINUATION || this == OWNED_CONTINUATION_PARTIAL || rotatesBookie();
@@ -20120,7 +20131,12 @@ public class SegmentProfileInitialSocketClientTest {
 
         boolean reclaimsIndexCoordinates() {
             return this == OWNED_INDEX_CLEANUP || this == OWNED_INDEX_CLEANUP_DRAIN || this == OWNED_INDEX_PAGE_LIMIT
-                    || this == OWNED_INDEX_SUFFIX || this == OWNED_INDEX_SUFFIX_ONLY || holdsNativeCompaction();
+                    || this == OWNED_INDEX_SUFFIX || suffixOnly() || holdsNativeCompaction();
+        }
+
+        boolean suffixOnly() {
+            return this == OWNED_INDEX_SUFFIX_ONLY || this == OWNED_INDEX_SUFFIX_RETRY
+                    || this == OWNED_INDEX_SUFFIX_TWICE;
         }
 
         boolean holdsNativeCompaction() {
@@ -20438,7 +20454,7 @@ public class SegmentProfileInitialSocketClientTest {
                 assertNull(registry.readPeer(bookie).peer());
                 for (int i = 0; i < paths.size(); i++) {
                     if ((audit.reclaimsIndexCoordinates() || audit.sharedIndexPage()) && i == 0
-                            && audit != ManifestClosedAudit.OWNED_INDEX_SUFFIX_ONLY) {
+                            && !audit.suffixOnly()) {
                         var deleted = readPublicProfileMetadata(fixture, paths.get(i));
                         assertEquals(nativeBefore.get(i).birthZxid(), deleted.birthZxid());
                         assertTrue(deleted.version() > nativeBefore.get(i).version());
@@ -21193,9 +21209,9 @@ public class SegmentProfileInitialSocketClientTest {
             assertThrows(IOException.class, ordinary::restart);
         }
         assertEquals(closedFiles, manifestTreeDigests(layout));
-        if (audit == ManifestClosedAudit.OWNED_INDEX_SUFFIX || audit == ManifestClosedAudit.OWNED_INDEX_SUFFIX_ONLY) {
+        if (audit == ManifestClosedAudit.OWNED_INDEX_SUFFIX || audit.suffixOnly()) {
             assertManifestSuffixCleanup(fixture, layout, firstOpen, requirementsRoot, recovery, sdk, registry,
-                    address, audit == ManifestClosedAudit.OWNED_INDEX_SUFFIX_ONLY);
+                    address, audit);
         } else if (audit.reclaimsIndexCoordinates()) {
             if (audit.holdsNativeCompaction()) {
                 rotateManifestControl(layout, firstOpen, nativeState, recovery, SegmentControlFormat.Owner.BOOKIE,
@@ -21283,7 +21299,10 @@ public class SegmentProfileInitialSocketClientTest {
     private void assertManifestSuffixCleanup(Fixture fixture, ManifestWireLayout layout,
             ManifestFirstOpenFixture firstOpen, String requirementsRoot,
             ManifestSegmentStorage.RecoveryStartup recovery, BookKeeper sdk, ZKProfileRegistrationStore registry,
-            InetSocketAddress address, boolean suffixOnly) throws Exception {
+            InetSocketAddress address, ManifestClosedAudit audit) throws Exception {
+        boolean suffixOnly = audit.suffixOnly();
+        int interruptions = audit == ManifestClosedAudit.OWNED_INDEX_SUFFIX_TWICE ? 2
+                : audit == ManifestClosedAudit.OWNED_INDEX_SUFFIX_RETRY ? 1 : 0;
         var manifest = layout.manifest();
         String bookieId = manifest.bookieId().toString();
         int ordinal = manifest.arenaForShard(0);
@@ -21379,9 +21398,30 @@ public class SegmentProfileInitialSocketClientTest {
                 var resources = manifestField(active, "resources", SegmentProfileOwnedResources.class);
                 var scheduler = manifestField(resources, "scheduler", ScheduledThreadPoolExecutor.class);
                 long before = scheduler.getCompletedTaskCount();
-                var refused = normalNeighborAdd(fixture, direct, nextRequest, next, 0, payload);
-                assertEquals(ProfileStatus.StatusClass.TRANSIENT_UNAVAILABLE, refused.statusClass());
-                assertEquals(ProfileStatus.DurableResult.NONE, refused.durableResult());
+                try (var fault = interruptions == 0 ? null
+                        : new InterruptedCleanup(storage, group.io(), index, manifest.arenaConfig(layout.runtime(),
+                                ordinal), interruptions)) {
+                    var refused = normalNeighborAdd(fixture, direct, nextRequest, next, 0, payload);
+                    assertEquals(ProfileStatus.StatusClass.TRANSIENT_UNAVAILABLE, refused.statusClass());
+                    assertEquals(ProfileStatus.DurableResult.NONE, refused.durableResult());
+                    if (fault != null) {
+                        fault.checkSettlement(service, storage, index, tail);
+                        if (interruptions == 2) {
+                            assertManifestAddTemporarilyRefused(fixture, direct, nextRequest, payload);
+                            fault.awaitPolls(service);
+                            assertEquals(2, fault.attempts.size());
+                            assertNull(currentManifestDrain(storage));
+                            assertNull(bookie.deleteAppliedCursor());
+                            assertEquals(bookieCut, bookie.appliedThrough());
+                            assertEquals(arenaCut, arena.appliedThrough());
+                            assertEquals(data, manifestDataDigests(layout));
+                            assertRegisteredManifest(registry, bookieId, address, 4, session);
+                            assertReadPayload(direct, dead, 255, bytes(900, 7));
+                            assertReadPayload(direct, neighbor, bytes(900, 7));
+                            return;
+                        }
+                    }
+                }
                 if (!suffixOnly) {
                     var deletes = new ProfileDeleteCoordinator(fixture.reservations, metadata, fixture.cold);
                     assertEquals(dead, commitManifestColdDelete(deletes, sdk, dead.ledgerId()).ledger());
@@ -21468,6 +21508,141 @@ public class SegmentProfileInitialSocketClientTest {
                 assertReadPayload(direct, neighbor, bytes(900, 7));
                 assertReadPayload(direct, next, payload);
             }
+        }
+    }
+
+    private static final class InterruptedCleanup implements AutoCloseable {
+        private final SegmentIoExecutor io;
+        private final java.lang.reflect.Field hook;
+        private final Object gate;
+        private final int failures;
+        private final RuntimeException error = new IllegalStateException("Interrupted before checkpoint I/O");
+        private final List<Object> attempts = new CopyOnWriteArrayList<>();
+        private final CountDownLatch second = new CountDownLatch(1);
+        private final CountDownLatch release = new CountDownLatch(1);
+        private final RocksDB db;
+        private final long sequence;
+        private final IsolatedSegmentConfig config;
+        private final byte[] page;
+
+        InterruptedCleanup(ManifestSegmentStorage storage, SegmentIoExecutor io, SegmentDerivedIndex index,
+                IsolatedSegmentConfig config, int failures) throws Exception {
+            this.io = io;
+            this.config = config;
+            this.failures = failures;
+            db = manifestField(index, "db", RocksDB.class);
+            sequence = db.getLatestSequenceNumber();
+            page = Files.readAllBytes(SegmentDerivedIndex.publication(config, 0));
+            gate = manifestField(storage, "gate", Object.class);
+            hook = SegmentIoExecutor.class.getDeclaredField("beforeOperation");
+            hook.setAccessible(true);
+            assertNull(hook.get(io));
+            hook.set(io, (Runnable) () -> {
+                Object operation;
+                try {
+                    synchronized (gate) {
+                        operation = manifestField(storage, "indexCleanup", Object.class);
+                    }
+                    if (operation == null || manifestField(manifestField(operation, "checkpoint", Object.class),
+                            "progress", Object.class) == null) {
+                        return;
+                    }
+                } catch (Exception failure) {
+                    throw new AssertionError(failure);
+                }
+                attempts.add(operation);
+                if (attempts.size() == 2) {
+                    second.countDown();
+                    await(release);
+                }
+                if (attempts.size() <= failures) {
+                    throw error;
+                }
+            });
+        }
+
+        void checkSettlement(SegmentManifestOwnedService service, ManifestSegmentStorage storage,
+                SegmentDerivedIndex index, ProfileLedgerContext tail) throws Exception {
+            boolean resumed = second.await(4, TimeUnit.SECONDS);
+            assertFalse(attempts.isEmpty());
+            assertFinished(attempts.get(0), false);
+            assertTrue(index.get(tail, 1).isEmpty());
+            assertEquals(1, db.getLongProperty("rocksdb.num-deletes-active-mem-table"));
+            assertArrayEquals(page, Files.readAllBytes(SegmentDerivedIndex.publication(config, 0)));
+            assertFalse(Files.exists(SegmentDerivedIndex.publication(config, 1)));
+            assertHeld(storage, tail, 1);
+            System.out.printf("UW_SUFFIX_INTERRUPTED failures=%d resumed=%s attempts=%d%n",
+                    failures, resumed, attempts.size());
+            if (!resumed) {
+                awaitPolls(service);
+                assertNull(currentManifestDrain(storage));
+                assertEquals(1, attempts.size());
+                throw new AssertionError("No follow-up checkpoint after terminal cleanup lost its flush");
+            }
+            release.countDown();
+            long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            synchronized (gate) {
+                while (manifestField(storage, "indexCleanup", Object.class) != null && System.nanoTime() < end) {
+                    gate.wait(5);
+                }
+            }
+            assertNull(currentManifestDrain(storage));
+            assertFinished(attempts.get(1), failures == 1);
+            assertEquals(sequence + 1, db.getLatestSequenceNumber());
+            assertHeld(storage, tail, failures - 1);
+            awaitPolls(service);
+            assertEquals(2, attempts.size());
+        }
+
+        private void assertFinished(Object operation, boolean flushed) throws Exception {
+            synchronized (gate) {
+                assertTrue(manifestField(operation, "reported", Boolean.class));
+                assertTrue(manifestField(operation, "terminal", Boolean.class));
+            }
+            var checkpoint = manifestField(operation, "checkpoint", IsolatedSegmentStorage.IndexCheckpoint.class);
+            assertEquals(flushed, manifestField(checkpoint, "progress",
+                    SegmentDerivedIndex.CheckpointProgress.class).flushed());
+            if (!flushed) {
+                assertSame(error, manifestField(checkpoint, "failure", Throwable.class));
+                assertEquals(IsolatedSegmentStorage.IndexCheckpointStatus.UNKNOWN,
+                        manifestField(checkpoint, "status", IsolatedSegmentStorage.IndexCheckpointStatus.class));
+            }
+        }
+
+        private static void assertHeld(ManifestSegmentStorage storage, ProfileLedgerContext tail, int count)
+                throws Exception {
+            var group = manifestField(storage, "execution", SegmentExecutionGroup.class);
+            var hot = manifestField(storage, "hot", SegmentHotDirectory[].class)[0];
+            var held = new FutureTask<>(() -> {
+                assertFalse(hot.occupied(tail, 1));
+                assertEquals(256, manifestField(hot, "occupied", Set.class).size());
+                return manifestField(hot, "awaitingFlush", Integer.class);
+            });
+            assertTrue(group.owner(0).control(held));
+            assertEquals(count, held.get(5, TimeUnit.SECONDS).intValue());
+        }
+
+        private void awaitPolls(SegmentManifestOwnedService service) throws Exception {
+            var follower = manifestField(service, "follower", SegmentProfileDeleteFollower.class);
+            var lock = manifestField(follower, "gate", Object.class);
+            for (int i = 0; i < 3; i++) {
+                java.util.concurrent.ScheduledFuture<?> poll;
+                long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                synchronized (lock) {
+                    while ((poll = manifestField(follower, "scheduled", java.util.concurrent.ScheduledFuture.class))
+                            == null && System.nanoTime() < end) {
+                        lock.wait(5);
+                    }
+                }
+                assertNotNull(poll);
+                poll.get(5, TimeUnit.SECONDS);
+            }
+        }
+
+        @Override
+        public void close() throws IllegalAccessException {
+            release.countDown();
+            hook.set(io, null);
         }
     }
 
