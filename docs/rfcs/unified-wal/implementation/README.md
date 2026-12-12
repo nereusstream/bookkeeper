@@ -281,6 +281,8 @@ DATA durable → hot locator → local result
 
 [同盘索引维护与控制轮转](local-storage/README.md#同盘索引维护与控制轮转)的受控测量确认，已提交的索引 Put 会阻止 Bookie 轮转启动。共同 Bookie 和指定 Arena 在[在线轮转期间](local-storage/README.md#在线轮转期间的索引提交)也会延后尚未入队的 Put，交还预留后唤醒原 worker。索引检查点结束后，RocksDB 后台 compaction 仍可持续到轮转第一槽写入前。该次新旧 SST 并存时目标库共分配 40,960 字节。未测到控制空间检查之后的额外 SST 分配，未给出并发预留上界。
 
+[同盘 RocksDB 暂停实验](local-storage/README.md#控制空间检查前暂停同盘-rocksdb-的受控实验)验证了共同 Bookie 在真实 compaction 排空后再查空间、暂拒后恢复，以及暂停跨过期限时先撤销注册再等实际排空。临时探针已撤回，正式轮转路径尚未接入原生暂停。
+
 [周转后的恢复行数核验](local-storage/README.md#周转后按原恢复行数额度冷启) 验证同一已发布实例多轮 SDK 写读、G1 删除与同宽 DATA 复用。原 28 行配置在健康 CLOSE 后因整图合计 30 行拒绝冷启，各子账、日志和目标索引仍有余量。随后同盘显式配置 30 行，原受控启动入口成功注册并从目标读回存活数据。固定恢复额度下的持续可恢复性尚未达成。
 
 亲和性沿用B18的分离对照，worker数、batch、I/O、TLS范围、E/W/A和维护负载保持相同：

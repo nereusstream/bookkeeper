@@ -1363,6 +1363,17 @@ Arena 身份查询回归、原 Bookie 身份查询回归和显式 Arena 轮转�
 
 初版修复的 19 项定向用例覆盖 owner 票据、异步索引、Bookie 和 Arena 按字节暂拒后重试以及超时退出。将 Arena 排空期限和 Bookie 优先级复核放在全部 worker 暂停后，最终版本通过上述回归、Arena 原窗口内排空和按字节暂拒后重试三项。两轮均零失败、错误、跳过或重试，Spotless 与 Checkstyle 通过。分版源码绑定和红绿回执见 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-late-index-put-parent-80fc24b9`。
 
+#### 控制空间检查前暂停同盘 RocksDB 的受控实验
+
+在 `0afd3f87eb` 上临时接入原生暂停，验证共同 Bookie 在线轮转的可行性。探针已撤回，当前实现仍只排除 Java 索引提交。RocksDB 日志记录版本 9.9.3 和 Git 提交 `14d3046a53dd`。该版 [DBImpl](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/db/db_impl/db_impl_compaction_flush.cc#L1559-L1584) 的 `PauseBackgroundWork` 等待已调度的 flush、compaction 和底层 compaction 归零，再增加后台暂停计数，调用没有期限参数。[后台调度](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/db/db_impl/db_impl_compaction_flush.cc#L2678-L2688)在该计数非零时返回。每次成功暂停需要一次对应的 `ContinueBackgroundWork`，最后一次恢复才重新调度。未暂停就恢复会返回错误，[JNI](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/java/rocksjni/rocksjni.cc#L2737-L2757) 将非成功状态转为异常。
+
+实验沿用终态清理和目标物理删除触发的第 4 个 L0 文件，测试监听器在原生 job 7 的 `onCompactionBegin` 暂停该任务。Java 索引提交已暂停，Bookie lease 和各 DATA 文件保护已取得。原 CONTROL I/O 线程按启动时绑定的控制根及索引目录身份复核设备号，依次暂停同一 512 MiB APFS 镜像上的空 Arena 2 和有数据的 Arena 1，未暂停另一 128 MiB 镜像上的 Arena 0。进入 JNI 时不持有 storage gate、Bookie、Arena 或索引 monitor。线程栈显示正在等待 Arena 1 的原生暂停返回，原 scheduler 继续执行，轮转还未查询 FileStore 可用量或写文件。
+
+- 显式轮转中，job 7 成功回调后，Arena 1 的暂停返回。两库都暂停后才读取轮转空间。受控读值 4,096 字节低于计划 80,672 字节，零写入，逆序恢复两库。原注册下重新暂停两库，用实际可用量 453,099,520 字节完成 3→4 切代，复核新根后逆序恢复。原 SDK 继续写入，原库的 job 8 完成 flush，coverage 4 含三个存活坐标。
+- 自动轮转中，让同一个等待跨过 3 秒期限。原会话撤销 writable 和 service-info 后，250 ms 关闭返回未排空。7 把文件锁、3 个 DB 句柄、原 CONTROL 票据和接收额度仍保留。释放 job 7 后，迟到的暂停成功返回，探针复核发现原操作已过期，逆序恢复两库。轮转空间读取和写入均为零。最终关闭释放全部句柄、锁和接收额度。
+
+两次使用同一临时补丁和同一测试方法，分别验证显式重试和自动超时。没有模拟暂停或恢复 API 抛错，未验证指定 Arena 轮转、永久挂起、OS 或外部写入者，也未建立物理预留。撤回探针后原源码哈希、test-compile、Spotless 和 Checkstyle 通过。补丁、原生调用时序、日志和 XML 在 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-native-pause-parent-0afd3f87`。
+
 #### 已接续 manifest 的目标物理删除回执
 
 已发布的 adopted owner 可独立协商 UIC8，G1 仍负责应用删除事件。查询经原 CONTROL 验权匹配已持久应用的准确事件及本地 tombstone。原维护排除和驱动预留保护共同 Bookie 与选中 Arena，派生索引按原终态清理及 coverage 合同推进。固定路由的 ledger ID 决定 shard 和唯一 Arena，shard 又决定 DATA 文件。恢复和写入验证同一放置规则，因此一次有界扫描可覆盖该 shard 的全部当前分配，并用该 Arena 的 cut 配合共同 Bookie cut 回报。扫描沿原分配身份和使用尾界验证实际记录，包括 COPY 和已复用位置的新代。超时或取消后，资源保留到实际操作终结。
