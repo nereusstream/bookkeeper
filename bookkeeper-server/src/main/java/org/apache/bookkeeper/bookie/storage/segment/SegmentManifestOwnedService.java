@@ -291,6 +291,11 @@ final class SegmentManifestOwnedService implements AutoCloseable {
         filesystemPressure.indexPageSpace(device, remainingBytes);
     }
 
+    void afterIndexPage(ManifestFilesystemPressure.BoundPath root, ManifestFilesystemPressure.BoundPath index,
+                        long remainingBytes) {
+        filesystemPressure.afterIndexPage(root, index, remainingBytes);
+    }
+
     boolean rotationSpaceRecovered(SegmentControlRotation.SpaceRefusal refusal) {
         return filesystemPressure.hasUsableBytesAfter(refusal.device, refusal.plannedBytes, refusal.refusedAt);
     }

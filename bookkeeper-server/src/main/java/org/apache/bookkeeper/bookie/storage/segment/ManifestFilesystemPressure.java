@@ -222,10 +222,46 @@ final class ManifestFilesystemPressure {
         republish();
     }
 
-    synchronized void indexPageSpace(long device, long remainingBytes) {
+    /** A sufficient observation never authorizes DATA or extends an earlier sample. */
+    synchronized boolean indexPageSpace(long device, long remainingBytes) {
+        if (retired) {
+            return false;
+        }
         if (requireRefreshIfShort(device, remainingBytes)) {
             republish();
+            return false;
         }
+        return true;
+    }
+
+    /** Original checkpoint I/O, after leaving the index monitor and before resuming the owners. */
+    void afterIndexPage(BoundPath root, BoundPath index, long remainingBytes) {
+        long device = root.identity().device();
+        if (!indexPageSpace(device, remainingBytes) || index.identity().device() != device) {
+            return;
+        }
+        long usable;
+        try {
+            root.requireCurrent();
+            index.requireCurrent();
+            usable = usableBytes(Files.getFileStore(root.path()));
+            index.requireCurrent();
+            root.requireCurrent();
+            if (usable < 0) {
+                throw new IOException("Negative usable space after index checkpoint");
+            }
+        } catch (IOException | RuntimeException failure) {
+            // A failed observation cannot change the flush or publication outcome.
+            synchronized (this) {
+                refreshAfter.put(device, System.nanoTime());
+                republish();
+            }
+            LOG.warn("Cannot confirm space after index checkpoint on device {}, awaiting a fresh sample",
+                    device, failure);
+            return;
+        }
+        // The store already reflects any allocated SST and page bytes.
+        indexPageSpace(device, usable);
     }
 
     private boolean requireRefreshIfShort(long device, long remainingBytes) {

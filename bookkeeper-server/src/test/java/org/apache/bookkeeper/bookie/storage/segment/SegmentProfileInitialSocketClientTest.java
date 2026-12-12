@@ -19920,6 +19920,11 @@ public class SegmentProfileInitialSocketClientTest {
     }
 
     @Test
+    public void adoptedManifestRechecksSharedSpaceAfterIndexFlush() throws Exception {
+        observeManifestNativeClosedCohort(ManifestClosedAudit.OWNED_INDEX_FLUSH_SPACE);
+    }
+
+    @Test
     public void adoptedManifestRefreshesSharedSpaceAfterUnconfirmedCoverageForce() throws Exception {
         observeManifestNativeClosedCohort(ManifestClosedAudit.OWNED_INDEX_PAGE_UNKNOWN);
     }
@@ -20086,7 +20091,7 @@ public class SegmentProfileInitialSocketClientTest {
         OWNED_ONLINE_ARENA_ROTATION, OWNED_AUTO_ARENA_ROTATION, OWNED_ONLINE_ARENA_TIMEOUT,
         OWNED_ONLINE_ARENA_ROW_LIMIT, OWNED_ONLINE_ARENA_BYTE_LIMIT, OWNED_AUTO_ARENA_SLOW_POLL,
         OWNED_SHARED_ARENA_BYTES, OWNED_ARENA_ROTATION_SPEND, OWNED_SHARED_INDEX_PAGE, OWNED_INDEX_PAGE_UNKNOWN,
-        OWNED_BEFORE_ARENA_PRESSURE,
+        OWNED_INDEX_FLUSH_SPACE, OWNED_BEFORE_ARENA_PRESSURE,
         OWNED_AUTO_FREE, OWNED_AUTO_FREE_READ_FAULT,
         OWNED_AUTO_FREE_DRAIN,
         OWNED_COMPACTION, OWNED_COMPACTION_PAGE_LIMIT, OWNED_COMPACTION_ROW_LIMIT,
@@ -20163,7 +20168,8 @@ public class SegmentProfileInitialSocketClientTest {
         }
 
         boolean sharedIndexPage() {
-            return this == OWNED_SHARED_INDEX_PAGE || this == OWNED_INDEX_PAGE_UNKNOWN;
+            return this == OWNED_SHARED_INDEX_PAGE || this == OWNED_INDEX_PAGE_UNKNOWN
+                    || this == OWNED_INDEX_FLUSH_SPACE;
         }
 
         boolean usesReusedTailFixtures() {
@@ -21919,6 +21925,7 @@ public class SegmentProfileInitialSocketClientTest {
         final SegmentExecutionGroup group;
         final long device;
         final AtomicInteger checks = new AtomicInteger();
+        final AtomicInteger observations = new AtomicInteger();
         final AtomicBoolean recovered = new AtomicBoolean();
         final AtomicBoolean failRead = new AtomicBoolean();
         final IOException error = new IOException("Injected coverage device query failure");
@@ -21959,7 +21966,9 @@ public class SegmentProfileInitialSocketClientTest {
                 assertFalse(group.onOwnerThread());
                 assertFalse(Thread.holdsLock(gate));
                 assertFalse(Thread.holdsLock(index));
-                checks.incrementAndGet();
+                boolean after = StackWalker.getInstance().walk(frames -> frames.anyMatch(frame ->
+                        frame.getClassName().equals(SegmentDerivedIndex.CheckpointProgress.class.getName())));
+                (after ? observations : checks).incrementAndGet();
             }
             return checking;
         }
@@ -24457,8 +24466,8 @@ public class SegmentProfileInitialSocketClientTest {
             }
             assertTrue(arena.recoveredManifestImage());
             if (audit.sharedIndexPage()) {
-                assertSharedIndexPageAdmission(fixture, layout, active, storage, sdk, registry, address, session,
-                        audit == ManifestClosedAudit.OWNED_INDEX_PAGE_UNKNOWN);
+                assertSharedIndexPageAdmission(fixture, layout, active, storage, sdk, registry, address,
+                        session, audit);
                 return;
             }
             if (!automatic) {
@@ -24913,8 +24922,10 @@ public class SegmentProfileInitialSocketClientTest {
 
     private static void assertSharedIndexPageAdmission(Fixture fixture, ManifestWireLayout layout,
             SegmentManifestResourceService active, ManifestSegmentStorage storage, BookKeeper sdk,
-            ZKProfileRegistrationStore registry, InetSocketAddress address, long session, boolean unknown)
+            ZKProfileRegistrationStore registry, InetSocketAddress address, long session, ManifestClosedAudit audit)
             throws Exception {
+        boolean unknown = audit == ManifestClosedAudit.OWNED_INDEX_PAGE_UNKNOWN;
+        boolean flush = audit == ManifestClosedAudit.OWNED_INDEX_FLUSH_SPACE;
         var manifest = layout.manifest();
         String bookieId = manifest.bookieId().toString();
         int target = manifest.arenaForShard(0);
@@ -24963,15 +24974,26 @@ public class SegmentProfileInitialSocketClientTest {
                          long appended, boolean changed) { }
             var probes = new ArrayList<Probe>();
             assertTrue(index.get(dead, 0).isPresent());
-            for (int usable : unknown ? List.of(4096) : List.of(4095, 4096)) {
+            var config = manifest.arenaConfig(layout.runtime(), target);
+            var db = manifestField(index, "db", RocksDB.class);
+            var actual = new AtomicLong();
+            for (long usable : flush ? List.of(budget + SegmentDerivedIndex.COVERAGE_BYTES)
+                    : unknown ? List.of(4096L) : List.of(4095L, 4096L)) {
                 awaitIdentityRotationCondition(() -> !space.group.owner(0).hasPendingCommands()
                         && !space.group.owner(1).hasPendingCommands(), "Neighbor tickets are still active");
                 var sampled = new CountDownLatch(1);
                 var release = new CountDownLatch(1);
                 var resume = new CountDownLatch(1);
+                var previous = flush ? db.getPropertiesOfAllTables().keySet() : Set.<String>of();
                 long before = System.nanoTime();
                 pressure.useSpaceReaderForTest(store -> {
                     if (space.checking(store)) {
+                        if (space.observations.get() > 0) {
+                            return budget - 1;
+                        }
+                        if (flush) {
+                            actual.set(store.getUsableSpace());
+                        }
                         return usable;
                     }
                     long high = store.getUsableSpace();
@@ -24985,9 +25007,8 @@ public class SegmentProfileInitialSocketClientTest {
                     assertTrue(pressure.admits(1));
                     long started = System.nanoTime();
                     int scan = 0;
+                    var slot = SegmentDerivedIndex.publication(config, (int) (publication % 2));
                     if (unknown) {
-                        var config = manifest.arenaConfig(layout.runtime(), target);
-                        var slot = SegmentDerivedIndex.publication(config, (int) (publication % 2));
                         assertUnknownCoverageAfterForce(storage, dead, slot, publication + 1, arenaCut, bookieCut);
                         assertFalse(Arrays.equals(space.pages.get(slot), Files.readAllBytes(slot)));
                     } else {
@@ -24999,12 +25020,31 @@ public class SegmentProfileInitialSocketClientTest {
                         scan = result.scannedAllocations();
                         assertEquals(usable == 4095 ? 0 : 1, scan);
                     }
-                    assertEquals(unknown || usable == 4095 ? 1 : 2, space.checks.get());
+                    assertEquals(unknown || flush || usable == 4095 ? 1 : 2, space.checks.get());
                     assertEquals(usable == 4095, index.get(dead, 0).isPresent());
                     assertEquals(usable == 4095 ? publication : publication + 1,
                             index.coverage().orElseThrow().publication());
                     if (usable == 4095) {
                         space.assertUnchanged();
+                    }
+                    if (flush) {
+                        assertEquals(budget, pressure.boundScope().foregroundBudgets().get(space.device).longValue());
+                        var tables = db.getPropertiesOfAllTables();
+                        var added = new HashSet<>(tables.keySet());
+                        added.removeAll(previous);
+                        assertFalse(added.isEmpty());
+                        assertFalse(Arrays.equals(space.pages.get(slot), Files.readAllBytes(slot)));
+                        assertEquals(space.device, Files.getAttribute(slot, "unix:dev"));
+                        for (String table : added) {
+                            var path = Path.of(table);
+                            assertEquals(space.device, Files.getAttribute(path, "unix:dev"));
+                            System.out.printf("UW_AFTER_FLUSH file=%s bytes=%d entries=%d deletes=%d%n",
+                                    path, Files.size(path), tables.get(table).getNumEntries(),
+                                    tables.get(table).getNumDeletions());
+                        }
+                        System.out.printf("UW_AFTER_FLUSH dev=%d actual=%d->%d budget=%d first=%d post=%d reads=%d%n",
+                                space.device, actual.get(), space.target.getUsableSpace(), budget, usable,
+                                budget - 1, space.observations.get());
                     }
                     for (int late = 0; late < 2; late++) {
                         if (late == 1) {
@@ -25022,7 +25062,7 @@ public class SegmentProfileInitialSocketClientTest {
                         assertEquals(ProfileStatus.DurableResult.APPLIED,
                                 normalNeighborAdd(fixture, direct, request, context, 0, warm).durableResult());
                         var response = normalNeighborAdd(fixture, direct, request, context,
-                                unknown || usable == 4095 ? 1 : 2, next);
+                                flush ? late + 1 : unknown || usable == 4095 ? 1 : 2, next);
                         var probe = new Probe(response.statusClass(), response.durableResult(),
                                 files.nextOffset(grant.file()) - offset, !data.equals(manifestDataDigests(layout)));
                         probes.add(probe);
@@ -25041,8 +25081,10 @@ public class SegmentProfileInitialSocketClientTest {
                 awaitDeviceSample(pressure, space.device, budget);
                 assertTrue(pressure.admits(1));
             }
-            assertEquals(Collections.nCopies(unknown ? 2 : 4, new Probe(ProfileStatus.StatusClass.TRANSIENT_UNAVAILABLE,
-                    ProfileStatus.DurableResult.NONE, 0, false)), probes);
+            assertEquals(Collections.nCopies(unknown || flush ? 2 : 4, new Probe(
+                    ProfileStatus.StatusClass.TRANSIENT_UNAVAILABLE, ProfileStatus.DurableResult.NONE, 0, false)),
+                    probes);
+            assertEquals(flush ? 1 : 0, space.observations.get());
             for (int id = 1; id <= 2; id++) {
                 assertEquals(id, writer.addEntry(next));
                 assertReadPayload(direct, context, id, next);

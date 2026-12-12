@@ -3584,7 +3584,8 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
                     return null;
                 }
                 member.indexPageRefusal = null;
-                return () -> owner.service.indexPageSpace(device, usable - SegmentDerivedIndex.COVERAGE_BYTES);
+                return () -> owner.service.afterIndexPage(root, nativeRoot,
+                        usable - SegmentDerivedIndex.COVERAGE_BYTES);
             }
         };
     }

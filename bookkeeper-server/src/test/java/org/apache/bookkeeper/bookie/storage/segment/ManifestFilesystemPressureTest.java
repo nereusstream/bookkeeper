@@ -140,6 +140,54 @@ public class ManifestFilesystemPressureTest {
     }
 
     @Test
+    public void postFlushObservationCanOnlyInvalidateTheOriginalDeviceSample() throws Exception {
+        var directory = temporary.newFolder().toPath().toRealPath();
+        var root = ManifestFilesystemPressure.BoundPath.bind(directory, true);
+        var index = ManifestFilesystemPressure.BoundPath.bind(Files.createDirectory(directory.resolve("index")), true);
+        var log = Files.createFile(directory.resolve("arena-control"));
+        long device = root.identity().device();
+        long budget = SegmentDerivedIndex.COVERAGE_BYTES;
+        var scope = new ManifestFilesystemPressure.Scope(List.of(root, index),
+                List.of(new ManifestFilesystemPressure.Journal(root, () -> log, budget)), List.of(Set.of(device)));
+        var scheduler = Executors.newSingleThreadScheduledExecutor();
+        var pressure = new ManifestFilesystemPressure(() -> scope, new DiskChecker(.95f, .85f),
+                .90f, 100, Duration.ofSeconds(5), scheduler, Runnable::run);
+        try {
+            pressure.useSpaceReaderForTest(store -> store.getTotalSpace() / 2);
+            pressure.initial(System.nanoTime() + TimeUnit.SECONDS.toNanos(5)).get();
+            assertTrue(pressure.admits(0));
+            long before = System.nanoTime();
+            pressure.useSpaceReaderForTest(store -> {
+                assertFalse(Thread.holdsLock(pressure));
+                return budget;
+            });
+            pressure.afterIndexPage(root, index, budget);
+            assertTrue(pressure.admits(0));
+            assertFalse(pressure.hasUsableBytesAfter(device, budget, before));
+            pressure.useSpaceReaderForTest(store -> {
+                throw new IOException("Injected post-flush observation failure");
+            });
+            var separate = System.getProperty("bookkeeper.test.arenaRotationScratch");
+            if (separate != null) {
+                var other = ManifestFilesystemPressure.BoundPath.bind(Path.of(separate).toRealPath(), true);
+                assertTrue(other.identity().device() != device);
+                pressure.afterIndexPage(root, other, budget);
+                assertTrue(pressure.admits(0));
+            }
+            pressure.afterIndexPage(root, index, budget);
+            assertFalse(pressure.admits(0));
+            pressure.useSpaceReaderForTest(store -> store.getTotalSpace() / 2);
+            pressure.afterIndexPage(root, index, budget);
+            assertFalse(pressure.admits(0));
+            pressure.initial(System.nanoTime() + TimeUnit.SECONDS.toNanos(5)).get();
+            assertTrue(pressure.admits(0));
+        } finally {
+            pressure.stop();
+            scheduler.shutdown();
+        }
+    }
+
+    @Test
     public void sharedDeviceNeedsEveryLiveRotationToFitIndividually() throws Exception {
         var root = temporary.newFolder().toPath().toRealPath();
         var path = ManifestFilesystemPressure.BoundPath.bind(root, true);
