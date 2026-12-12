@@ -419,7 +419,11 @@ Bookie发布页位于每个superblock的offset8192，Arena仍在4096，两owner�
 
 有效覆盖内仍读取独立parser校验的128-byte batch header并复核物理位置、grant和序号连续性，跳过其body反序列化。覆盖外的当前已授权tail完整读取并校验batch/record CRC、身份、origin与唯一坐标；零header不能掩盖非零body，覆盖内必要头缺失/序号缺口同样阻止启动。此路径枚举到Arena已apply allocation高水位，未授权空间不成为恢复候选；失效覆盖的全量路径保持原全文件校验。所有必要DATA文件仍执行恢复force，coverage不替代DATA barrier。
 
-恢复清单使用当前Bookie route/tombstone过滤覆盖行及tail。有效覆盖复用原native index generation，仅以最多256项批次补写新tail定位、删除当前已不可读行；实际flush/覆盖页force后，再建立新writer session、恢复原owner坐标占用与连续前缀。后续点读/普通重复写继续独立record/权限/grant校验；body跳过仅用于重建，不授予payload成功或absence。已覆盖body后来损坏可在点读被发现，不能借旧定位覆盖同坐标。全部证据仍只用于正常关闭会话，未正常关闭隔离不变。
+恢复清单、增量清理和待补定位都按当前 Bookie 切点核对准确 context 与 entryId。即使 ledger 仍可读，后来持久应用的终态前缀 P 也会排除旧页中的 `entryId > P`。有效覆盖复用原索引代，以最多 256 项的批次删除不可读行、补写尾部定位。完成实际 flush、覆盖页 force 和回读后再建立新 writer session。覆盖内跳过正文只用于恢复。点读与普通重复写仍需独立校验记录、权限及 grant，不能据此确认载荷正确或坐标不存在。
+
+**旧覆盖页与后来生效的恢复前缀。** 在 `c090316f5d` 上，正常关闭前先发布同时含 1、2 的覆盖页，再持久应用独立终态边界 P 为 1。原 grant 仍有效，没有 FREE 或整账本 tombstone。首次冷启实际选中旧页，DATA 清单只保留 1，原增量更新却按整个 context 保留两行，flush 后的完整条数核对拒绝启动。改为逐条过滤后，普通定位可连续两次同代恢复。已搬迁的记录首次也成功，但第二次因 2 的 selector 仍在、索引行已移除而退回全扫并重建索引代。
+
+当前仍检查旧页中每一行的地址、grant、stream、selector 和切点。对 context 仍可读但缺少目标行的 MOVE，只有终态前缀已排除该坐标且 selector 不晚于覆盖的 Arena 切点，才允许复用这份覆盖。可读目标仍须在索引内，并按原流程点读 COPY、核对身份和摘要。两轮正常重开均保留同一索引代，页号由 1 递增至 2、3，每页一行，1 可实读，2 不再入库。普通定位各覆盖一批，Arena/Bookie 切点为 2/2、4/2。MOVE 各覆盖两批，切点为 3/2、5/2。此次为单 Arena 健康重开，未改变异常退出恢复、存储格式或容量。回执见 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-covered-terminal-suffix-parent-c090316f`。
 
 回执`unified-wal-local-hqPDoMPC`绑定父提交`094a5c709629ba6cb15a2fdbe11b66972a231f7f`及201个实际源码/测试/向量输入：相关7类231项，226通过、5项Linux亲和在macOS跳过，0失败/错误；`spotless:check checkstyle:check`通过。新增5项覆盖有效cut后两条真实durable tail（含此前无DATA的第二shard）、同代增量发布与完整storage图重启/读取/重复/追加、坏页/实际DB内容改变/删库三类全扫描fallback、恢复force失败、必要tail损坏/覆盖头缺失/覆盖body点读CRC、tombstone后缀清理，以及另一目录证据在sync前拒绝。夹具误用了要求旧Arena cut不变的只读入口，已改用独立record校验，并保留storage图成功路径；没有把该cut拒绝当成预期CRC失败。
 
@@ -1611,7 +1615,7 @@ Bookie 场景在打开目标库时附加测试监听器，让真实自动 compac
 
 **恢复后缀与整账本删除共用一次清理。** 在 `0ee33d2e34` 的真实自动维护路径，目标只写入 50/1，恢复因缺 50/0 正常关闭至 P 为 −1。allocation 3 完成 FREE 后，目标库仍有 257 个坐标。仅为 44 写入 G1 删除序号 1。父版删除 44 的 256 行后仍保留 50/1，owner cut 校验在 flush 前失败。修复后，同一用例在 Arena/Bookie 切点 19/32 删除全部 257 行，原 worker 的 occupied 归零，等待式 flush 后发布 coverage 2，保留 stream 到 257。50 始终没有整账本 tombstone。原注册上的 SDK 将 52/0 写入同一文件、同一偏移的更高代 grant。健康关闭、冷重开后 50/1 仍不在索引中，目标读回 52/0 和邻居 45。
 
-独立租约用例以 P 为 4，检验持久但尚未 apply 和迟到的边界都不影响先前租约，后续同一前缀重申和整账本删除也不能改变已捕获的范围。实际保留 1、4，删除 5，下一租约才清理前缀。两种终态来源均核对轮转重放。本次冷启针对已成功清理的路径，未验证含旧后缀的历史 coverage 在 `updateFromRecovery` 中仅按 context 过滤与 DATA 按 entry 过滤的差别。源码及阶段回执见 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-terminal-suffix-cut-parent-0ee33d2e`。
+独立租约用例以 P 为 4，检验持久但尚未 apply 和迟到的边界都不影响先前租约，后续同一前缀重申和整账本删除也不能改变已捕获的范围。实际保留 1、4，删除 5，下一租约才清理前缀。两种终态来源均核对轮转重放。此处冷启针对已成功清理的路径。含旧后缀的历史页另见[持久覆盖辅助的正常恢复](#持久覆盖辅助的正常恢复切片)。源码及阶段回执见 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-terminal-suffix-cut-parent-0ee33d2e`。
 
 邻居流量用例在目标旧 Put 已排空后，让一笔实际 mTLS READ 取得原 ticket 和共同 Bookie admission，再在原 I/O executor 的索引 GET 前挂起。G1 节拍 1 秒，排空窗口 600 ms。父版持续接纳后续真实读，目标保持 257/257。修复版首轮到期后在旧读仍未返回时重新服务邻居，保留原注册、终态行、DATA 和控制 cut，未发布 coverage。第二轮余 598 ms 时放行旧读，原 READ 正常完成，无额外业务请求即交接清理、发布一行 coverage，SDK 沿 grant 3 写读并健康冷启。同一 reactor 通过 4 项真实 socket 和 2 项索引失败回归，零失败、错误、跳过及重试，Spotless 与 Checkstyle 通过。证据位于 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-index-drain-parent-736a695b`。
 

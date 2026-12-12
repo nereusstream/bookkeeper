@@ -17232,6 +17232,86 @@ public class SegmentBookieControlLogTest {
     }
 
     @Test
+    public void coveredRestartRemovesOnlyTheExcludedSuffix() throws Exception {
+        assertCoveredTerminalSuffix(false);
+    }
+
+    @Test
+    public void coveredRestartKeepsTheSelectedMovePrefix() throws Exception {
+        assertCoveredTerminalSuffix(true);
+    }
+
+    private void assertCoveredTerminalSuffix(boolean moved) throws Exception {
+        var config = coverageRecoveryConfig("covered-terminal-suffix-" + moved);
+        SegmentDerivedIndex.Coverage original;
+        SegmentPointRead.Location prefix;
+        SegmentPointRead.Location suffix;
+        try (var fixture = new MoveFixture(config, new SegmentFileIo(), true)) {
+            if (moved) {
+                var copy = fixture.copy(801, 2, (byte) 0);
+                try (var move = fixture.prepare(copy, fixture.sources, -1)) {
+                    assertEquals(SegmentArenaControlLog.Status.APPLIED_DURABLE,
+                            fixture.arena.submitBatch(List.of(move)).get(0).status());
+                }
+            }
+            original = fixture.checkpointMoves(moved);
+            prefix = fixture.index.get(context(), 1).orElseThrow();
+            suffix = fixture.index.get(context(), 2).orElseThrow();
+            assertEquals(2, original.entries());
+            var boundary = fixture.bookie.prepareTerminalClose(terminalBoundary(20, 1, 8));
+            fixture.bookie.writeRecoveryCloseDurably(boundary.write());
+            assertEquals(SegmentBookieControlLog.RecoveryCloseStatus.APPLIED_DURABLE,
+                    fixture.bookie.applyRecoveryCloseDurable(boundary.write()));
+        }
+        for (int pass = 1; pass <= 2; pass++) {
+            try (var arena = SegmentArenaControlLog.open(config, identity(), 1024 * 1024);
+                    var bookie = SegmentBookieControlLog.open(config, identity(),
+                            1024 * 1024, key((byte) 3), VALIDATOR);
+                    var index = SegmentDerivedIndex.open(config, identity(), 16)) {
+                long arenaCut = arena.appliedThrough();
+                long bookieCut = bookie.recoveryReadCut(config, identity());
+                assertTrue(bookieCut > original.bookieCut());
+                assertFalse(bookie.hasTerminalTombstone(context()));
+                assertTrue(bookie.locallyReadableCoordinate(context(), 1));
+                assertFalse(bookie.locallyReadableCoordinate(context(), 2));
+                var address = suffix.address();
+                assertTrue(arena.hasAppliedGrant(address.fileIndex(), address.offset(), suffix.batchLength(),
+                        address.shard(), address.streamGeneration().value(), address.allocation(),
+                        address.generation().value()));
+                assertEquals(moved, arena.currentSelectorSequence(context(), 2) >= 0);
+                if (pass == 1) {
+                    var seed = index.recoveryCoverage(arena, bookie).orElseThrow();
+                    assertEquals(original, seed.coverage());
+                    assertEquals(List.of(prefix, suffix), seed.entries());
+                }
+                try (var files = IsolatedSegmentFiles.openForLocalResults(config, identity(), arena, bookie,
+                        new SegmentFileIo(), 16, 4, index)) {
+                    var inventory = files.startupInventory();
+                    var current = index.coverage().orElseThrow();
+                    System.out.printf("UW_COVERED_SUFFIX moved=%s pass=%d covered=%s batches=%d sameGeneration=%s"
+                                    + " publication=%d entries=%d cuts=%d/%d%n", moved, pass,
+                            inventory.usesIndexCoverage(), inventory.scan().coveredBatches(),
+                            original.indexGeneration().equals(current.indexGeneration()), current.publication(),
+                            current.entries(), current.arenaCut(), current.bookieCut());
+                    assertTrue(inventory.usesIndexCoverage());
+                    assertEquals(moved ? 2 : 1, inventory.scan().coveredBatches());
+                    assertEquals(List.of(prefix), inventory.entries());
+                    assertEquals(prefix, index.get(context(), 1).orElseThrow());
+                    assertTrue(index.get(context(), 2).isEmpty());
+                    assertEquals(1, SegmentPointRead.readLocallyGated(config, identity(), arena, bookie, prefix)
+                            .record().entryId());
+                    assertEquals(original.indexGeneration(), current.indexGeneration());
+                    assertEquals(original.publication() + pass, current.publication());
+                    assertEquals(1, current.entries());
+                    assertEquals(arenaCut, current.arenaCut());
+                    assertEquals(bookieCut, current.bookieCut());
+                    assertEquals(original.streams(), current.streams());
+                }
+            }
+        }
+    }
+
+    @Test
     public void coveredRestartReplaysTombstoneSuffixWithoutRevivingIndexedRows() throws Exception {
         IsolatedSegmentConfig config = coverageRecoveryConfig("covered-tombstone");
         CoveredTail source = createCoveredTail(config);

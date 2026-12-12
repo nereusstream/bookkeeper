@@ -347,7 +347,13 @@ final class SegmentDerivedIndex implements AutoCloseable {
             }
             HashSet<SegmentPointRead.Location> indexed = new HashSet<>(entries);
             for (SegmentPointRead.Location target : arena.currentMoveLocations()) {
-                if (bookie.locallyReadableContext(target.context()) && !indexed.contains(target)) {
+                if (indexed.contains(target) || !bookie.locallyReadableContext(target.context())) {
+                    continue;
+                }
+                // A recovered suffix can lose its index row while retaining its MOVE selector.
+                // Never use that exclusion to extend the page to a later selector.
+                if (bookie.locallyReadableCoordinate(target.context(), target.entryId())
+                        || arena.currentSelectorSequence(target.context(), target.entryId()) > selected.arenaCut()) {
                     return Optional.empty();
                 }
             }
@@ -441,7 +447,7 @@ final class SegmentDerivedIndex implements AutoCloseable {
                 for (cursor.seek(LOCATION_BEGIN); cursor.isValid() && boundedKey(cursor)[0] == LOCATION_BEGIN[0];
                         cursor.next()) {
                     SegmentPointRead.Location location = decode(boundedValue(cursor));
-                    if (!bookie.locallyReadableContext(location.context())) {
+                    if (!bookie.locallyReadableCoordinate(location.context(), location.entryId())) {
                         retired.delete(boundedKey(cursor));
                         if (++count == BATCH_ENTRIES) {
                             db.write(writes, retired);
@@ -457,7 +463,7 @@ final class SegmentDerivedIndex implements AutoCloseable {
             }
             List<SegmentPointRead.Location> missing = new ArrayList<>(BATCH_ENTRIES);
             for (SegmentPointRead.Location location : inventory.entries()) {
-                if (!bookie.locallyReadableContext(location.context())) {
+                if (!bookie.locallyReadableCoordinate(location.context(), location.entryId())) {
                     throw new IOException("Recovered coordinate is no longer readable");
                 }
                 SegmentPointRead.Location existing = get(location.context(), location.entryId()).orElse(null);
