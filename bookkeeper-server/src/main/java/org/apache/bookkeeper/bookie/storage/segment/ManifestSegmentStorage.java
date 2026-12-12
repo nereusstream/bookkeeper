@@ -3296,6 +3296,7 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
         private final IsolatedSegmentStorage.CompactionRequest request;
         private final IsolatedSegmentStorage.CompactionOperation operation;
         private final CompactionCandidate automatic;
+        private boolean initialPageRefused;
         private IsolatedSegmentStorage.CompactionResult result;
         private Throwable failure;
 
@@ -3355,9 +3356,15 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
                 }
                 var terminal = new CompactionCheckpointDrain(request);
                 var observed = new IsolatedSegmentStorage.IndexCheckpointRequest(terminal::reported, terminal::drained);
+                var check = indexPageCheck(member, () -> manifestCompaction == this);
                 checkpoint = new IsolatedSegmentStorage.IndexCheckpoint(observed, io, cleanup, execution,
-                        settings.workers(), member.files, member.arena, bookie, member.index, hot,
-                        indexPageCheck(member, () -> manifestCompaction == this), ignored -> { });
+                        settings.workers(), member.files, member.arena, bookie, member.index, hot, lease -> {
+                            boolean available = check.available(lease);
+                            if (cleanup && !available) {
+                                initialPageRefused = true;
+                            }
+                            return available;
+                        }, ignored -> { });
             }
             checkpoint.start();
             return true;
@@ -3379,7 +3386,10 @@ final class ManifestSegmentStorage implements AutoCloseable, SegmentProfileAddHa
         private void drained() {
             synchronized (gate) {
                 if (manifestCompaction == this) {
-                    if (automatic != null && accepting && !stopping) {
+                    // Keep the window and its ordinary retry until canRetryIndexPage sees a fresh sample.
+                    boolean waitForPage = initialPageRefused && failure == null
+                            && result.status() == IsolatedSegmentStorage.CompactionStatus.TRANSIENT_UNAVAILABLE;
+                    if (automatic != null && accepting && !stopping && !waitForPage) {
                         automaticCompactionCompleted(member, automatic, result, failure);
                     }
                     manifestCompaction = null;
