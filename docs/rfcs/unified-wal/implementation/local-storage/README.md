@@ -1622,6 +1622,29 @@ job 7 的 49 号表有一条范围删除。完成日志报 773 条输入，未�
 
 本次仓库外测试只在重开时挂监听器。job 5 的原生开始回调在新文件创建前拿齐四张表的属性。16 号表两行中含一条范围删除，故 `T=7，R=1，Q=6`，L 为 36。按一般宽界至多 7 表、35,166 字节。两次实际任务均输出到 L6，无快照，最终各有一条绑定和两条定位，零范围删除。本次两条 DATA 均读回。未实测多输出或纯墓碑表，也未给出失败残留、并发任务、COW 或物理峰值的界限。回执见 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-index-compaction-parent-1ee684b0`。
 
+#### 同盘索引并发与旧版本释放
+
+**并发写出。** 按 `7a86d02d59` 的已接续 owner 和同版 JNI，令 K 为绑定到同一实际设备的已打开 `derived-index` 实例数，包括没有映射 shard 的成员。一次正常运行中，该 owner 在此设备上同时写出 SST 的任务最多为 **K 个 flush 加 K 个非 trivial 自动 compaction**。这是允许的组合，未实测各库同时取满。上文[双 Arena 实测](#同一设备上两个-arena-的索引维护)确认 A 的合并仍在途时 B 能完成 flush，两份输出可共存，未证明写系统调用同时发生。
+
+- 每个原 `Options` 都设置 `max_background_jobs=2`，旧的两项限制均为 −1。[逐库计算](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/db/db_impl/db_impl_compaction_flush.cc#L2933-L2961)得 flush 和 compaction 各 1。[调度](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/db/db_impl/db_impl_compaction_flush.cc#L2865-L2929)先计 scheduled，实际执行才计 running。flush 走 HIGH，HIGH 为零时回落 LOW，回落检查合计该库的 flush 与 LOW compaction 排程。自动合并检查 LOW 与 BOTTOM 合计。本配置单 subcompaction。
+- 有 BOTTOM 池时，LOW 可把已选最末层任务[移交 BOTTOM](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/db/db_impl/db_impl_compaction_flush.cc#L3886-L3915)。交接时计数能重叠，原 LOW 已移交同一个计划，没有第二组输出。排队、安装和清理都可占用调度名额。[任务清理后](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/db/db_impl/db_impl_compaction_flush.cc#L3474-L3502)才减计数并尝试再调度。运行数不能标识未安装表或文件是否已删除。
+- 同一原生库的[默认 Env](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/env/env_posix.cc#L498-L517)共享线程池。[开库](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/db/db_impl/db_impl_open.cc#L75-L84)只按需提高 HIGH、LOW，下一个库不会各自独占一组线程。[其它使用者可以调整池大小](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/options/options.cc#L697-L701)。未把一次观察的线程数设为整盘上限，未改变 Env，也未实测缩池、LOW 回落或 BOTTOM 转派。
+
+**已排空仍保留旧表的实证。** 本次独立单 Arena 重开触发自动 job 5。仓库外探针在开始回调短暂停住该任务，重开返回后通过 `reclaimDeletedLedger` 处理已有精确墓碑且无 DATA 的 52。原 `retireTerminalEntries` 的迭代器定位到首行后暂缓继续，放行合并。成功回调后测试线程另调原库的 `pauseBackgroundWork` 确认排空，再继续后台工作，最后才放行迭代器。没有新建 snapshot 或第二个迭代器来持有旧行。这是受控次序，暂停用于观测，生产的物理删除不会自行执行暂停。
+
+| 同一库的时点 | 当前版本表号 | 存活版本数 | 当前 / 全部版本去重 SST 长度 | 实见 SST 分配 |
+| --- | --- | ---: | ---: | ---: |
+| 迭代器已定位，输出未创建 | 17、16、9、8 | 1 | 5061 / 5061 | 16384 |
+| 18 已安装，原生暂停返回 | 18 | 2 | 1385 / 6446 | 20480 |
+| 恢复后台工作，迭代器仍持有 | 18 | 2 | 1385 / 6446 | 20480 |
+| 原请求与票据终结 | 18 | 1 | 1385 / 1385 | 4096 |
+
+两次中间观察的 running 均为零，四张旧表设备号和 inode 未变。原迭代器继续并关闭后，原 I/O 线程收到四条 job 0 删除回调。52 返回 REUSABLE，未 FREE，发布第 2 页，44 和 48 仍可读。原生迭代器[持有 SuperVersion](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/db/db_impl/db_impl.cc#L2129-L2146)，[释放最后引用](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/db/db_impl/db_impl.cc#L2038-L2066)后才有机会清理旧 [Version 引用的文件](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/db/version_set.cc#L845-L870)。[全部版本去重长度](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/db/version_set.cc#L7323-L7347)不包含所有待安装输出、已脱离版本的文件或文件系统开销。该交错用单 Arena 实测，已接续 owner 复用相同的清理路径。
+
+**采样与核算。** 对固定的一批工作，可将各库自各自成功等待式刷盘起的[区间界](#单库刷盘区间的-flush-sst-上界)和各已选合并的[新增输出界](#一次自动-compaction-的输出和预分配)分别求和。启动时已存在的输入不另扣，采样前已分配的输出也已反映在卷余量中。若从中途估算余下增长，需要同一时点的文件归属和进度，不能用已写逻辑长度直接抵扣物理分配。旧表须等最后引用退出、实际删除及新的卷观察才可计入可用量。新任务可复用执行槽，先前输出和被引用的旧表仍可能存在，故并发界不覆盖整个采样间隔的累计支出。
+
+[在线控制轮转](#在线轮转期间的索引提交)排除同盘 Java 提交后，逐库[等待已排程的 flush、LOW 和 BOTTOM 合并结束](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/db/db_impl/db_impl_compaction_flush.cc#L1659-L1684)，全部暂停成功后才检查控制字节，实际 I/O 结束时逆序继续。普通索引 checkpoint 没有这项全盘排除。暂停也不保证独立 purge、引用或外部写入者消失。未据此引入物理预留。探针、原生 LOG、版本读数和文件快照见 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-index-versions-parent-7a86d02d`。
+
 #### 派生索引失败后的新坐标准入
 
 普通和已授权恢复 ADD 先沿用热表、在途请求、组批及已占坐标的重复检查。对新坐标，原 owner 在组批前同时检查本 shard 的 Put 失败和所用 `SegmentDerivedIndex` 的失败状态。后者由原实例通过 volatile 字段发布，读取不持有索引 monitor，也不查询 RocksDB。已确认索引失败时返回 `TRANSIENT_UNAVAILABLE`，不等待下一笔异步 Put 才发现。该检查不取消已接纳的 DATA，不把既有热表结果改写成失败。依赖原生 Get 的旧坐标查询仍可能失败。
