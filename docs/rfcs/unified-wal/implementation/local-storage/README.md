@@ -1393,6 +1393,28 @@ Arena 身份查询回归、原 Bookie 身份查询回归和显式 Arena 轮转�
 
 两次均在切代后从原目标直连读回 SDK 写入的两个存活 payload，健康关闭并冷启后再次读回。两个定向 reactor 分别运行同一测试方法的不同临时探针，各通过一次，零失败、错误、跳过或重试。探针已撤回，原 Java 源码逐文件比对、test-compile、Spotless 和 Checkstyle 通过。补丁、命令参数、原始 SST 分配块采样（`st_blocks × 512`）、RocksDB 日志和测试回执在 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-index-rotation-parent-ab0d6e12` 的 `put` 和 `compaction` 目录。本次没有填盘或注入 ENOSPC。
 
+#### 同一设备上两个 Arena 的索引维护
+
+在 `05d4fb61f3` 的已发布 manifest 上，原 owner 可以在一个库的后台 compaction 尚未结束时，为另一个库完成 flush 和 coverage 发布。此次用独立 512 MiB APFS 卷，设备号 16777239。A 为 shard 0 对应的成员 1（`arena-b`），B 为 shard 1 对应的成员 0（`arena-a`）。共同 Bookie 和两个派生索引及其 coverage 在同盘，32 KiB 控制日志对应的前台轮转预算为 168,384 字节。沿用 RocksDB 9.9.3 和原执行池、写缓冲及后台任务配置。
+
+原 SDK 和 G1 路径为 ledger 44、49 写入终态事实。B 从已占满的 257 个坐标中清理 49，再由独立 SDK 写 ledger 51。测量开始时，A 的 ledger 52 和 B 的 51 都可从原库查询，各有一条未刷的定位。两次维护均通过 `ManifestSegmentStorage.reclaimDeletedLedger` 进入 `IndexCheckpoint`，各限扫描一个 allocation。A 的 flush job 6 产生 SST 52，达到四个 L0 文件并触发自动 compaction。测试监听器只在 A 的新表创建回调内有界等待，未直接调用 flush 或手动合并。
+
+A 的上层请求已返回 `PENDING`，实际 completion 已结束，两个 worker 的 DATA 和 CONTROL 待办均为零，随后才请求 B。两库的 job 编号各自独立。A 的 compaction job 7 在原生线程 6383906816 上运行，B 的 flush job 7 在 6384480256 上运行。B 写成 SST 48，在原 inode 2580 上覆盖并 force 4096 字节 coverage 页，回读确认 publication 2→3、定位 256→257。B 的请求返回 `LIMIT`，实际 completion 也已结束。两次都没有 FREE。此时 A 的输出和五个输入仍同时存在。放行回调后，A 报告合并成功，随后才删除输入。此受控交错证明两份输出可同时占盘，不能据此推断自然负载下的重叠时长或两个写系统调用同时执行。
+
+| 同次观测 | A 的 SST 分配字节 | B 的 SST 分配字节 | 两库 SST 合计 | 整卷可用字节 |
+| --- | ---: | ---: | ---: | ---: |
+| 两库均有待刷定位 | 32,768 | 20,480 | 53,248 | 440,688,640 |
+| A 已刷出 52，尚未生成合并输出 | 36,864 | 20,480 | 57,344 | 440,684,544 |
+| A 已生成 53，B 尚未开始 | 40,960 | 20,480 | 61,440 | 440,680,448 |
+| B 已生成 48，直至其 coverage 回读完成 | 40,960 | 24,576 | 65,536 | 440,672,256 |
+| A 输入删除后 | 4,096 | 24,576 | 28,672 | 440,709,120 |
+
+A 的输入 42、49、50、51、52 合计长 27,720 字节。A 的 53（inode 2958）长 1,413 字节，B 的 48（inode 2959）长 1,310 字节，各分配 4,096 字节。从 A 合并输出生成前算起，新 SST 增加 8,192 分配字节。从 B 请求开始前算起，A 的输出已在账内，只再增加 B 的 4,096 字节。四个已有 coverage 页分配量合计保持 16,384 字节。期间两库的 LOG 也有增长，整卷可用量变化不能全部归给 SST。
+
+下一处可在 `IsolatedSegmentStorage.IndexCheckpoint` 的原 I/O 任务已经拿到保护、尚未设置 `nativeStarted` 和调用 `retireTerminalEntries` 前核对同盘余量。该调用本身可提交删除 WriteBatch，等到 `checkpointRuntime` 调用 flush 才检查会漏掉此前的写入。未走清理的纯发布仍需核对自身的 flush 入口。这里尚未建立后台输出上界。固定 memtable、后台 job 数和本次样本都无法限定所有输入层、新旧 SST 并存及其它文件的实际分配量。
+
+原注册持续有效，两库活数据及 ledger 45 原锚均可读。原服务正常注销并归还额度，冷启后再次读回。临时探针最终一项通过，前三次夹具准备错误分别涉及 SDK 打开限制、误把旧 coverage 当成当前有效页、系统 Python 的文件查询参数，均不计入通过结果。已撤回临时 Java 改动并核对源码，重新编译与样式检查通过。原生日志、事件时序、文件身份及各阶段补丁见 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-concurrent-index-parent-05d4fb61`。
+
 #### 在线轮转期间的索引提交
 
 在 `80fc24b9e7` 上，同一 shard 连续两笔 ADD 可以先后确认。第一笔 Put 尚未返回时，第二笔定位保留在 hot 中。第一笔 Put 的完成回调交还最后一张票据后，轮转能看到空闲 worker。此时第二笔 Put 还没有入队。原实现中，它可以在 Bookie 已通过空间检查、即将写第一槽 image 时进入 RocksDB。
