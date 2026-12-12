@@ -1560,6 +1560,40 @@ RocksDB 9.9.3 的共享 `SstFileManager` 不能在普通 flush 写出 SST 前保
 
 **设备归并。** 按绑定的 `derived-index` 实际设备求和，每盘上限为 `344 × ΣI`，各库保留自己的刷盘起点。假设两个库各有 257 个名额，同盘上限为 176,816 字节，分盘则各为 88,408 字节。维护互斥不清除另一库的历史输入。此处复用上文的批长、回调、搬迁复核和中断回执，区间上界来自生产调用链核算。它不跨重启或换库，不计首建、冷重建、测试直发命令、原生日志、表文件、compaction 和写时复制。该值未用于生产准入，不能作为物理预留。已有 SST 不应从可用空间再次扣除。
 
+#### 单库刷盘区间的 flush SST 上界
+
+限 `c816027c6a` 的[运行期输入](#单库刷盘区间的输入上界)和本机 macOS arm64 的 rocksdbjni 9.9.3。计入本区间新建并成功安装的非空 L0 表，即使其后被合并也计一次。P、D 为这些表实际输出的 Put 和普通 Delete 行数，B 为数据块总数，F 为文件数，L 为该库原生 DB ID 的字节数。
+
+**每库 `F ≤ B ≤ P + D ≤ 2I`，文件逻辑总长至多 `253P + 92D + 120B + (4442 + L)F` 字节。** 只用额度和身份可放宽至 `(9469 + 2L) × I`。本例 L 为 36，对应 `9541 × I`，允许每行独占一表。[新建 ID](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/env/env.cc#L786-L820) 使用 UUID，[重开](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/db/db_impl/db_impl_files.cc#L985-L1029) 可沿用 MANIFEST 或 IDENTITY 中的 ID，未强制 36 字节。未核实长度时保留 L。各库独立计量，同盘才相加。
+
+**文件数。** 单列族，关闭原生 WAL，写缓冲 1 MiB、最多两份。自动切表看[分配量和剩余空间](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/db/memtable.cc#L177-L253)，再由[写路径调度](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/db/db_impl/db_impl_write.cc#L2137-L2187)。原 checkpoint 停止同库索引泵，[等待式 flush](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/db/db_impl/db_impl_compaction_flush.cc#L2305-L2422) 切换非空活跃表，等到[目标 ID 范围](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/db/db_impl/db_impl_compaction_flush.cc#L2751-L2781)出清。可以只等已有任务，也可以没有新表。缓冲份数不限制区间累计产出。
+
+一次任务可[合取多张连续的 immutable memtable](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/db/memtable_list.cc#L399-L444)，合并迭代后只[构建一次并登记非空表](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/db/flush_job.cc#L987-L1073)。本配置没有 blob、MemPurge、Merge、范围删除或自定义过滤器。每次成功安装都消耗独立输入。[被遮蔽的旧版本可丢弃](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/db/compaction/compaction_iterator.cc#L875-L925)，[flush](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/db/builder.cc#L196-L209) 没有下层无旧值的证明，普通 Delete 仍须计入。故 P 和 D 各至多 I。上文旧版未刷窗口的 job 5 输入 639 行，输出 511 行，384 个 Delete 全部保留。此处只复用其表构建事实。
+
+**format 6 的计量依据。** 原二分数据块和单层二分索引无块对齐、过滤器或压缩字典。本构建使用 Snappy，数据和索引只接受不超过原长 `896/1024` 的结果，[否则回退原文](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/table/block_based/block_based_table_builder.cc#L167-L191)。以下块长含 5 字节 trailer。
+
+| 部分 | 字节上限 | 来源 |
+| --- | ---: | --- |
+| 数据 | `253P + 92D + 9B` | 内部键 77 + 8，值 160 或 0。[长度字段](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/table/block_based/block_builder.cc#L205-L238)最多 4 或 3，每行至多一个 4 字节 restart，每块尾 4 字节。 |
+| 索引 | `111B + 9F` | [每块一个分隔键](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/table/block_based/index_builder.cc#L76-L99)，最多 85 字节，不带首键。值差分格式、restart 间隔 1，每项两个长度字节、最多 20 字节 handle 和 4 字节 restart。每表一个块。 |
+| 属性 | `(4286 + L)F` | [40 个标准属性](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/table/meta_blocks.cc#L80-L180)与最多 4 个[块属性](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/table/block_based/block_based_table_builder.cc#L237-L250)，明细见下。 |
+| metaindex 和 footer | `(94 + 53)F` | [两个块名](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/table/meta_blocks.cc#L29-L51)共 31 字节，每项再计 3 字节长度、20 字节 handle、4 字节 restart，块尾和 trailer 共 9。[footer 固定 53 字节](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/table/format.h#L241-L254)。 |
+
+[数据块策略](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/table/block_based/flush_block_policy.cc#L37-L69)还给出单表较紧的块数界。restart 间隔 16 时前 15 个最大行只需 `8 + 15 × 249 = 3743` 字节，第 16 行[追加估值](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/table/block_based/block_builder.cc#L95-L123)至多 252，仍低于 4096。每张 n 行表至多 `ceil(n/16)` 块，须逐表取整。
+
+属性不计前缀节省。[标准键](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/table/table_properties.cc#L254-L322)和[块属性键](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/table/block_based/block_based_table_factory.cc#L954-L961)合长 1202，最长 55。每项共享长度、剩余键长和值长最多共 7 字节。28 个整数各至多 10，块属性值共至多 7。[会话 ID](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/table/unique_id.cc#L15-L28) 为 20，[主机名](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/env/env.cc#L776-L784)最多 255。比较器、两个 `nullptr`、收集器列表、列族名、Snappy 和[固定压缩选项](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/util/compression.h#L675-L704)依次为 26、7、7、2、7、6、145。即使计入[最多 100 对](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/db/seqno_to_time_mapping.h#L24-L30)序号和时间，[编码](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/db/seqno_to_time_mapping.cc#L338-L362)也至多 2001。加一个 restart、块尾和 trailer，合计 `1202 + 44×7 + 28×10 + 7 + 20 + 255 + 200 + 2001 + 13 + L`。
+
+**单 Arena 实测。** 仓库外副本沿原 `storageWrite → submitNormal`、原 owner 异步 append 和 checkpoint 执行，未改原生选项。四个 shard 共 24,576 个名额，shard 0 写入 5,000 条，5,000 次 DATA 写和 5,000 个单行批，批长合计 1,265,000。第 1 页为空，已有的 1,168 字节绑定表 8 不计入。没有 compaction 输出。
+
+| 日志和文件 | 序号 | 行数 | memtable 输入 | 数据块数 | 数据 / 索引 / 属性 / metaindex / footer | 文件长度 | 关库后 APFS 分配 |
+| --- | --- | ---: | ---: | ---: | --- | ---: | ---: |
+| job 3 自动写满，表 9 | 2–3929 | 3928 | 974144 | 179 | 152424 / 2837 / 961 / 64 / 53 | 156339 | 159744 |
+| job 4 checkpoint，表 10 | 3930–5001 | 1072 | 265856 | 49 | 41740 / 821 / 960 / 64 / 53 | 43638 | 45056 |
+
+自动表已安装时活跃表仍有 1,072 行。等待返回后同代第 2 页覆盖 5,000 行，Arena/Bookie 切点为 20/1。全部定位可查，实读 DATA 第 1、3928、3929、5000 条。按 footer 和 metaindex 反查文件边界，两表共 199,977 字节。属性 `index_size` 为 15,740 和 4,300，取自[压缩前的索引](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/table/block_based/index_builder.h#L265-L279)，不能与压缩后的数据直接相加求文件长度。原始输入、探针补丁、LOG、OPTIONS、文件与核算见 `/Users/liusinan/.codex/artifacts/unified-wal/manifest-index-flush-tables-parent-c816027c`。
+
+**物理边界。** 普通 [flush 建文件](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/db/builder.cc#L148-L173)没有设置预分配块，默认零时 [PrepareWrite 直接返回](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/include/rocksdb/file_system.h#L1231-L1249)。本次也未开启直接写或 mmap 写。[compaction 另设预分配](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/db/compaction/compaction_job.cc#L1957-L1958)。失败可[回退并重选](https://github.com/facebook/rocksdb/blob/14d3046a53dda588ef5887ee2c80e93104caf079/db/memtable_list.cc#L794-L816)，上界不含创建尝试、未安装或跨区间残留文件，也不含旧表与合并输出共存、LOG、MANIFEST、文件系统元数据和 COW。已分配的表已计入观测到的卷用量。两表关闭后合计 204,800 字节分配量不能证明峰值，也不据此改变生产准入。
+
 #### 派生索引失败后的新坐标准入
 
 普通和已授权恢复 ADD 先沿用热表、在途请求、组批及已占坐标的重复检查。对新坐标，原 owner 在组批前同时检查本 shard 的 Put 失败和所用 `SegmentDerivedIndex` 的失败状态。后者由原实例通过 volatile 字段发布，读取不持有索引 monitor，也不查询 RocksDB。已确认索引失败时返回 `TRANSIENT_UNAVAILABLE`，不等待下一笔异步 Put 才发现。该检查不取消已接纳的 DATA，不把既有热表结果改写成失败。依赖原生 Get 的旧坐标查询仍可能失败。
